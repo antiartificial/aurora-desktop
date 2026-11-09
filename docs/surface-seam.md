@@ -36,10 +36,14 @@ grey. A receipt is never drawn for a refusal.
 - Contract: validation, canonical encoding, `shell_chrome` round-trip, empty actions as `[]`.
 - Cross-language: C++ and Go encode the same document to **byte-identical** JSON (`cmp`).
 - Controller: publish/list round-trip, republish replaces, invalid refused, a domain publishing
-  another app's surface refused, `ui.act` refuses an ungranted action without touching the domain.
+  another app's surface refused, `ui.act` refuses an ungranted action without touching the domain,
+  a publication is reaped once its publishing connection is gone (and kept while busd is unreadable),
+  `surface.withdraw@v1` is idempotent.
 - Shell: band appears from the bus with no fixture, moves with its window, disappears when the
   publication is withdrawn, a bad descriptor is refused and never drawn, a click maps to the action
-  under it, an allowed action shows a receipt, a refused one shows the message.
+  under it, an allowed action shows a receipt, a refused one shows the message. The band is cached on
+  a borrowed-field key, so a settled desktop allocates nothing per frame; a geometry or descriptor
+  change costs one full pass and emits the same log line as before.
 
 ## Known gaps — read these before trusting the band
 
@@ -53,9 +57,19 @@ grey. A receipt is never drawn for a refusal.
    are not opt-out-able, and describe-derived descriptors default the flag to false.
 3. **`describe@v1` gained a caller gate** under an "additive" banner. Additive keys do not get to
    carry breaking authz; either bump the verb or accept the break explicitly.
-4. **Publications are never removed.** An app that quits leaves its descriptor in `surface.list@v1`,
-   so the next process with that app id inherits a stale surface.
-5. **The relay polls every 2 s** (the bus session wire is request/reply), and a band binds to the
+4. **Publication lifetime is session-bound** (decision 0027). A publication lives exactly as long as
+   the bus connection that published it: publishing records the daemon connection ids that carried
+   the caller's identity, and reads reap publications whose connections are all gone, so an app that
+   quits cannot lend its surface to the next process. Three limits remain. Reaping happens on read,
+   so a dead descriptor can sit in memory up to one 2 s poll — never served, never inherited. A
+   publication from an embedder that wires no `Peers` (the in-process tests) keeps the old
+   never-expiring behaviour; `controllerd` always wires one. And `surface.withdraw@v1` exists for an
+   app that wants to end its publication before it exits.
+5. **A sandboxed window cannot publish its surface at all.** `surfaceCaller` permits a domain to
+   publish only when its name equals `invoke.DomainName(app)` — `app-…` — but `registry.launch@v1`
+   names launch domains `win-…`. Only session-socket apps (Atlas run by hand) publish today. This is
+   a caller-gate question, not a naming fix: settling it is part of gap 1.
+6. **The relay polls every 2 s** (the bus session wire is request/reply), and a band binds to the
    first window of an app, on one output.
 
 ## Seeing it run

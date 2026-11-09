@@ -29,6 +29,11 @@ Twelve were named; five already existed inside `ui.h`, the other seven are one f
    them.
 3. **A role better than `control`.** `aurora-uitree --check` fails if a component root still answers
    `control`.
+4. **Text measurement and elision are shared, not re-derived.** `TextHeight`/`BaselineIn` are public
+   in `ui.h`; `elide_end`, `elide_middle` and a UTF-8-safe `prefix_that_fits` live in
+   `kits/ui/text_util.h`. A component that copies them drifts: `info_bar`'s private copy emitted
+   ASCII `...` where the toolkit emits the ellipsis (U+2026), so the same truncation rendered as two
+   different glyphs depending on who drew it. One implementation, 13 px of one golden.
 
 ## How they reach the OS
 
