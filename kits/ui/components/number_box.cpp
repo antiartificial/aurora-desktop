@@ -11,18 +11,6 @@ namespace aurora::ui {
 
 namespace {
 
-float text_height(const Env& e, const TextStyle& st) {
-    au_font_metrics m{};
-    au_font_metrics_get(e.face(st), e.sized(st), &m);
-    return m.ascent + m.descent + m.leading;
-}
-
-float text_baseline(const Env& e, Rect r, const TextStyle& st) {
-    au_font_metrics m{};
-    au_font_metrics_get(e.face(st), e.sized(st), &m);
-    return r.y + (r.h + m.ascent - m.descent) / 2;
-}
-
 // %.10g because a spinbutton must not show 0.30000000000000004 after three presses of 0.1:
 // the binding keeps full precision, the field shows the shortest form that round-trips visibly.
 std::string format_number(double v) {
@@ -53,7 +41,7 @@ public:
     }
 
     Size Measure(const Env& e, Constraints c) override {
-        const float h = text_height(e, st_) + e.unit * 1.5f;
+        const float h = TextHeight(e, st_) + e.unit * 1.5f;
         side_ = std::round(h);                  // a square stepper: the glyph gets its room
         const float tw = std::max(au_text_width(e.face(st_), e.sized(st_), format_number(lo_).c_str(), -1),
                                   au_text_width(e.face(st_), e.sized(st_), format_number(hi_).c_str(), -1));
@@ -96,7 +84,7 @@ public:
         float tx = mid.x + (mid.w - tw) * 0.5f;
         if (tx < mid.x + 2) tx = mid.x + 2;
         au_text_draw(s, e.face(st_), e.sized(st_), shown.c_str(), -1, tx,
-                     text_baseline(e, mid, st_), skin.ink);
+                     BaselineIn(e, mid, st_), skin.ink);
         if (focused_ && editing_ && caret_on_)
             au_fill_rect(s, au_rect{tx + tw + 1, frame.y + 3, tx + tw + 2, frame.y + frame.h - 4},
                          e.accent);

@@ -6,18 +6,6 @@
 namespace aurora::ui {
 namespace {
 
-float TextHeight(const Env& e, const TextStyle& st) {
-    au_font_metrics m{};
-    au_font_metrics_get(e.face(st), e.sized(st), &m);
-    return m.ascent + m.descent + m.leading;
-}
-
-float LineBaseline(const Env& e, const TextStyle& st, float top, float h) {
-    au_font_metrics m{};
-    au_font_metrics_get(e.face(st), e.sized(st), &m);
-    return top + (h + m.ascent - m.descent) * 0.5f;
-}
-
 // Break text into lines that fit `max_w`, honouring explicit newlines and splitting a single
 // word that cannot fit at all. The last case matters for a tip: a URL or a path in the body of
 // a first-run explanation would otherwise run past the panel, and a clipped instruction is
@@ -154,7 +142,7 @@ public:
         const float x = frame.x + pad_ + rail_;
         for (const std::string& ln : title_lines_) {
             au_text_draw(s, e.face(st_title_), e.sized(st_title_), ln.c_str(), -1, x,
-                         LineBaseline(e, st_title_, y, title_h), e.fg);
+                         BaselineIn(e, Rect{0, y, 0, title_h}, st_title_), e.fg);
             y += title_h;
         }
         if (!body_.empty()) {
@@ -162,7 +150,7 @@ public:
             y += gap * 0.75f;
             for (const std::string& ln : body_lines_) {
                 au_text_draw(s, e.face(st_body_), e.sized(st_body_), ln.c_str(), -1, x,
-                             LineBaseline(e, st_body_, y, body_h), e.dim);
+                             BaselineIn(e, Rect{0, y, 0, body_h}, st_body_), e.dim);
                 y += body_h;
             }
         }

@@ -197,6 +197,14 @@ struct Env {
 // mistake that only shows up in a running app and then only to someone who knows the design.
 float default_base_size();
 
+// The one implementation of a text run's metrics, shared by every component (8.6). A dozen
+// components once copied these under four names -- text_h, text_height, TextHeight -- so a
+// font-metric change was four edits. A run's height, and the vertical centre of a rect where
+// that run's baseline sits. The metrics are zeroed before the fetch, so a missing face measures
+// as empty rather than as a stale size from the previous style.
+float TextHeight(const Env& e, const TextStyle& st);
+float BaselineIn(const Env& e, Rect r, const TextStyle& st);
+
 // ---- state: a cell, bound at build, that invalidates what it feeds ---------------------------
 
 class Window;

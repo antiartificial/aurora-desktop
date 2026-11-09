@@ -37,20 +37,6 @@ float pad_v(const Env& e) { return e.unit * 0.5f; }
 // Everything left of the message: the stripe, the mark, and the space between them.
 float lead(const Env& e) { return stripe_w(e) + gap(e) + mark_size(e) + gap(e); }
 
-float text_h(const Env& e, const TextStyle& st) {
-    au_font_metrics m;
-    m.ascent = m.descent = m.leading = 0;
-    au_font_metrics_get(e.face(st), e.sized(st), &m);
-    return m.ascent + m.descent + m.leading;
-}
-
-float baseline_in(const Env& e, Rect r, const TextStyle& st) {
-    au_font_metrics m;
-    m.ascent = m.descent = m.leading = 0;
-    au_font_metrics_get(e.face(st), e.sized(st), &m);
-    return r.y + (r.h + m.ascent - m.descent) / 2;
-}
-
 // End-elision by BINARY SEARCH over the kept length, the same rule the list uses for cells: a
 // message that does not fit must say so with an ellipsis rather than be cut mid-word by the clip
 // rectangle, which reads as a rendering fault instead of as "there is more". Binary search and
@@ -128,7 +114,7 @@ public:
         // Never answer wider than the offer: the message elides instead, and the action keeps its
         // natural width because a button squeezed to nothing is a button nobody can press.
         if (in.max_w >= 0) w = std::min(w, std::max(fixed, in.max_w));
-        float h = std::max(text_h(e, st_), act_.h) + pad_v(e) * 2;
+        float h = std::max(TextHeight(e, st_), act_.h) + pad_v(e) * 2;
         if (in.max_h >= 0) h = std::min(h, std::max(0.0f, in.max_h));
         return Size{w + pad.l + pad.r, h + pad.t + pad.b};
     }
@@ -163,7 +149,7 @@ public:
         const float avail = std::max(0.0f, band.x + band.w - pad_h(e) - trail - tx);
         const std::string shown = elide_text(e.face(st_), e.sized(st_), msg_, avail);
         au_text_draw(s, e.face(st_), e.sized(st_), shown.c_str(), -1, tx,
-                     baseline_in(e, band, st_), e.ink(st_));
+                     BaselineIn(e, band, st_), e.ink(st_));
 
         if (action_) action_->Draw(s, e);
     }

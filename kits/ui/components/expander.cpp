@@ -8,18 +8,6 @@
 namespace aurora::ui {
 namespace {
 
-float text_height(const Env& e, const TextStyle& st) {
-    au_font_metrics m{};
-    au_font_metrics_get(e.face(st), e.sized(st), &m);
-    return m.ascent + m.descent + m.leading;
-}
-
-float baseline_in(const Env& e, const Rect& r, const TextStyle& st) {
-    au_font_metrics m{};
-    au_font_metrics_get(e.face(st), e.sized(st), &m);
-    return r.y + (r.h + m.ascent - m.descent) * 0.5f;
-}
-
 // The body is wrapped in Reveal so opening and closing use the toolkit's one height transition --
 // its duration comes from the environment's motion table and a theme that turns motion down is
 // honoured there. A second animation implementation here would be a second place to get the
@@ -48,7 +36,7 @@ public:
         unit_ = e.unit;
         // A header is a pointer target first and a line of text second, so it has a floor as
         // well as a text-driven height: a missing font must not shrink the control to a sliver.
-        header_h_ = std::max(std::round(text_height(e, st_) + e.unit), std::round(e.unit * 3.0f));
+        header_h_ = std::max(std::round(TextHeight(e, st_) + e.unit), std::round(e.unit * 3.0f));
 
         Constraints inner = shrink(c);
         if (inner.max_w >= 0) inner.max_w = std::max(0.0f, inner.max_w);
@@ -109,7 +97,7 @@ public:
         const float ty = head.y + e.unit * 0.25f;
         au_clip_set(s, au_rect{tx, ty, head.x + head.w - 2, head.y + head.h - 1});
         au_text_draw(s, e.face(st_), e.sized(st_), title_.c_str(), -1, tx,
-                     baseline_in(e, head, st_), skin.ink);
+                     BaselineIn(e, head, st_), skin.ink);
         au_clip_reset(s);
 
         body_->Draw(s, e);

@@ -28,6 +28,19 @@ void DerivedBase::removeReader(Node* n) {
     readers_.erase(std::remove(readers_.begin(), readers_.end(), n), readers_.end());
 }
 
+float TextHeight(const Env& e, const TextStyle& st) {
+    au_font_metrics m;
+    m.ascent = m.descent = m.leading = 0;
+    au_font_metrics_get(e.face(st), e.sized(st), &m);
+    return m.ascent + m.descent + m.leading;
+}
+float BaselineIn(const Env& e, Rect r, const TextStyle& st) {
+    au_font_metrics m;
+    m.ascent = m.descent = m.leading = 0;
+    au_font_metrics_get(e.face(st), e.sized(st), &m);
+    return r.y + (r.h + m.ascent - m.descent) / 2;
+}
+
 
 namespace {
 
@@ -36,18 +49,6 @@ float text_h(const Env& e) {
     m.ascent = m.descent = m.leading = 0;
     au_font_metrics_get(e.font, e.size, &m);
     return m.ascent + m.descent + m.leading;
-}
-float text_h(const Env& e, const TextStyle& st) {
-    au_font_metrics m;
-    m.ascent = m.descent = m.leading = 0;
-    au_font_metrics_get(e.face(st), e.sized(st), &m);
-    return m.ascent + m.descent + m.leading;
-}
-float baseline_in(const Env& e, Rect r, const TextStyle& st) {
-    au_font_metrics m;
-    m.ascent = m.descent = m.leading = 0;
-    au_font_metrics_get(e.face(st), e.sized(st), &m);
-    return r.y + (r.h + m.ascent - m.descent) / 2;
 }
 // One mapping from a widget's own flags to the six states, so every list-like widget asks the same
 // question (8.5). "Hover loses to the selection" and "a focused selection is a different picture
@@ -191,7 +192,7 @@ public:
     Size Measure(const Env& e, Constraints) override {
         laid_ = str();
         return Size{au_text_width(e.face(st_), e.sized(st_), str().c_str(), -1) + pad.l + pad.r,
-                    text_h(e, st_) + pad.t + pad.b};
+                    TextHeight(e, st_) + pad.t + pad.b};
     }
 
     // A bound label's WIDTH is its text, so new text is a new layout.
@@ -207,7 +208,7 @@ public:
     void Draw(au_surface* s, const Env& e) override {
         const Rect in = inner();
         au_text_draw(s, e.face(st_), e.sized(st_), str().c_str(), -1, in.x,
-                     baseline_in(e, in, st_), e.ink(st_));
+                     BaselineIn(e, in, st_), e.ink(st_));
     }
     void SetStyle(const TextStyle& st) override {
         const bool keep_bold = st_.bold && !st.bold;   // Bold("x") must stay bold unless asked
@@ -234,7 +235,7 @@ public:
 
     Size Measure(const Env& e, Constraints) override {
         const float w = au_text_width(e.face(st_), e.sized(st_), l_.c_str(), -1);
-        return Size{w + e.unit * 3, text_h(e, st_) + e.unit * 1.75f};
+        return Size{w + e.unit * 3, TextHeight(e, st_) + e.unit * 1.75f};
     }
     void SetStyle(const TextStyle& st) override { st_ = st; }
     void Draw(au_surface* s, const Env& e) override {
@@ -248,7 +249,7 @@ public:
         if (focused_) au_stroke_rect(s, frame.box(), e.accent, 2);
         const float tw = au_text_width(e.face(st_), e.sized(st_), l_.c_str(), -1);
         au_text_draw(s, e.face(st_), e.sized(st_), l_.c_str(), -1, frame.x + (frame.w - tw) / 2,
-                     baseline_in(e, frame, st_), !on ? e.dim : (down_ ? e.surface : e.ink(st_)));
+                     BaselineIn(e, frame, st_), !on ? e.dim : (down_ ? e.surface : e.ink(st_)));
     }
     void OnEnter() override { over_ = true; }
     void OnLeave() override { over_ = false; down_ = false; }
@@ -497,10 +498,10 @@ public:
     }
 
     Size Measure(const Env& e, Constraints) override {
-        box_ = text_h(e, st_) + e.unit * 0.25f;
+        box_ = TextHeight(e, st_) + e.unit * 0.25f;
         const float w = l_.empty() ? 0 : au_text_width(e.face(st_), e.sized(st_), l_.c_str(), -1);
         const float lead = sw_ ? box_ * 1.9f : box_;
-        return Size{lead + (l_.empty() ? 0 : e.unit * 0.75f + w), std::max(box_, text_h(e, st_)) + e.unit * 0.5f};
+        return Size{lead + (l_.empty() ? 0 : e.unit * 0.75f + w), std::max(box_, TextHeight(e, st_)) + e.unit * 0.5f};
     }
     void SetStyle(const TextStyle& st) override { st_ = st; }
 
@@ -534,7 +535,7 @@ public:
         if (!l_.empty()) {
             const float lead = sw_ ? box_ * 1.9f : box_;
             au_text_draw(s, e.face(st_), e.sized(st_), l_.c_str(), -1,
-                         frame.x + lead + e.unit * 0.75f, baseline_in(e, frame, st_), e.ink(st_));
+                         frame.x + lead + e.unit * 0.75f, BaselineIn(e, frame, st_), e.ink(st_));
         }
     }
 
@@ -581,7 +582,7 @@ public:
     }
 
     Size Measure(const Env& e, Constraints c) override {
-        knob_ = text_h(e, st_) * 0.6f;
+        knob_ = TextHeight(e, st_) * 0.6f;
         // As wide as it is given. A slider's width IS its resolution: a narrow one cannot
         // express the values it claims to, so it takes the room rather than picking a number.
         return Size{c.max_w >= 0 ? c.max_w : 160, knob_ * 2 + e.unit * 0.5f};
