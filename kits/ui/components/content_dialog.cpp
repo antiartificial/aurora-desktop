@@ -1,4 +1,5 @@
 #include "content_dialog.h"
+#include "../text_util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -115,7 +116,7 @@ private:
                 }
                 size_t start = 0;
                 while (start < word.size()) {
-                    const size_t take = prefix_that_fits(e, word, start, width);
+                    const size_t take = prefix_that_fits(e.font, e.size, word, start, width);
                     if (start + take >= word.size()) {
                         cur = word.substr(start);
                         break;
@@ -135,23 +136,6 @@ private:
             }
         }
         if (!cur.empty()) lines_.push_back(cur);
-    }
-
-    // Binary search over the kept length, the same shape the list's elide uses: measuring every
-    // prefix would be one shaping call per character of every long word.
-    size_t prefix_that_fits(const Env& e, const std::string& s, size_t start, float width) {
-        size_t lo = 1, hi = s.size() - start, best = 1;
-        while (lo <= hi) {
-            const size_t mid = (lo + hi) / 2;
-            if (au_text_width(e.font, e.size, s.substr(start, mid).c_str(), (int)mid) <= width) {
-                best = mid;
-                lo = mid + 1;
-            } else {
-                if (mid == 1) break;
-                hi = mid - 1;
-            }
-        }
-        return best;
     }
 
     std::string text_;

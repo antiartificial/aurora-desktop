@@ -1,4 +1,5 @@
 #include "info_bar.h"
+#include "../text_util.h"
 
 #include <algorithm>
 #include <vector>
@@ -36,26 +37,6 @@ float pad_v(const Env& e) { return e.unit * 0.5f; }
 
 // Everything left of the message: the stripe, the mark, and the space between them.
 float lead(const Env& e) { return stripe_w(e) + gap(e) + mark_size(e) + gap(e); }
-
-// End-elision by BINARY SEARCH over the kept length, the same rule the list uses for cells: a
-// message that does not fit must say so with an ellipsis rather than be cut mid-word by the clip
-// rectangle, which reads as a rendering fault instead of as "there is more". Binary search and
-// not one character at a time because each step is a shaping call.
-std::string elide_text(au_font f, float size, const std::string& t, float maxw) {
-    if (au_text_width(f, size, t.c_str(), -1) <= maxw) return t;
-    const char* dots = "...";
-    if (au_text_width(f, size, dots, -1) > maxw) return std::string();
-    size_t lo = 0, hi = t.size();
-    while (lo < hi) {
-        const size_t mid = (lo + hi + 1) / 2;
-        const std::string cand = t.substr(0, mid) + dots;
-        if (au_text_width(f, size, cand.c_str(), -1) <= maxw) lo = mid;
-        else hi = mid - 1;
-    }
-    // Never split a UTF-8 sequence: a byte cut leaves a replacement glyph at the end.
-    while (lo > 0 && (static_cast<unsigned char>(t[lo]) & 0xC0) == 0x80) --lo;
-    return t.substr(0, lo) + dots;
-}
 
 // The mark is a SHAPE as well as a colour. Three severities that differ only in hue are three
 // states that render alike for anyone who cannot separate red from amber, which this codebase
@@ -147,7 +128,7 @@ public:
         const float tx = mark.x + mark.w + gap(e);
         const float trail = action_ ? act_.w + gap(e) : 0.0f;
         const float avail = std::max(0.0f, band.x + band.w - pad_h(e) - trail - tx);
-        const std::string shown = elide_text(e.face(st_), e.sized(st_), msg_, avail);
+        const std::string shown = elide_end(e.face(st_), e.sized(st_), msg_, avail);
         au_text_draw(s, e.face(st_), e.sized(st_), shown.c_str(), -1, tx,
                      BaselineIn(e, band, st_), e.ink(st_));
 

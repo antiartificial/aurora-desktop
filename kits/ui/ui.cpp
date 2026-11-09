@@ -2,6 +2,7 @@
 // the reasoning.
 
 #include "ui.h"
+#include "text_util.h"
 
 #include <algorithm>
 #include <map>
@@ -812,55 +813,6 @@ void draw_icon(au_surface* s, Rect r, const IconSpec& sp, double scale, bool on_
 // Middle for a name, end for anything else. The middle is not a preference: truncating the tail
 // of a file name hides the extension, which is the part that says what the thing is.
 namespace {
-
-// A UTF-8 code point boundary at or before `i`, so an elision never cuts a character in half.
-size_t utf8_back(const std::string& s, size_t i) {
-    while (i > 0 && i < s.size() && ((unsigned char)s[i] & 0xC0) == 0x80) i--;
-    return i;
-}
-
-std::string elide_middle(au_font f, float size, const std::string& t, float maxw) {
-    if (maxw <= 0) return std::string();
-    if (au_text_width(f, size, t.c_str(), -1) <= maxw) return t;
-    const char* ell = "\xe2\x80\xa6";
-    if (t.size() <= 4) return ell;
-    size_t lo = 0, hi = t.size();
-    std::string best = ell;
-    while (lo <= hi) {
-        const size_t keep = (lo + hi) / 2;
-        const size_t half = utf8_back(t, keep / 2);
-        const size_t tail = utf8_back(t, t.size() - (keep - keep / 2));
-        const std::string cand = t.substr(0, half) + ell + t.substr(tail);
-        if (au_text_width(f, size, cand.c_str(), -1) <= maxw) {
-            best = cand;
-            lo = keep + 1;
-        } else {
-            if (keep == 0) break;
-            hi = keep - 1;
-        }
-    }
-    return best;
-}
-
-std::string elide_end(au_font f, float size, const std::string& t, float maxw) {
-    if (maxw <= 0) return std::string();
-    if (au_text_width(f, size, t.c_str(), -1) <= maxw) return t;
-    const char* ell = "\xe2\x80\xa6";
-    size_t lo = 0, hi = t.size();
-    std::string best = ell;
-    while (lo <= hi) {
-        const size_t keep = utf8_back(t, (lo + hi) / 2);
-        const std::string cand = t.substr(0, keep) + ell;
-        if (au_text_width(f, size, cand.c_str(), -1) <= maxw) {
-            best = cand;
-            lo = (lo + hi) / 2 + 1;
-        } else {
-            if ((lo + hi) / 2 == 0) break;
-            hi = (lo + hi) / 2 - 1;
-        }
-    }
-    return best;
-}
 
 // ---- the focus halo -----------------------------------------------------------------------------
 //

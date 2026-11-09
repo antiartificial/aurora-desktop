@@ -15,6 +15,7 @@
 #pragma once
 
 #include "../ui.h"
+#include "../text_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,36 +25,6 @@
 namespace atlas {
 
 using namespace aurora::ui;
-
-// The longest prefix+suffix of `t` that fits in `room`, joined by a horizontal ellipsis. The
-// middle goes because the two ends are what identify a path or a sentence; an end-elided status
-// line loses the thing that just happened.
-inline std::string middle_elide(au_font f, float size, const std::string& t, float room) {
-    if (room <= 0) return std::string();
-    if (au_text_width(f, size, t.c_str(), -1) <= room) return t;
-    static const char* kEll = "\xe2\x80\xa6";
-    const float ew = au_text_width(f, size, kEll, -1);
-    if (ew > room) return std::string();
-    // Byte positions on UTF-8 boundaries only, so a cut never lands inside a character.
-    std::vector<size_t> cut;
-    for (size_t i = 0; i <= t.size(); i++)
-        if (i == t.size() || ((unsigned char)t[i] & 0xC0) != 0x80) cut.push_back(i);
-    // Grow the two ends one character at a time, head first, while they still fit.
-    size_t head = 0, tail = cut.size() - 1;
-    std::string best = kEll;
-    for (bool from_head = true;; from_head = !from_head) {
-        const size_t nh = from_head ? head + 1 : head;
-        const size_t nt = from_head ? tail : tail - 1;
-        if (nh >= nt) break;
-        const std::string cand =
-            t.substr(0, cut[nh]) + kEll + t.substr(cut[nt], t.size() - cut[nt]);
-        if (au_text_width(f, size, cand.c_str(), -1) > room) break;
-        best = cand;
-        head = nh;
-        tail = nt;
-    }
-    return best;
-}
 
 // Which colour role the band is filled with, and which edge carries its hairline. Roles, not
 // colours: the band is drawn from the Env it is handed, so a theme change is a theme change.
@@ -163,11 +134,11 @@ public:
         // What the right half may have is what the left does not want, less the gap. This is
         // the whole point of the node: the number comes from the other half, not from a guess.
         const float room = std::max(0.0f, frame.w - std::min(lw, frame.w) - gap);
-        const std::string rs = middle_elide(em, cap, right, room);
+        const std::string rs = elide_middle(em, cap, right, room);
         const float rw = au_text_width(em, cap, rs.c_str(), -1);
         const std::string ls = lw <= frame.w - (rs.empty() ? 0 : rw + gap)
                                    ? left
-                                   : middle_elide(e.font, cap, left,
+                                   : elide_middle(e.font, cap, left,
                                                   frame.w - (rs.empty() ? 0 : rw + gap));
         au_text_draw(s, e.font, cap, ls.c_str(), -1, frame.x, base, e.dim);
         if (!rs.empty())
