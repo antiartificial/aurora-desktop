@@ -930,8 +930,12 @@ fn an_allowed_action_shows_a_receipt_line_naming_the_artifact() {
     let (c, l) = band_with_bus(dir.path(), &bus);
 
     click_label(&c, &l, "Open");
+    // Wait on the band's own text, not on a log flag: the log carries a pending line too, so
+    // "receipt=true" can be present while the newest layout still reads "asking the controller".
     wait_for("the receipt on the band", || {
-        c.log().contains("receipt=true")
+        layouts(&c.log())
+            .get(PHOTOS)
+            .is_some_and(|l| l.text.iter().any(|t| t.0.contains("holiday-open.png")))
     });
 
     // The click was one ui.act for ONE action, naming the app and the id the
@@ -980,8 +984,13 @@ fn a_refused_action_shows_the_controllers_message_and_no_receipt() {
     // Wait for the CONTROLLER's answer, not merely some non-receipt state:
     // "asking the controller…" is also `receipt=false`, so waiting on that
     // would let the test read the bus before the reply had landed.
+    // Wait on the BAND, not on the log: band text is logged with spaces encoded as underscores, and
+    // "Rename refused:" with a space matched an unrelated line while the band still showed the
+    // pending placeholder. That is why this test could pass alone and fail in a full run.
     wait_for("the refusal on the band", || {
-        c.log().contains("Rename refused:")
+        layouts(&c.log())
+            .get(PHOTOS)
+            .is_some_and(|l| l.text.iter().any(|t| t.0.starts_with("Rename_refused:_")))
     });
 
     let req = seen.lock().unwrap().clone();
