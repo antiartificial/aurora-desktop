@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"sort"
 
@@ -42,6 +43,14 @@ import (
 // chrome is describing the same surface again, not adding a second one, and
 // two descriptors for one app would leave the compositor choosing between
 // claims the app never meant to make together.
+//
+// # HOW LONG IT LASTS
+//
+// The stored descriptor is bound to the session that published it and is
+// dropped when that session has no connection left; lifetime.go holds the
+// rule and says why it is a session and not a deadline. Publishing records
+// which daemon connections carry the caller's identity, which is why the bind
+// happens here and not in the store.
 func (s *Service) publish(req proto.Envelope) (any, *invoke.Error) {
 	var q struct {
 		Surface json.RawMessage `json:"surface"`
@@ -78,34 +87,42 @@ func (s *Service) publish(req proto.Envelope) (any, *invoke.Error) {
 			Msg:    "the published surface does not survive canonicalisation",
 			Detail: err.Error()}
 	}
-	s.setPublished(canon)
+	s.setPublished(publication{d: canon, from: req.From, bound: s.bind(context.Background(), req.From)})
 	return map[string]any{"ok": true}, nil
 }
 
-// setPublished records d under its app id, replacing any earlier descriptor.
-func (s *Service) setPublished(d surface.Descriptor) {
+// setPublished records p under its app id, replacing any earlier descriptor.
+func (s *Service) setPublished(p publication) {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 	if s.published == nil {
-		s.published = make(map[string]surface.Descriptor)
+		s.published = make(map[string]publication)
 	}
-	s.published[d.App] = cloneDescriptor(d)
+	p.d = cloneDescriptor(p.d)
+	s.published[p.d.App] = p
 }
 
-// Published returns every surface published over the bus, ordered by app id
-// and already canonical (actions and grants sorted).
+// Published returns every surface published over the bus whose publisher is
+// still connected, ordered by app id and already canonical (actions and
+// grants sorted).
 //
 // It is the set surface.list@v1 answers with, exported so an in-process reader
 // sees exactly what the wire would carry instead of rebuilding the rule.
 // Manifest-derived descriptors are deliberately absent: registry.describe@v1
 // covers those under its own gate, and mixing them in would let a manifest
 // claim the authority of a person's grant merely by sharing an array.
+//
+// It reaps first: the lifetime rule is applied where the set is read, so a
+// descriptor whose publisher is gone is never observed. That costs one
+// bus.inspect@v1 round trip per call, which is why the compositor's polling
+// interval (2 s) is the real rate.
 func (s *Service) Published() []surface.Descriptor {
+	s.reap()
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 	out := make([]surface.Descriptor, 0, len(s.published))
-	for _, d := range s.published {
-		out = append(out, cloneDescriptor(d))
+	for _, p := range s.published {
+		out = append(out, cloneDescriptor(p.d))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].App < out[j].App })
 	return out

@@ -167,7 +167,11 @@ func main() {
 	}
 	log.Printf("registered service %q on %s", config.Service, *sock)
 
-	svc := &service.Service{Reg: reg, Inv: inv, ThemeDir: *themeDir}
+	svc := &service.Service{Reg: reg, Inv: inv, ThemeDir: *themeDir,
+		// The lifetime rule for surface.publish@v1: a publication ends when the
+		// bus connection that carried it is gone, and busd's client table is
+		// the only account of that (lifetime.go).
+		Peers: service.BusPeers{C: c}, Logf: log.Printf}
 	if *themeDir == "" {
 		log.Printf("no --theme-dir: system.pointer@v1 and system.keyboard@v1 will report unavailable (the other system verbs read /sys and need no configuration)")
 	} else {

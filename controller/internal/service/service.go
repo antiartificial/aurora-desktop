@@ -11,7 +11,6 @@ import (
 	"github.com/antiartificial/aurora/bus/proto"
 	"github.com/antiartificial/aurora/contracts/manifest"
 	"github.com/antiartificial/aurora/contracts/plumb"
-	"github.com/antiartificial/aurora/contracts/surface"
 	"github.com/antiartificial/aurora/controller/internal/apps"
 	"github.com/antiartificial/aurora/controller/internal/invoke"
 	"github.com/antiartificial/aurora/controller/internal/prov"
@@ -44,12 +43,28 @@ type Service struct {
 	// NetLister is the kernel interface list; nil means the real netlink call.
 	NetLister sysnet.Lister
 
+	// Peers is the bus's client table, which is how a publication learns that
+	// its publisher is gone (see lifetime.go). nil means no lifetime rule: the
+	// in-process tests and any embedder that never wires one keep publications
+	// forever, which is exactly the bug this field exists to end, so
+	// controllerd always sets it.
+	Peers Peers
+	// Logf receives the lifetime rule's decisions (a publication ending, a
+	// client-table read failing). nil means quiet.
+	Logf func(format string, args ...any)
+
 	// published holds the surfaces apps announced over surface.publish@v1,
-	// keyed by app id. Serve answers each request in its own goroutine on a
-	// Service that every connection shares, so the map needs a lock; the zero
-	// value is ready to use, because most constructors are struct literals.
+	// keyed by app id, each with the publisher session that keeps it alive.
+	// Serve answers each request in its own goroutine on a Service that every
+	// connection shares, so the map needs a lock; the zero value is ready to
+	// use, because most constructors are struct literals.
 	pubMu     sync.Mutex
-	published map[string]surface.Descriptor
+	published map[string]publication
+
+	// peerMu guards peerErr, the last failed client-table read, so one outage
+	// is logged once rather than every time the set is read.
+	peerMu  sync.Mutex
+	peerErr string
 }
 
 // audio is Audio, or the real exec.
@@ -134,6 +149,11 @@ func (s *Service) dispatch(req proto.Envelope) (out any, e *invoke.Error) {
 		// Exactly the published set, canonicalised. list.go says why nothing
 		// manifest-derived is mixed in and who may read it.
 		return s.listSurfaces(req)
+	case "surface.withdraw@v1":
+		// The publisher's own way out, for a window that closes while its
+		// process lives on (withdraw.go). It is not what makes a dead
+		// publisher's descriptor go away -- lifetime.go does that.
+		return s.withdraw(req)
 	case "registry.launch@v1", "registry.stop@v1":
 		// A window is the user's to open and close. A domain's app asking the
 		// controller to start another app (inside another domain, with a

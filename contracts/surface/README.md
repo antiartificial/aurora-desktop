@@ -53,10 +53,17 @@ So an app can also publish its own:
 |---|---|---|
 | `surface.publish@v1` | `{"surface": <Descriptor>}` | `{"ok": true}` |
 | `surface.list@v1` | `{}` | `{"surfaces": [<Descriptor>, ...]}` |
+| `surface.withdraw@v1` | `{"app": "<id>"}` | `{"ok": true, "withdrawn": <bool>}` |
 
 The compositor's relay asks `apps@v1` + `describe@v1` for manifest apps and `surface.list@v1` for
 published ones, merging the two: a publication wins on the same app id, because it is the app's own
 claim about itself while `describe` is the manifest's.
+
+A publication lasts as long as the bus session that made it: the controller records the daemon
+connections that carried the caller's identity at publish time and drops the descriptor when none of
+them is connected any more, so an app that quits cannot leave a surface for the next process to
+inherit. `surface.withdraw@v1` is the same end, taken early and on purpose, behind the same caller
+rule as publish. The rule and what it does not cover are decision 0027.
 
 ## Where it is enforced
 
@@ -76,5 +83,6 @@ claim about itself while `describe` is the manifest's.
   the action-authority question above is settled, because the band also carries grants.
 - The relay polls every 2 s rather than subscribing: the bus session wire is request/reply.
 - A header binds to the first window of an app, on one output.
-- Publications live in the controller's memory and are never removed: a restart forgets them, and an
-  app that quits leaves a stale descriptor behind.
+- Publications live in the controller's memory, so a controller restart forgets them. An app that
+  quits no longer leaves a stale descriptor behind (decision 0027); one whose identity is shared by
+  another live process of the same name is kept while that process is connected.
