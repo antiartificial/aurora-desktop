@@ -75,6 +75,15 @@ bool parse_action(const std::string& name, Parsed* p, std::string* why) {
         if (why) *why = "an act: node has no verb";
         return false;
     }
+    // The verb is a plain verb name; a capability class is a separate claim (the descriptor's
+    // grants), never part of the action's name. Without this, "act:open@ui:write" mints the id
+    // "open@ui:write", which no app implements, and the button is silently dead.
+    if (p->verb.find(':') != std::string::npos) {
+        if (why) *why = "act:" + p->verb +
+                        " names a capability class in the verb; an action's class is not "
+                        "part of its name";
+        return false;
+    }
     return true;
 }
 
@@ -179,6 +188,14 @@ bool SurfaceOk(const SurfaceDescriptor& d, std::string* why) {
     for (const Action& a : d.actions) {
         if (a.id.empty()) {
             if (why) *why = "surface: an action has no id";
+            return false;
+        }
+        // The same rule parse_action enforces on act: names: a verb is a plain verb name, and a
+        // capability class in it is a mistake even when the descriptor was built by hand.
+        if (a.id.find(':') != std::string::npos) {
+            if (why) *why = "surface: action \"" + a.id +
+                            "\" names a capability class in the verb; an action's class is not "
+                            "part of its name";
             return false;
         }
         if (!seen.insert(a.id).second) {

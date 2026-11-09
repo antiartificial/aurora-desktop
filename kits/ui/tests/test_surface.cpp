@@ -400,6 +400,34 @@ int main() {
 
     // ---- the refusals -------------------------------------------------------------------
     std::string bad;
+
+    // The verb is a plain verb name; a capability class belongs in grants, not the name. Before
+    // this rule the name parsed and minted "open@ui:write", an id no app implements -- a dead
+    // button with no diagnostic.
+    check(SurfaceJson(VStack({Label("a").name("act:open"), Label("b").name("act:save#write")}),
+                      "a", "t", {}, &bytes, &why),
+          "plain verbs, with and without an effect, still encode");
+    check(bytes.find(R"({"id":"save","label":"save","effect":"write"})") != std::string::npos,
+          "act:save#write is the plain verb save with effect write");
+
+    check(!SurfaceJson(Label("x").name("act:open@ui:write"), "a", "t", {}, &bad, &why),
+          "a capability class in an act: verb is refused, not minted as an id");
+    const std::string class_why =
+        "act:open@ui:write names a capability class in the verb; "
+        "an action's class is not part of its name";
+    check(why == class_why, "the refusal names the mistake");
+    if (why != class_why) std::printf("      why: %s\n", why.c_str());
+
+    check(!SurfaceJson(Label("x").name("act:open=Open#ui:write"), "a", "t", {}, &bad, &why),
+          "a capability class where an effect belongs is refused");
+    check(why.find("ui:write") != std::string::npos, "the refusal names the bogus effect");
+
+    // A colon in the label is prose, not a class, so it stays legal.
+    check(SurfaceJson(Label("x").name("act:open=Open: file#read"), "a", "t", {}, &bytes, &why) &&
+              bytes.find(R"({"id":"open","label":"Open: file","effect":"read"})") !=
+                  std::string::npos,
+          "a colon in a label is not mistaken for a capability class");
+
     check(!SurfaceJson(VStack({Label("a").name("act:open"), Label("b").name("act:open=Open")}),
                        "a", "t", {}, &bad, &why),
           "two actions claiming one id are refused");
@@ -407,6 +435,7 @@ int main() {
 
     check(!SurfaceJson(Label("x").name("act:#write"), "a", "t", {}, &bad, &why),
           "an act: node with no verb is refused");
+    check(why.find("no verb") != std::string::npos, "the refusal says the verb is missing");
 
     check(!SurfaceJson(Label("x").name("act:x#destroy"), "a", "t", {}, &bad, &why),
           "an effect outside read/write/nominal is refused, not emitted");
@@ -421,6 +450,16 @@ int main() {
     broken.actions.push_back(Action{"x", "X again", "read", {}});
     check(!SurfaceJson(broken, &bad, &why), "SurfaceJson validates what it is handed");
     check(!SurfaceOk(broken, &why), "SurfaceOk says why a descriptor cannot be drawn");
+
+    // A descriptor built by hand does not pass through parse_action, so SurfaceOk enforces the
+    // same plain-verb rule: the rejection cannot be bypassed by constructing an Action directly.
+    SurfaceDescriptor by_hand;
+    by_hand.app = "a";
+    by_hand.actions.push_back(Action{"open@ui:write", "Open", "write", {}});
+    check(!SurfaceOk(by_hand, &why), "a hand-built id with a capability class is refused");
+    check(why.find("capability class") != std::string::npos,
+          "the refusal says the id names a capability class");
+    check(!SurfaceJson(by_hand, &bad, &why), "SurfaceJson refuses the same hand-built id");
 
     // A refused encode must not leave half a document in the caller's string.
     std::string untouched = "keep";
