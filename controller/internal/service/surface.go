@@ -1,8 +1,11 @@
 package service
 
 import (
+	"sort"
+
 	"github.com/antiartificial/aurora/contracts/manifest"
 	"github.com/antiartificial/aurora/contracts/surface"
+	"github.com/antiartificial/aurora/controller/internal/apps"
 )
 
 // surfaceEffect maps a manifest effect onto the surface contract's three
@@ -22,17 +25,53 @@ func surfaceEffect(e manifest.Effect) string {
 	return ""
 }
 
-// windowSurface is the descriptor of one app's window: its identity, and its
-// verbs as the actions the chrome offers. It reads the manifest's verbs rather
-// than one verb because a Descriptor describes a whole surface, and the shell
-// draws the whole set; the caller's per-verb reply fields are built separately.
+// descriptorGrants is the app's manifest-level [capabilities] section in the
+// descriptor's own vocabulary ("path:<p>", "device:<d>", "ui:<class>"). It is
+// the same set heldCapabilities polices actions against -- the manifest
+// validator already held every verb capability to one of these -- and it is
+// what the shell draws as the band's grants chip. Network hosts are left out
+// for the same reason they are left out there: the controller composes no host
+// grant, so listing one would claim access the app does not hold. The result
+// is sorted so the descriptor is canonical before Marshal, which sorts again
+// but must not be the only thing making it so. It is never nil: an app with no
+// capabilities holds an empty set, not an unknown one.
+func descriptorGrants(c manifest.Capabilities) []string {
+	out := make([]string, 0, len(c.Paths)+len(c.Devices)+len(c.UI))
+	for _, p := range c.Paths {
+		out = append(out, "path:"+p.Path)
+	}
+	for _, d := range c.Devices {
+		out = append(out, "device:"+d)
+	}
+	for _, u := range c.UI {
+		out = append(out, "ui:"+u)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// windowSurface is the descriptor of one app's window: its identity, the whole
+// set of grants the app holds, and its verbs as the actions the chrome offers.
+// It reads the manifest's verbs rather than one verb because a Descriptor
+// describes a whole surface, and the shell draws the whole set; the caller's
+// per-verb reply fields are built separately.
 //
-// The action's grants are the verb's declared capability references, unchanged.
-// They are what the manifest asked for, not what the controller inferred from a
-// call, and the manifest validator has already held each to an app-level
-// declaration.
-func windowSurface(appID, title string, verbs []manifest.Verb) surface.Descriptor {
-	d := surface.Descriptor{App: appID, Title: title, Actions: make([]surface.Action, 0, len(verbs))}
+// The descriptor's top-level grants are the app's manifest capabilities: the
+// band's grants chip is drawn from that field, so a descriptor that carried
+// only per-action grants would render every window as holding nothing.
+//
+// The action's grants are the verb's declared capability references,
+// unchanged. They are what the manifest asked for, not what the controller
+// inferred from a call, and the manifest validator has already held each to an
+// app-level declaration.
+func windowSurface(app *apps.App) surface.Descriptor {
+	verbs := app.Manifest.Verbs
+	d := surface.Descriptor{
+		App:     app.ID(),
+		Title:   app.Manifest.App.Name,
+		Actions: make([]surface.Action, 0, len(verbs)),
+		Grants:  descriptorGrants(app.Manifest.Capabilities),
+	}
 	for _, v := range verbs {
 		d.Actions = append(d.Actions, surface.Action{
 			ID:     v.Name,

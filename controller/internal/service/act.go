@@ -159,7 +159,7 @@ func (s *Service) act(req proto.Envelope) (any, *invoke.Error) {
 // window cannot answer for another app.
 func surfaceFor(app *apps.App, raw json.RawMessage) (surface.Descriptor, *invoke.Error) {
 	if len(raw) == 0 {
-		return windowSurface(app.ID(), app.Manifest.App.Name, app.Manifest.Verbs), nil
+		return windowSurface(app), nil
 	}
 	d, err := surface.Unmarshal(raw)
 	if err != nil {

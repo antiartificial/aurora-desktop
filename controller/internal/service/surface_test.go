@@ -7,8 +7,19 @@ import (
 
 	"github.com/antiartificial/aurora/contracts/manifest"
 	"github.com/antiartificial/aurora/contracts/surface"
+	"github.com/antiartificial/aurora/controller/internal/apps"
 	"github.com/antiartificial/aurora/controller/internal/domain"
 )
+
+// testApp is a loaded-app stand-in: windowSurface only reads identity, verbs
+// and the manifest capabilities, so a hand-built App is a faithful fixture.
+func testApp(id, title string, verbs []manifest.Verb, caps manifest.Capabilities) *apps.App {
+	return &apps.App{Manifest: &manifest.Manifest{
+		App:          manifest.App{ID: id, Name: title},
+		Verbs:        verbs,
+		Capabilities: caps,
+	}}
+}
 
 // TestWindowSurface checks the translation the controller performs between a
 // manifest's effects and the surface contract, and that a descriptor the
@@ -25,12 +36,17 @@ func TestWindowSurface(t *testing.T) {
 		name    string
 		app     string
 		verbs   []manifest.Verb
+		caps    manifest.Capabilities
 		wantErr string // "" means it must validate and marshal
 	}{
 		{
 			name:  "valid",
 			app:   "org.example.atlas",
 			verbs: []manifest.Verb{v("open@v1", manifest.EffectRead), v("save@v1", manifest.EffectWrite, "path:/tmp", "device:gpu")},
+			caps: manifest.Capabilities{
+				Paths:   []manifest.PathCap{{Path: "/tmp", Access: "write"}},
+				Devices: []string{"gpu"},
+			},
 		},
 		{
 			name: "all effects map up",
@@ -61,7 +77,7 @@ func TestWindowSurface(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			raw, err := windowSurface(c.app, "Atlas", c.verbs).Marshal()
+			raw, err := windowSurface(testApp(c.app, "Atlas", c.verbs, c.caps)).Marshal()
 			if c.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
 					t.Fatalf("want error containing %q, got %v", c.wantErr, err)
@@ -110,8 +126,83 @@ func TestWindowSurface(t *testing.T) {
 				if strings.Join(save.Grants, ",") != "device:gpu,path:/tmp" {
 					t.Fatalf("grants not sorted/preserved: %v", save.Grants)
 				}
+				// The band's grants chip is drawn from the descriptor's
+				// top-level grants, not the action's: an app holding /tmp and
+				// the gpu must say so once, sorted.
+				if strings.Join(d.Grants, ",") != "device:gpu,path:/tmp" {
+					t.Fatalf("top-level grants: %v", d.Grants)
+				}
 			}
 		})
+	}
+}
+
+// TestWindowSurfaceGrants pins the descriptor's top-level grants. The shell
+// draws the band's grants chip from that field alone (compositor header reads
+// desc.grants.len()), so it must be the app's manifest capabilities in the
+// descriptor's vocabulary -- the set the app holds, not just the union of what
+// its verbs happen to reference.
+func TestWindowSurfaceGrants(t *testing.T) {
+	app := testApp("org.example.atlas", "Atlas",
+		[]manifest.Verb{{Name: "open@v1", Summary: "open summary", Effect: manifest.EffectRead}},
+		manifest.Capabilities{
+			Paths:   []manifest.PathCap{{Path: "~/Docs", Access: "read"}, {Path: "/tmp", Access: "write"}},
+			Devices: []string{"gpu", "camera"},
+			UI:      []string{"read"},
+			// Network hosts are not composed into a grant, so they are not a
+			// descriptor grant either; heldCapabilities leaves them out too.
+			Network: []string{"example.com"},
+		})
+	got := windowSurface(app).Grants
+	want := "device:camera,device:gpu,path:/tmp,path:~/Docs,ui:read"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("top-level grants: got %v, want %s", got, want)
+	}
+	// The bytes must be exactly what the contract produces for the same
+	// claim: the controller adds no encoding of its own.
+	gotRaw, err := windowSurface(app).Marshal()
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	wantRaw, err := surface.Descriptor{
+		App:    "org.example.atlas",
+		Title:  "Atlas",
+		Grants: []string{"device:camera", "device:gpu", "path:/tmp", "path:~/Docs", "ui:read"},
+		Actions: []surface.Action{
+			{ID: "open@v1", Label: "open@v1", Effect: surface.EffectRead},
+		},
+	}.Marshal()
+	if err != nil {
+		t.Fatalf("marshal want: %v", err)
+	}
+	if string(gotRaw) != string(wantRaw) {
+		t.Fatalf("canonical bytes differ:\n got: %s\nwant: %s", gotRaw, wantRaw)
+	}
+}
+
+// TestWindowSurfaceNoCapabilities: a manifest with no [capabilities] section
+// holds an empty set, not an unknown one. The slice is non-nil so a caller
+// inspecting the descriptor sees "nothing" rather than "unset"; Marshal then
+// omits it, because the contract's omitempty does not distinguish the two.
+func TestWindowSurfaceNoCapabilities(t *testing.T) {
+	d := windowSurface(testApp("org.example.atlas", "Atlas",
+		[]manifest.Verb{{Name: "open@v1", Effect: manifest.EffectRead}}, manifest.Capabilities{}))
+	if d.Grants == nil {
+		t.Fatal("grants are nil: no capabilities is an empty set, not an unknown one")
+	}
+	if len(d.Grants) != 0 {
+		t.Fatalf("grants: %v", d.Grants)
+	}
+	raw, err := d.Marshal()
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, ok := fields["grants"]; ok {
+		t.Fatalf("empty grants must be omitted from the wire form: %s", raw)
 	}
 }
 
@@ -145,6 +236,11 @@ func TestDescribeCarriesSurface(t *testing.T) {
 	}
 	if s.App != "org.aurora.lumen" || s.Title != "Lumen" {
 		t.Fatalf("surface identity: %+v", s)
+	}
+	// The band's grants chip is drawn from the descriptor's top-level grants:
+	// Lumen's manifest holds the gpu and ~/Pictures, so the chip must say so.
+	if strings.Join(s.Grants, ",") != "device:gpu,path:~/Pictures" {
+		t.Fatalf("surface grants: %v", s.Grants)
 	}
 	var ids []string
 	for _, a := range s.Actions {

@@ -354,7 +354,7 @@ func (s *Service) describe(appID, verb string) (any, *invoke.Error) {
 	// makes the bytes canonical, and it validates first: a descriptor the shell
 	// could not draw or the controller could not police is refused here, as a
 	// structured error, rather than sent on for the shell to choke on.
-	sb, err := windowSurface(appID, a.Manifest.App.Name, a.Manifest.Verbs).Marshal()
+	sb, err := windowSurface(a).Marshal()
 	if err != nil {
 		return nil, &invoke.Error{Code: "bad_surface", Msg: "app " + appID + " has no drawable surface", Detail: err.Error()}
 	}
