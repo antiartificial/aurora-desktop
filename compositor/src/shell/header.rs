@@ -302,6 +302,77 @@ impl ActRelay {
     }
 }
 
+/// Everything one `prepare_surface_header` pass derived a band from.
+///
+/// Equality is the whole cache test: the texture key, the placement and the
+/// layout line are pure functions of these fields (plus fields of `Header` that
+/// a `Header` never changes after `new`), so equal inputs mean the stored
+/// texture, rect and `logged` line already describe this frame and the pass can
+/// be skipped. Strings are cloned only on the pass that replaces them — once
+/// per layout change, never once per frame.
+#[derive(Clone, PartialEq)]
+enum Prepared {
+    /// No mapped window of the descriptor's app: the band is hidden, and stays
+    /// hidden until a window appears.
+    Unbound,
+    /// Bound to one window.
+    Bound {
+        /// The window's surface id and client geometry, logical pixels.
+        window: (String, i32, i32, i32, i32),
+        /// Output size: the band is clamped to it and its width capped by it.
+        size: (i32, i32),
+        scale: f64,
+        font: f32,
+        /// Title-bar height the band is placed above.
+        bar: i32,
+        /// The descriptor's `key`, which is fixed for the life of a `Header`
+        /// (a replaced descriptor builds a new `Header`).
+        desc: String,
+        /// The notice drawn, `(receipt, text)`; `None` when there is none. The
+        /// same pair `notice_key` renders.
+        notice: Option<(bool, String)>,
+    },
+}
+
+impl Prepared {
+    /// Whether this pass's inputs equal the given ones, without building a
+    /// `Prepared` (which would clone the window id and notice every frame).
+    fn matches(
+        &self,
+        window: (&str, i32, i32, i32, i32),
+        size: (i32, i32),
+        scale: f64,
+        font: f32,
+        bar: i32,
+        desc: &str,
+        notice: Option<(bool, &str)>,
+    ) -> bool {
+        let Prepared::Bound {
+            window: (id, x, y, w, h),
+            size: (sw, sh),
+            scale: sc,
+            font: f,
+            bar: b,
+            desc: k,
+            notice: n,
+        } = self
+        else {
+            return false;
+        };
+        *id == window.0
+            && *x == window.1
+            && *y == window.2
+            && *w == window.3
+            && *h == window.4
+            && (*sw, *sh) == size
+            && *sc == scale
+            && *f == font
+            && *b == bar
+            && k == desc
+            && n.as_ref().map(|(r, t)| (*r, t.as_str())) == notice
+    }
+}
+
 /// A loaded header: its descriptor, and the texture the last prepare produced.
 pub struct Header {
     pub desc: Descriptor,
@@ -326,6 +397,10 @@ pub struct Header {
     shown: bool,
     /// The line last logged for this header, so a settled layout logs once.
     logged: String,
+    /// The inputs the last prepare pass derived this band from. When a frame's
+    /// inputs match, that pass is skipped: its texture, rect and log line are
+    /// still the ones already stored here.
+    prep: Option<Prepared>,
     /// Published over the bus rather than named with `--surface-header`.
     /// Live headers track the registry (`reconcile_surface_headers`); a
     /// fixture is a standing statement and keeps the older hide/return
@@ -348,6 +423,7 @@ impl Header {
             notice: None,
             shown: false,
             logged: String::new(),
+            prep: None,
             live: false,
         }
     }
@@ -958,15 +1034,21 @@ impl Shell {
         };
         let edge = (EDGE_GAP as f64 * scale).round() as i32;
         // `prepare` only has `&mut self`, and the renderer borrows nothing of it:
-        // split the fields the loop needs so a header can render into the text
-        // system while it is itself borrowed from the list.
-        let targets = self.surface_targets.clone();
+        // borrow each field the loop needs directly (they are disjoint), so a
+        // header can render into the text system while it is itself borrowed
+        // from the list, and the window snapshot is never copied per frame.
+        let targets = &self.surface_targets;
         let text = &mut self.text;
         for h in self.surface_headers.iter_mut() {
             let target = targets
                 .iter()
                 .find(|t| !h.desc.app.is_empty() && t.app == h.desc.app);
             let Some(t) = target else {
+                // Already known to have no window: nothing to hide, place or
+                // log, and the big `format!` below is not built at all.
+                if matches!(h.prep, Some(Prepared::Unbound)) {
+                    continue;
+                }
                 if h.shown {
                     tracing::info!("surface: header hidden app={} (no window)", h.desc.app);
                 }
@@ -974,15 +1056,28 @@ impl Shell {
                 h.rect = None;
                 // So a window that comes back logs its placement again.
                 h.logged.clear();
+                h.prep = Some(Prepared::Unbound);
                 continue;
             };
+            // Everything the rest of this pass computes from. Equal means the
+            // texture, rect and `logged` line on the header are already this
+            // frame's answer, so the pass is skipped outright: no key string, no
+            // `format!`, no upload, no log comparison.
+            let window = (t.id.as_str(), t.x, t.y, t.w, t.h);
+            let notice = h.notice.as_ref().map(|n| (n.receipt, n.text.as_str()));
+            if h.prep.as_ref().is_some_and(|p| {
+                p.matches(window, (size.w, size.h), scale, font, bar, &h.key, notice)
+            }) {
+                continue;
+            }
             // Never wider than the window it describes (nor than the output): a
             // band wider than its window would float over its neighbour and
             // describe the wrong surface.
             let avail = (t.w as f64).min(output_avail).max(120.0) as f32;
             // The answer is part of the picture, so it is part of the key: a
             // receipt that arrives or expires must repaint, and an unchanged
-            // one must not.
+            // one must not. Built only when an input changed, unlike the old
+            // path which formatted it every frame.
             let key = format!(
                 "{}|{}|{}|{}|{}",
                 h.key,
@@ -1022,7 +1117,9 @@ impl Shell {
             h.shown = true;
             // One line per settled layout. Tests read the geometry and the exact
             // strings from it, and `app`/`window` say WHICH surface this band is
-            // for, which is the whole point of the binding.
+            // for, which is the whole point of the binding. The line and the
+            // comparison are only reached when the key above changed, which is
+            // exactly when the line can differ; a settled band builds neither.
             let line = format!(
                 "app={} surface={} scale={scale} panel={},{},{},{} window={},{},{},{} grants={} text={}",
                 h.desc.app,
@@ -1052,6 +1149,15 @@ impl Shell {
                 tracing::info!("surface: header layout {line}");
                 h.logged = line;
             }
+            h.prep = Some(Prepared::Bound {
+                window: (t.id.clone(), t.x, t.y, t.w, t.h),
+                size: (size.w, size.h),
+                scale,
+                font,
+                bar,
+                desc: h.key.clone(),
+                notice: h.notice.as_ref().map(|n| (n.receipt, n.text.clone())),
+            });
         }
         Ok(())
     }
