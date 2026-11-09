@@ -177,6 +177,64 @@ func TestLaunchOfAnUnbuiltAppIsRefusedWithTheRegistrysReason(t *testing.T) {
 	}
 }
 
+// The launch table is how the controller maps a window's minted domain back to
+// its app: that is what lets the window publish its OWN surface and not
+// another app's. The entry must exist before the child can run, or a fast
+// app's first publish would be refused for lack of an owner.
+func TestLaunchRecordsTheWindowBeforeStartAndRegistersItSurfaceOnly(t *testing.T) {
+	iv, fk, _ := winInvoker(t, true)
+	fb := &fakeBus{}
+	iv.Bus = fb
+	var ownerAtStart string
+	var attestedAtStart bool
+	fk.StartHook = func(p *domain.FakeProc) *domain.FakeProc {
+		for _, line := range strings.Split(calls(fk), "\n") {
+			if name := strings.TrimPrefix(line, "start "); name != line {
+				ownerAtStart, attestedAtStart = iv.LaunchOwner(strings.Fields(name)[0])
+			}
+		}
+		return p
+	}
+	res, e := iv.Launch(t.Context(), LaunchRequest{App: "org.example.win"})
+	if e != nil {
+		t.Fatal(e, e.Detail)
+	}
+	if ownerAtStart != "org.example.win" {
+		t.Fatalf("at Start the launch table said owner=%q, want the app", ownerAtStart)
+	}
+	if !attestedAtStart {
+		t.Fatal("the launch table did not carry the bus attestation recorded for the window")
+	}
+	if len(fb.surface) != 1 || !fb.surface[0] {
+		t.Fatalf("window registered surfaceOnly=%v, want [true]", fb.surface)
+	}
+	if got, _ := iv.LaunchOwner(res.Domain); got != "org.example.win" {
+		t.Fatalf("LaunchOwner(%s) = %q", res.Domain, got)
+	}
+}
+
+// A window's ownership ends with it: once the process is gone the domain name
+// must authorise nothing, or a later publish for the app would still be
+// admitted by a table entry that outlived the window.
+func TestLaunchOwnerIsForgottenWhenTheWindowEnds(t *testing.T) {
+	iv, fk, _ := winInvoker(t, true)
+	var proc *domain.FakeProc
+	fk.StartHook = func(p *domain.FakeProc) *domain.FakeProc { proc = p; return p }
+	res, e := iv.Launch(t.Context(), LaunchRequest{App: "org.example.win"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	proc.Exit(0)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if app, _ := iv.LaunchOwner(res.Domain); app == "" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("the launch table still owns %s after the window ended", res.Domain)
+}
+
 // Stop ends a window and its teardown has run when Stop returns.
 func TestStopTearsTheDomainDown(t *testing.T) {
 	iv, fk, _ := winInvoker(t, true)

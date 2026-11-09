@@ -179,7 +179,7 @@ func (iv *Invoker) approveIn(ctx context.Context, app *apps.App, dname string, v
 		// compositor will ask busd about this identity. (A domain that does
 		// not exist yet has no identity; the prompt then names none and shows
 		// as unverified, which is true.)
-		_, registered = iv.domainIdentity(dname)
+		_, registered = iv.domainIdentity(dname, false)
 		req.DomainAttested = registered
 	}
 	if ap.AutoApprove {

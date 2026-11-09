@@ -94,6 +94,12 @@ func (s Store) BwrapArgs(m *Meta, ownUID bool) []string {
 		"--setenv", "AURORA_DOMAIN", m.Name,
 		"--setenv", "AURORA_DOMAIN_ID", ExecID(m),
 		"--setenv", "AURORA_BUS_SOCKET", "/run/aurora/bus.sock",
+		// AURORA_BUS_SOCKET is busprobe's and aurora-preflight's name for the
+		// same socket; the toolkit's BusClient reads AURORA_BUS_SOCK. Both are
+		// set because both are in use, and neither can be derived inside the
+		// domain: --clearenv wipes XDG_RUNTIME_DIR, which is what the toolkit
+		// would otherwise fall back to.
+		"--setenv", "AURORA_BUS_SOCK", "/run/aurora/bus.sock",
 		"--setenv", "TERM", termOr(),
 		"--chdir", "/domain/data")
 	if hasNet {

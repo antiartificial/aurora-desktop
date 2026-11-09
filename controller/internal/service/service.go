@@ -312,7 +312,7 @@ func (s *Service) plumb(q plumb.Request, from string) plumb.Reply {
 // cannot find the looser of the two paths.
 func (s *Service) surfaceCaller(from, app string) *invoke.Error {
 	if _, isDomain := ctlsurface.DomainOf(from); isDomain {
-		if e := ctlsurface.Permit(from, app, func(name, appID string) bool { return name == invoke.DomainName(appID) }); e != nil {
+		if e := ctlsurface.Permit(from, app, s.ownedBy); e != nil {
 			return &invoke.Error{Code: e.Code, Msg: e.Message, Detail: e.Detail}
 		}
 		return nil
@@ -323,6 +323,22 @@ func (s *Service) surfaceCaller(from, app string) *invoke.Error {
 			Detail: fmt.Sprintf("caller %q is neither the session user nor the domain of %s", from, app)}
 	}
 	return nil
+}
+
+// ownedBy answers whether a bus domain name is the domain of appID: a verb
+// domain is named by invoke.DomainName, and a launched window is found in the
+// launch table, because its name is minted per launch. The nil guard is for
+// in-process tests that build a Service without an Invoker; they have no
+// launched windows, which is exactly false.
+func (s *Service) ownedBy(name, appID string) bool {
+	if name == invoke.DomainName(appID) {
+		return true
+	}
+	if s.Inv == nil {
+		return false
+	}
+	owner, _ := s.Inv.LaunchOwner(name)
+	return owner == appID
 }
 
 func (s *Service) describe(appID, verb string) (any, *invoke.Error) {

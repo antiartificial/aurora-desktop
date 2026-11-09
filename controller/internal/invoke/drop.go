@@ -255,7 +255,7 @@ func (iv *Invoker) Drop(ctx context.Context, req DropRequest) (*DropResult, *Err
 		g := prov.Grant{Path: it.path, Mode: req.Mode, Source: prov.SourcePowerbox}
 		gs := []prov.Grant{g}
 		cs := iv.mintCapsTTL(gs, 0)
-		ident, _ := iv.domainIdentity(req.Domain)
+		ident, _ := iv.domainIdentity(req.Domain, false)
 		iv.announceHeld(gs[0], ident, appID)
 		rec := &dropRec{DropGrant: DropGrant{ID: m.ID, Host: it.path, Guest: m.Guest, Mode: req.Mode, Dir: m.Dir, Source: prov.SourcePowerbox, Ticket: nonce, Cap: gs[0].Cap}, caps: cs}
 		st.mu.Lock()

@@ -19,25 +19,26 @@ type Client struct {
 	Timeout time.Duration // default 5s
 }
 
-func (b Client) call(verb string, identity, path, cgroup string) error {
+func (b Client) call(verb string, payload any) error {
 	t := b.Timeout
 	if t == 0 {
 		t = 5 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), t)
 	defer cancel()
-	_, err := b.C.Control(ctx, verb, map[string]string{"identity": identity, "path": path, "cgroup": cgroup})
+	_, err := b.C.Control(ctx, verb, payload)
 	return err
 }
 
 // AddDomain registers identity at the socket path with the domain's cgroup
 // (`domain cgroup <name>`), which is what lets busd attest connections to it
 // and lets the compositor verify the domain. An empty cgroup registers it
-// unattestable. A domain busd already has
+// unattestable. surfaceOnly marks it as a launched window (see the invoke
+// DomainBus interface). A domain busd already has
 // under that identity counts as success (a controller restart, or a second
 // controller); every other refusal is returned.
-func (b Client) AddDomain(identity, path, cgroup string) error {
-	err := b.call("bus.domain.add@v1", identity, path, cgroup)
+func (b Client) AddDomain(identity, path, cgroup string, surfaceOnly bool) error {
+	err := b.call("bus.domain.add@v1", map[string]any{"identity": identity, "path": path, "cgroup": cgroup, "surface": surfaceOnly})
 	var re *client.RemoteError
 	if errors.As(err, &re) {
 		// With a cgroup, re-adding the same domain is reported by busd as an
@@ -51,7 +52,7 @@ func (b Client) AddDomain(identity, path, cgroup string) error {
 
 // RemoveDomain unregisters identity. A domain busd does not know is success.
 func (b Client) RemoveDomain(identity string) error {
-	err := b.call("bus.domain.remove@v1", identity, "", "")
+	err := b.call("bus.domain.remove@v1", map[string]string{"identity": identity})
 	var re *client.RemoteError
 	if errors.As(err, &re) && strings.Contains(re.Message, "is not registered") {
 		return nil

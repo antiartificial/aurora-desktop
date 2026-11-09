@@ -48,16 +48,17 @@ type Config struct {
 }
 
 type conn struct {
-	id        int64
-	nc        net.Conn
-	cred      Cred
-	domain    string
-	viaDomain bool // arrived on a per-domain socket (identity from the socket)
-	since     time.Time
-	out       *outbox
-	att       *attestState // nil unless attested at accept
-	subs      []string     // guarded by Server.mu
-	services  []string     // guarded by Server.mu
+	id          int64
+	nc          net.Conn
+	cred        Cred
+	domain      string
+	viaDomain   bool // arrived on a per-domain socket (identity from the socket)
+	surfaceOnly bool // registered as a window: control verbs are restricted
+	since       time.Time
+	out         *outbox
+	att         *attestState // nil unless attested at accept
+	subs        []string     // guarded by Server.mu
+	services    []string     // guarded by Server.mu
 
 	segsIn, segBytesIn int64 // accepted from this client; guarded by Server.mu
 

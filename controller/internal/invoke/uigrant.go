@@ -33,7 +33,7 @@ func (iv *Invoker) bindUIGrants(app *apps.App, grants []prov.Grant) *Error {
 	if err := iv.Runner.Ensure(name); err != nil {
 		return fail("domain_error", "cannot create domain %s", err.Error(), name)
 	}
-	id, attested := iv.domainIdentity(name)
+	id, attested := iv.domainIdentity(name, false)
 	if id == "" || !attested {
 		return fail("ui_grant_unavailable", "%s lists ui:read but the bus does not attest domain %s, so a handle for it would name an identity the bus cannot stand behind", "", app.ID(), name)
 	}

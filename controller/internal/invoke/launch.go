@@ -63,10 +63,16 @@ const LaunchFailureTTL = 30 * time.Second
 
 type launched struct {
 	app, name string
-	cancel    context.CancelFunc
-	done      chan struct{}
-	exit      int
-	stderr    string
+	// identity and attested are the domain's bus identity as registered at
+	// launch. The launch table is what maps a window's minted domain name back
+	// to its app, so surfaceCaller can tell a window publishing its own
+	// surface from one publishing another app's.
+	identity string
+	attested bool
+	cancel   context.CancelFunc
+	done     chan struct{}
+	exit     int
+	stderr   string
 }
 
 type launchFailure struct {
@@ -231,7 +237,8 @@ func (iv *Invoker) launch(ctx context.Context, app *apps.App) (*LaunchResult, *E
 	cs := iv.mintCapsTTL(grants, 0)
 	undo = append(undo, func() { cs.release(iv.logf) })
 	ident := domIdent{}
-	ident.ID, ident.Attested = iv.domainIdentity(name)
+	ident.ID, ident.Attested = iv.domainIdentity(name, true)
+	l.identity, l.attested = ident.ID, ident.Attested
 	for _, g := range grants {
 		g := g
 		if g.Device != "" {
@@ -259,15 +266,24 @@ func (iv *Invoker) launch(ctx context.Context, app *apps.App) (*LaunchResult, *E
 	}
 	lctx, cancel := context.WithCancel(s.ctx)
 	l.cancel = cancel
-	proc, err := iv.Runner.Start(lctx, name, []string{imgExe})
-	if err != nil {
-		cancel()
-		teardown()
-		return nil, fail("domain_error", "cannot start %s in %s", err.Error(), app.ID(), name)
-	}
+	// Record the launch BEFORE the child can run. The toolkit publishes its
+	// surface as soon as it connects, and the controller answers that request
+	// out of this table; adding the entry after Start would refuse the first
+	// microseconds of a fast app's life, and drop its first publication.
 	s.mu.Lock()
 	s.running[name] = l
 	s.mu.Unlock()
+	proc, err := iv.Runner.Start(lctx, name, []string{imgExe})
+	if err != nil {
+		cancel()
+		// The child never ran, so nothing will publish: take the entry back
+		// out, or a dead launch would keep authorising a surface for its app.
+		s.mu.Lock()
+		delete(s.running, name)
+		s.mu.Unlock()
+		teardown()
+		return nil, fail("domain_error", "cannot start %s in %s", err.Error(), app.ID(), name)
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -427,6 +443,21 @@ func (iv *Invoker) Stop(req StopRequest) ([]string, *Error) {
 		}
 	}
 	return names, nil
+}
+
+// LaunchOwner maps a domain name back to the app it is a window of. It is the
+// launch-table half of surfaceCaller's ownedBy: a window's domain is minted per
+// launch (LaunchDomainName), so the name alone does not say whose it is. An
+// empty appID means no launch is running under that name.
+func (iv *Invoker) LaunchOwner(domain string) (appID string, attested bool) {
+	s := iv.launches()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.running[domain]
+	if l == nil {
+		return "", false
+	}
+	return l.app, l.attested
 }
 
 // stopLaunches ends every running window and waits for its teardown. Called by Close.

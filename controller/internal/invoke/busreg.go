@@ -2,9 +2,11 @@ package invoke
 
 import "fmt"
 
-// DomainBus registers domains with the bus (see internal/busreg).
+// DomainBus registers domains with the bus (see internal/busreg). surfaceOnly
+// says the domain is a launched window: it may publish, withdraw and receive
+// actions for its own surface and nothing else (decision 0028).
 type DomainBus interface {
-	AddDomain(identity, path, cgroup string) error
+	AddDomain(identity, path, cgroup string, surfaceOnly bool) error
 	RemoveDomain(identity string) error
 }
 
@@ -17,7 +19,13 @@ type domIdent struct {
 // its identity and whether the bus is attesting it. Registration failures
 // never fail the invoke: the app still runs, but the record says
 // attested=false and the app is not reachable as a domain on the bus.
-func (iv *Invoker) domainIdentity(name string) (id string, attested bool) {
+//
+// surfaceOnly marks the domain as a launched window, which busd uses to refuse
+// it the daemon's control surface (everything but ping and subscribe). Only
+// the controller knows which domains are windows: a window's name is minted per
+// launch (LaunchDomainName), and busd cannot tell it from a verb domain by
+// identity or cgroup.
+func (iv *Invoker) domainIdentity(name string, surfaceOnly bool) (id string, attested bool) {
 	id, sock, err := iv.Runner.Identity(name)
 	if err != nil {
 		iv.logf("WARNING: cannot read identity of %s: %v", name, err)
@@ -36,7 +44,7 @@ func (iv *Invoker) domainIdentity(name string) (id string, attested bool) {
 		iv.logf("WARNING: cannot read the cgroup of %s: %v; registering it WITHOUT one, so busd cannot attest it and the compositor will not verify it", name, err)
 		cg = ""
 	}
-	if err := iv.Bus.AddDomain(id, sock, cg); err != nil {
+	if err := iv.Bus.AddDomain(id, sock, cg, surfaceOnly); err != nil {
 		iv.logf("WARNING: bus refused or could not register %s (%s): %v; the app will not appear as its domain on the bus", id, sock, err)
 		return id, false
 	}

@@ -26,7 +26,7 @@ func (iv *Invoker) execute(ctx context.Context, app *apps.App, exe string, argv 
 	if err := iv.Runner.Ensure(name); err != nil {
 		return domain.Result{}, false, fail("domain_error", "cannot create domain %s", err.Error(), name)
 	}
-	ident.ID, ident.Attested = iv.domainIdentity(name)
+	ident.ID, ident.Attested = iv.domainIdentity(name, false)
 	imgExe, err := iv.Runner.InstallImage(name, app.Dir, exe)
 	if err != nil {
 		return domain.Result{}, false, fail("domain_error", "cannot install app image into %s", err.Error(), name)

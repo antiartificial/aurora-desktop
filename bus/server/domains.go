@@ -26,6 +26,7 @@ type domainSock struct {
 	nsOn           bool // namespace attestation enabled (see ns.go)
 	uidOn          bool // the peer's SO_PEERCRED uid must equal uid
 	uid            uint32
+	surfaceOnly    bool // registered as a launched window: control verbs are restricted
 	nsMu           sync.Mutex
 	runs           []*nsRun // live sandbox runs the daemon was told of
 }
@@ -45,10 +46,13 @@ func (s *Server) AddDomain(identity, path string) error {
 func (s *Server) AddDomainCgroup(identity, path, cgroup string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.addDomainLocked(identity, path, cgroup, false)
+	return s.addDomainLocked(identity, path, cgroup, false, false)
 }
 
-func (s *Server) addDomainLocked(identity, path, cgroup string, ns bool) error {
+// addDomainLocked is the one registration path. surfaceOnly marks a launched
+// window: every connection on the socket is then a surface-only peer, and
+// busd refuses it the control verbs no window needs (see control.go).
+func (s *Server) addDomainLocked(identity, path, cgroup string, ns, surfaceOnly bool) error {
 	if !identityRE.MatchString(identity) {
 		return fmt.Errorf("identity %q must look like domain:<name>:<hex id> (see `domain exec-id`)", identity)
 	}
@@ -80,7 +84,7 @@ func (s *Server) addDomainLocked(identity, path, cgroup string, ns bool) error {
 	if err != nil {
 		return err
 	}
-	d := &domainSock{identity: identity, path: path, cgroup: cgroup, ln: ln, nsOn: ns}
+	d := &domainSock{identity: identity, path: path, cgroup: cgroup, ln: ln, nsOn: ns, surfaceOnly: surfaceOnly}
 	s.doms[identity] = d
 	switch {
 	case cgroup != "" && ns && s.cfg.AttestDomains != AttestOff:
@@ -188,7 +192,7 @@ func (s *Server) acceptLoop(ln net.Listener, identity string, d *domainSock) err
 			name = s.cfg.Resolver(cred)
 		}
 		s.nextConn++
-		c := &conn{id: s.nextConn, nc: nc, cred: cred, domain: name, viaDomain: identity != "", since: time.Now(), out: newOutbox(), att: att}
+		c := &conn{id: s.nextConn, nc: nc, cred: cred, domain: name, viaDomain: identity != "", surfaceOnly: identity != "" && d.surfaceOnly, since: time.Now(), out: newOutbox(), att: att}
 		s.conns[c.id] = c
 		s.wg.Add(2)
 		s.mu.Unlock()

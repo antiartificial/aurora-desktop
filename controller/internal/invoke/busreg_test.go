@@ -14,15 +14,17 @@ type fakeBus struct {
 	mu      sync.Mutex
 	adds    [][2]string
 	cgroups []string
+	surface []bool
 	removes []string
 	addErr  error
 }
 
-func (b *fakeBus) AddDomain(id, path, cgroup string) error {
+func (b *fakeBus) AddDomain(id, path, cgroup string, surfaceOnly bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.adds = append(b.adds, [2]string{id, path})
 	b.cgroups = append(b.cgroups, cgroup)
+	b.surface = append(b.surface, surfaceOnly)
 	return b.addErr
 }
 func (b *fakeBus) RemoveDomain(id string) error {
@@ -54,6 +56,11 @@ func TestRegistersDomainWithAdapterIdentityAndSocket(t *testing.T) {
 	r := (*recs)[0]
 	if r.Domain != wantID || !r.DomainAttested {
 		t.Fatalf("provenance domain = %q attested=%v, want %q true", r.Domain, r.DomainAttested, wantID)
+	}
+	// A verb domain is not a window: it keeps the control verbs it has always
+	// had, so it must not be registered as surface-only.
+	if len(fb.surface) != 1 || fb.surface[0] {
+		t.Fatalf("verb domain registered surfaceOnly=%v, want false", fb.surface)
 	}
 	// second invoke does not register again
 	if _, e := invokeDemo(t, iv, dir); e != nil {

@@ -11,8 +11,8 @@ import (
 
 type okBus struct{}
 
-func (okBus) AddDomain(string, string, string) error { return nil }
-func (okBus) RemoveDomain(string) error              { return nil }
+func (okBus) AddDomain(string, string, string, bool) error { return nil }
+func (okBus) RemoveDomain(string) error                    { return nil }
 
 func preflightSetup(t *testing.T, reply string) (*Invoker, *domain.Fake, string, chan map[string]any) {
 	t.Helper()

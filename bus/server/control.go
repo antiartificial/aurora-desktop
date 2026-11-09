@@ -25,6 +25,23 @@ var nameRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 func (s *Server) control(c *conn, e proto.Envelope, clientID string) {
 	var out any
 	var err error
+	// A launched window is a surface-only peer: it may publish, withdraw and
+	// receive actions for its own surface, and nothing else. busd knows this
+	// from the registration (the controller is the only party that can tell a
+	// window from a verb domain), not from anything the peer sends. This is an
+	// allowlist, not a list of denials: decision 0028 says the rest of the
+	// daemon's control surface is not the window's vocabulary, so a control
+	// verb added later is refused by default and must be let in deliberately.
+	if c.surfaceOnly {
+		switch e.Verb {
+		case "bus.ping@v1", "bus.subscribe@v1", "bus.unsubscribe@v1":
+			// The minimum a peer needs to be connected and to listen for
+			// events on the topics a domain may subscribe to.
+		default:
+			s.sendError(c, clientID, "forbidden", e.Verb+" is not available to a launched window: it may publish, withdraw and receive actions for its own surface")
+			return
+		}
+	}
 	switch e.Verb {
 	case "bus.ping@v1":
 		out = map[string]string{"pong": s.clock.Now().String()}
@@ -228,6 +245,7 @@ func (s *Server) ctlDomain(c *conn, verb string, raw json.RawMessage) (any, erro
 	var p struct {
 		Identity, Path, Cgroup string
 		NS                     bool
+		Surface                bool
 		UID                    *uint32
 	}
 	if err := json.Unmarshal(raw, &p); err != nil || p.Identity == "" {
@@ -237,7 +255,7 @@ func (s *Server) ctlDomain(c *conn, verb string, raw json.RawMessage) (any, erro
 		return map[string]string{"removed": p.Identity}, s.removeDomainLocked(p.Identity)
 	}
 	// AddDomain takes s.mu, which control's caller already holds.
-	err := s.addDomainLocked(p.Identity, p.Path, p.Cgroup, p.NS)
+	err := s.addDomainLocked(p.Identity, p.Path, p.Cgroup, p.NS, p.Surface)
 	if err == nil && p.UID != nil {
 		if err = s.setDomainUIDLocked(p.Identity, *p.UID); err != nil {
 			s.removeDomainLocked(p.Identity)

@@ -36,7 +36,15 @@ device or network access.
 - The peer is **surface-only**. Log access (`bus.log@v1`) and service registration
   (`bus.register@v1`) are refused for it, along with the rest of the daemon's control surface. These
   refusals are part of the same change that opens the socket, not a later hardening pass: a peer is
-  not exposed before it is bounded.
+  not exposed before it is bounded. The implementation is a **deny-by-default allowlist** at the
+  control-verb dispatch point (`bus/server/control.go`): `bus.ping@v1`, `bus.subscribe@v1` and
+  `bus.unsubscribe@v1`, and every other verb answers `forbidden` with the reason. That also closes
+  `bus.inspect@v1` and `bus.mint@v1`, which a narrower two-verb gate would have left open.
+- `subscribe` is allowed because receiving an action is receiving an event. Subscriptions from a
+  domain are already refused for system topics (`reserved_topic`, including `provenance.*` and
+  `bus.*`), so a window cannot listen to the daemon's own voice or another app's outputs. When an
+  action-delivery topic exists, it must be scoped per app: today nothing stops a window subscribing
+  to a non-system topic that names another app's surface.
 - Registration happens before the child starts, and the launch table entry is published before the
   child can run, so "attested" is never a claim the window can outrun.
 - General bus access for app peers stays **deferred** until there is an explicit policy for what

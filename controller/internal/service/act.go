@@ -86,9 +86,10 @@ type actReply struct {
 // it names -- is refused rather than inferred from the payload.
 //
 // A launched window's domain name is minted per launch, so "does this domain
-// belong to this app" cannot be recomputed for a window; such a caller is
-// refused (fail closed) until the launch table exposes ownership. Verbs, whose
-// domains are named from the app id, are covered.
+// belong to this app" cannot be recomputed for a window; the controller's
+// launch table is asked instead (Service.ownedBy), which is what lets a window
+// act on its own surface and no other app's. Verbs, whose domains are named
+// from the app id, are covered either way.
 func (s *Service) act(req proto.Envelope) (any, *invoke.Error) {
 	var q ActRequest
 	if e := decode(req, &q); e != nil {

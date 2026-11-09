@@ -120,7 +120,7 @@ func (d *domainSock) liveRunPIDs() []int32 {
 func (s *Server) AddDomainNS(identity, path, cgroup string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.addDomainLocked(identity, path, cgroup, true)
+	return s.addDomainLocked(identity, path, cgroup, true, false)
 }
 
 // AddNSRun registers the sandbox whose init process is pid as a live run of
