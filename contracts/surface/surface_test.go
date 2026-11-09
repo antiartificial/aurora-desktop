@@ -3,6 +3,7 @@ package surface
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -117,5 +118,25 @@ func TestEmptyActionsEncodeAsAList(t *testing.T) {
 	}
 	if !bytes.Contains(b, []byte(`"actions":[]`)) {
 		t.Fatalf("empty actions must be [], not null: %s", b)
+	}
+}
+
+func TestValidateRefusesACapabilityClassInAnActionID(t *testing.T) {
+	// The toolkit refuses act:open@ui:write instead of minting the verb id "open@ui:write"
+	// (surface.cpp parse_action). The wire side must refuse the same id, or a hand-composed
+	// descriptor validates here and produces a button no app can run.
+	d := Descriptor{App: "a", Title: "t", Actions: []Action{
+		{ID: "open@ui:write", Label: "open", Effect: EffectRead},
+	}}
+	err := d.Validate()
+	if err == nil {
+		t.Fatal("a capability class in an action id must be refused, not accepted")
+	}
+	if !strings.Contains(err.Error(), "names a capability class") {
+		t.Fatalf("the refusal must name the mistake, got: %v", err)
+	}
+	// And the same descriptor must not encode.
+	if _, merr := d.Marshal(); merr == nil {
+		t.Fatal("Marshal must refuse what Validate refuses")
 	}
 }

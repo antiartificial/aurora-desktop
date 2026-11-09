@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // Effects an action can have. "nominal" means it changes nothing a person would have to be told
@@ -60,6 +61,12 @@ func (d Descriptor) Validate() error {
 	for i, a := range d.Actions {
 		if a.ID == "" {
 			return fmt.Errorf("surface: action %d has no id", i)
+		}
+		// The toolkit refuses a capability class in an act: name (act:open@ui:write) rather than
+		// minting it into a verb id. Without the same rule here the two sides disagree: the
+		// toolkit would not emit such an id, but a hand-composed one would validate on the wire.
+		if strings.ContainsRune(a.ID, ':') {
+			return fmt.Errorf("surface: action %q names a capability class; an action's class is not part of its id", a.ID)
 		}
 		if seen[a.ID] {
 			return fmt.Errorf("surface: duplicate action id %q", a.ID)
