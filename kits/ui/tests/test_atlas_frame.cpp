@@ -142,6 +142,43 @@ int main() {
               "neither view keeps stale indices when the listing changes");
     }
 
+    // A refresh or sort changes indices, not the entries a person chose. The same row identity
+    // must resolve in both views after the source order changes.
+    {
+        char tmpl[] = "/tmp/atlasidentity.XXXXXX";
+        const char* made = mkdtemp(tmpl);
+        const std::string identity_dir = made ? made : "";
+        if (!identity_dir.empty()) {
+            for (const char* name : {"alpha", "zeta"}) {
+                FILE* f = fopen((identity_dir + "/" + name).c_str(), "wb");
+                if (f) { fputs(name, f); fclose(f); }
+            }
+        }
+        DirRows rows;
+        rows.Open(identity_dir);
+        State<int> cursor(-1);
+        auto list = ListView(&rows, cursor);
+        auto icons = IconView(&rows, cursor);
+        const std::string first = rows.Identity(0);
+        const std::string last = rows.Identity(rows.Count() - 1);
+        CHECK(!first.empty() && !last.empty(), "rows expose stable identities before metadata");
+        ListSetSelection(list, {0}, 0);
+        IconsSetSelection(icons, {0}, 0);
+        rows.Sort(0, false);
+        const int moved = rows.RowForIdentity(first);
+        CHECK(moved >= 0 && moved != 0, "identity resolves after a sort: row %d", moved);
+        ListSetSelection(list, {moved}, moved);
+        IconsSetSelection(icons, {moved}, moved);
+        CHECK(ListSelection(list) == std::vector<int>{moved} &&
+                  IconsSelection(icons) == std::vector<int>{moved} && cursor.get() == moved,
+              "list and icon selection follow the same entry identity after sorting");
+        const int original_last = rows.RowForIdentity(last);
+        CHECK(original_last >= 0, "a second stable identity survives the reorder");
+        unlink((identity_dir + "/alpha").c_str());
+        unlink((identity_dir + "/zeta").c_str());
+        rmdir(identity_dir.c_str());
+    }
+
     // ---- the columns Atlas declares (C5.1, C5.2) -------------------------------------------
     //
     // The numbers are the design's table, not the ones that happened to be in the file: Name

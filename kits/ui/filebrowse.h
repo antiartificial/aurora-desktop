@@ -418,6 +418,23 @@ public:
     int stated() const { std::lock_guard<std::mutex> g(mu_); return stated_; }
     int Total() const { std::lock_guard<std::mutex> g(mu_); return (int)e_.size(); }
 
+    // A row's identity is independent of its current position and of metadata arriving later.
+    // Names are unique within one directory, including while the stat worker is still running.
+    std::string Identity(int row) const {
+        std::lock_guard<std::mutex> g(mu_);
+        const int i = map(row);
+        return i < 0 ? std::string() : e_[i]->name;
+    }
+    int RowForIdentity(const std::string& identity) const {
+        std::lock_guard<std::mutex> g(mu_);
+        if (identity.empty()) return -1;
+        for (int row = 0; row < (filter_.empty() && show_hidden_ ? (int)e_.size() : (int)view_.size()); ++row) {
+            const int i = map(row);
+            if (i >= 0 && e_[i]->name == identity) return row;
+        }
+        return -1;
+    }
+
 private:
     mutable std::mutex mu_;
     std::vector<std::unique_ptr<Entry>> e_;

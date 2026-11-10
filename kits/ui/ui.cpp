@@ -1355,6 +1355,15 @@ public:
     std::vector<int> selection() const { return std::vector<int>(multi_.begin(), multi_.end()); }
     bool is_selected(int row) const { return multi_.count(row) != 0; }
     void SetMultiHandler(std::function<void(const std::vector<int>&)> f) { on_multi_ = std::move(f); }
+    void SetSelectionRows(const std::vector<int>& rows, int cursor) {
+        mark_all_dirty();
+        multi_.clear();
+        for (int row : rows) if (row >= 0 && row < r_->Count()) multi_.insert(row);
+        if (cursor < 0 || cursor >= r_->Count()) cursor = -1;
+        if (sel_.live()) sel_.set(cursor);
+        anchor_ = cursor;
+        dirty_ = true;
+    }
 
 private:
     void mark_all_dirty() {
@@ -2857,6 +2866,16 @@ public:
     // stays the cursor; the set is what is highlighted.
     bool is_selected(int i) const { return multi_.count(i) != 0; }
     std::vector<int> selection() const { return std::vector<int>(multi_.begin(), multi_.end()); }
+
+    void SetSelectionRows(const std::vector<int>& rows, int cursor) {
+        multi_.clear();
+        for (int row : rows) if (row >= 0 && row < r_->Count()) multi_.insert(row);
+        if (cursor < 0 || cursor >= r_->Count()) cursor = -1;
+        if (sel_.live()) sel_.set(cursor);
+        anchor_ = cursor;
+        hinted_ = true;
+        hint_.clear();
+    }
 
     void select(int i) {
         set_only(i);
@@ -4451,6 +4470,10 @@ void IconsClearSelection(const Desc& d) {
     if (IconsNode* i = dynamic_cast<IconsNode*>(d.get())) i->select(-1);
 }
 
+void IconsSetSelection(const Desc& d, const std::vector<int>& rows, int cursor) {
+    if (IconsNode* i = dynamic_cast<IconsNode*>(d.get())) i->SetSelectionRows(rows, cursor);
+}
+
 void OnIconsDragPaths(const Desc& d, std::function<std::vector<std::string>(int)> f) {
     if (IconsNode* i = dynamic_cast<IconsNode*>(d.get())) i->SetDragPaths(std::move(f));
 }
@@ -4488,6 +4511,10 @@ void ListSingleSelect(const Desc& list) {
 std::vector<int> ListSelection(const Desc& list) {
     ListNode* l = dynamic_cast<ListNode*>(list.get());
     return l ? l->selection() : std::vector<int>();
+}
+
+void ListSetSelection(const Desc& list, const std::vector<int>& rows, int cursor) {
+    if (ListNode* l = dynamic_cast<ListNode*>(list.get())) l->SetSelectionRows(rows, cursor);
 }
 
 void OnListRename(const Desc& list, std::function<bool(int, const std::string&)> f) {
