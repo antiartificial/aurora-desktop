@@ -2603,6 +2603,14 @@ public:
         au_fill_rect(s, frame.box(), e.content);
 
         const int n = r_->Count();
+        const Transition cascade_policy = e.motion.resolve(
+            Transition{Motion::Reveal, 180, Curve::EaseOut}, MotionCategory::Interaction);
+        if (cascade_policy.motion == Motion::None) cascade_active_ = false;
+        if (n != observed_count_) {
+            observed_count_ = n;
+            cascade_active_ = cascade_policy.motion != Motion::None && n > 0;
+            cascade_start_ = std::chrono::steady_clock::now();
+        }
         const int c = cols();
         const int first = top_row_ * c;
         const int last = std::min(n - 1, first + visible_rows() * c + c - 1);
@@ -2612,8 +2620,19 @@ public:
         for (int i = first; i <= last; i++) {
             const int col = (i - first) % c;
             const int row = (i - first) / c;
-            const Rect t{frame.x + col * tile_w_, frame.y + row * tile_h_, tile_w_, tile_h_};
+            Rect t{frame.x + col * tile_w_, frame.y + row * tile_h_, tile_w_, tile_h_};
             if (t.y > frame.y + frame.h) break;
+            // Stagger the first visible rows, with a fixed cap so a large directory does not
+            // leave later tiles waiting behind the animation.
+            if (cascade_active_ && row < std::min(4, visible_rows())) {
+                const float delay = row * 28.0f;
+                const float elapsed = std::chrono::duration<float, std::milli>(
+                    std::chrono::steady_clock::now() - cascade_start_).count() - delay;
+                const float progress = std::clamp(elapsed / 180.0f, 0.0f, 1.0f);
+                const float eased = 1.0f - std::pow(1.0f - progress, 3.0f);
+                t.y += (1.0f - eased) * 7.0f;
+                if (progress < 1.0f) cascade_running_ = true;
+            }
             const bool is_sel = is_selected(i);
             const bool cursor = sel_.get_or(-1) == i;
             // Inset 3, radius 8 (3.3). The same three states as a row, drawn as three different
@@ -2657,7 +2676,11 @@ public:
         sb_.set(frame, grid_rows(), visible_rows(), top_row_);
         sb_.draw(s, e);
         au_clip_reset(s);
+        if (!cascade_running_) cascade_active_ = false;
     }
+
+    int TickMs() const override { return cascade_active_ ? 16 : 0; }
+    void OnTick() override { cascade_running_ = false; }
 
     // The tile under the pointer, and the two tiles the window has to repaint when it changes.
     bool OnHoverAt(float x, float y) override {
@@ -2917,6 +2940,9 @@ private:
     float tile_w_ = 112, tile_h_ = 104;
     int top_row_ = 0;
     bool focused_ = false;
+    int observed_count_ = -1;
+    bool cascade_active_ = false, cascade_running_ = false;
+    std::chrono::steady_clock::time_point cascade_start_{};
     int hover_ = -1;
     bool hinted_ = false;
     std::vector<int> hint_;        // the tiles whose appearance changed, for DamageHint
