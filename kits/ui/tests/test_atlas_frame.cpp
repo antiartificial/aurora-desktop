@@ -83,6 +83,65 @@ int main() {
     const std::string dir = make_dir();
     if (dir.empty()) { printf("FAIL: no temp directory\n"); return 1; }
 
+    // An older completed scan may already be queued when a new request arrives. Only the
+    // current generation may replace the listing, and closing must invalidate it too.
+    {
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::vector<std::pair<uint64_t, DirectoryScan>> posted;
+        DirectoryReader reader([&](uint64_t generation, DirectoryScan scan) {
+            std::lock_guard<std::mutex> lock(mutex);
+            posted.emplace_back(generation, std::move(scan));
+            ready.notify_one();
+        });
+        auto wait_for_scan = [&](size_t count) {
+            std::unique_lock<std::mutex> lock(mutex);
+            return ready.wait_for(lock, std::chrono::seconds(5), [&] { return posted.size() == count; });
+        };
+        reader.Request(dir);
+        const bool first = wait_for_scan(1);
+        CHECK(first, "first directory scan completes");
+        reader.Request(dir + "/Pictures");
+        const bool second = wait_for_scan(2);
+        CHECK(second, "second directory scan completes");
+        if (first && second) {
+            CHECK(!reader.IsCurrent(posted[0].first), "queued completion cannot publish old rows");
+            CHECK(reader.IsCurrent(posted[1].first), "current completion can publish");
+            CHECK(posted[1].second.error == 0 && posted[1].second.entries.empty(),
+                  "empty folder is a successful scan");
+        }
+        reader.Request(dir + "/missing");
+        const bool missing = wait_for_scan(3);
+        CHECK(missing, "missing directory scan completes");
+        reader.Stop();
+        if (missing) {
+            CHECK(posted[2].second.error == ENOENT, "missing folder differs from an empty one");
+            CHECK(!reader.IsCurrent(posted[2].first), "closing invalidates queued completions");
+        }
+    }
+
+    // A new directory must clear the widget's entire multiselection, even when the cursor
+    // binding is already empty. A leftover index may now refer to an unrelated file.
+    {
+        DirRows rows;
+        rows.Open(dir);
+        State<int> cursor(-1);
+        auto list = ListView(&rows, cursor);
+        auto icons = IconView(&rows, cursor);
+        au_key select_all{};
+        select_all.pressed = true;
+        select_all.mods = AU_MOD_CTRL;
+        select_all.raw_char = 'a';
+        list->OnKey(select_all);
+        icons->OnKey(select_all);
+        CHECK(ListSelection(list).size() == 2 && IconsSelection(icons).size() == 2,
+              "both views selected the old entries");
+        ListSetCursor(list, -1);
+        IconsClearSelection(icons);
+        CHECK(ListSelection(list).empty() && IconsSelection(icons).empty(),
+              "neither view keeps stale indices when the listing changes");
+    }
+
     // ---- the columns Atlas declares (C5.1, C5.2) -------------------------------------------
     //
     // The numbers are the design's table, not the ones that happened to be in the file: Name

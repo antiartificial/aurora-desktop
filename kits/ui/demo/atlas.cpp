@@ -1,11 +1,11 @@
 // Atlas -- Aurora's file explorer. First light, on aurora::ui. Stage 1 of docs/aurora-ui.md's build order:
-// the window, the chrome and the NAMES appear in the first frame; everything else arrives.
+// the window can draw before the listing arrives, and file metadata follows the visible rows.
 //
 // The measurement this is built around: readdir over 3,000-5,000 entries costs 0.9-1.8 ms, while
 // lstat on every entry costs 13-43 ms -- about thirty times as much. Today's demos/browser does
 // both synchronously before showing anything, so a large directory spends up to three frames on
-// data that is not needed to draw the first screen. So: readdir on the UI thread, lstat on a
-// worker, and only for the rows the list is actually looking at.
+// data that is not needed to draw the first screen. Atlas scans names off the window thread and
+// requests metadata separately for the rows the list is actually looking at.
 //
 // ATLAS_DIR=path     where to start (default $HOME)
 // ATLAS_SIZE=WxH     the window size (default 960x640, the design's first-run size)
@@ -198,7 +198,7 @@ int main() {
     std::string dir = d && *d ? d : (getenv("HOME") ? getenv("HOME") : "/");
 
     DirRows rows;
-    const double readdir_ms = rows.Open(dir);
+    double readdir_ms = 0;
 
     // 960x640 is the design's first-run size (section 2.1), and it is a measured number rather
     // than a round one: it is what puts 24 rows of 24 px on screen with the 44 px toolbar, the
@@ -324,33 +324,64 @@ int main() {
         return r.empty() ? std::string("/") : r;
     };
 
-    auto go = [&](const std::string& raw, bool record) {
+    enum class Navigation { Open, Back, Forward, Refresh };
+    Navigation pending_navigation = Navigation::Refresh;
+    std::function<void()> after_refresh, reset_selection;
+    DirectoryReader reader([&](uint64_t generation, DirectoryScan result) {
+        auto scan = std::make_shared<DirectoryScan>(std::move(result));
+        w.Defer([&, generation, scan] {
+            if (!reader.IsCurrent(generation)) return;
+            const Navigation navigation = pending_navigation;
+            pending_navigation = Navigation::Refresh;
+            auto done = std::move(after_refresh);
+            after_refresh = {};
+            const std::string to = scan->path;
+            if (scan->error != 0) {
+                status.set("Cannot open " + to + ": " + strerror(scan->error));
+            } else {
+                if (navigation == Navigation::Back) {
+                    history.pop_back();
+                    forward.push_back(path.get());
+                } else if (navigation == Navigation::Forward) {
+                    forward.pop_back();
+                    history.push_back(path.get());
+                } else if (navigation == Navigation::Open && to != path.get()) {
+                    history.push_back(path.get());
+                    forward.clear();
+                }
+                readdir_ms = scan->elapsed_ms;
+                rows.Commit(std::move(*scan));
+                path.set(to);
+                reset_selection();
+                status.set(grouped(rows.Count()) + " items");
+                if (done) done();
+            }
+            // Restore the highlight on failure, or follow the newly committed path on success.
+            if (tree && navigation != Navigation::Refresh && !revealing) {
+                revealing = true;
+                RevealInTree(tree, path.get());
+                revealing = false;
+            }
+            can_back.set(!history.empty());
+            can_fwd.set(!forward.empty());
+            w.Invalidate();
+        });
+    });
+    auto request = [&](const std::string& to, Navigation navigation) {
+        after_refresh = {};
+        pending_navigation = navigation;
+        status.set("Loading " + to + "…");
+        reader.Request(to);
+    };
+    auto go = [&](const std::string& raw) {
         const std::string to = normalise(raw);
-        if (to.empty()) return;
-        if (record && to != path.get()) {
-            history.push_back(path.get());
-            // A new destination ends the forward trail. Keeping it would offer to go "forward"
-            // to a place that is no longer anywhere ahead of you, which is the browser bug
-            // everyone has met.
-            forward.clear();
-        }
-        const double ms = rows.Open(to);
-        (void)ms;
-        path.set(to);
-        selected.set(-1);
-        rows.SetFilter(filter.get());
-        status.set(grouped(rows.Count()) + " items");
-        // Keep the sidebar on the directory the main pane is showing, whichever way we got here
-        // -- a crumb, Up, a double-click, the tree itself. The guard is because the tree's own
-        // selection calls go, and go reveals: without it that is a loop through the widget.
-        if (tree && !revealing) {
-            revealing = true;
-            RevealInTree(tree, to);
-            revealing = false;
-        }
-        can_back.set(!history.empty());
-        can_fwd.set(!forward.empty());
-        w.Invalidate();
+        if (!to.empty()) request(to, Navigation::Open);
+    };
+    auto refresh = [&](std::function<void()> done = {}) {
+        // A file operation in the visible folder must not supersede pending navigation.
+        if (pending_navigation != Navigation::Refresh) return;
+        request(path.get(), Navigation::Refresh);
+        after_refresh = std::move(done);
     };
     auto parent_of = [](const std::string& p) {
         if (p == "/" || p.empty()) return std::string("/");
@@ -374,22 +405,12 @@ int main() {
         w.Invalidate();
     };
 
-    // Back and forward are a pair of stacks and nothing cleverer: going back pushes where you
-    // were onto forward, going forward pushes it onto back. Neither records a new destination,
-    // which is what stops walking back and forth from filling the history with itself.
+    // History changes only when the request that used it commits.
     auto go_back = [&] {
-        if (history.empty()) return;
-        const std::string to = history.back();
-        history.pop_back();
-        forward.push_back(path.get());
-        go(to, false);
+        if (!history.empty()) request(history.back(), Navigation::Back);
     };
     auto go_forward = [&] {
-        if (forward.empty()) return;
-        const std::string to = forward.back();
-        forward.pop_back();
-        history.push_back(path.get());
-        go(to, false);
+        if (!forward.empty()) request(forward.back(), Navigation::Forward);
     };
 
     // Opening it fills it with where you ARE and selects the lot, so typing replaces and
@@ -492,10 +513,10 @@ int main() {
     // click selects and only a double-click opens. The two panes mean different things by a
     // click because the user means different things by them.
     OnTreeSelect(tree, [&](const std::string& id) {
-        if (!revealing) go(id, true);
+        if (!revealing) go(id);
     });
     OnTreeActivate(tree, [&](const std::string& id) {
-        if (!revealing) go(id, true);
+        if (!revealing) go(id);
     });
 
     State<bool> list_view(true);
@@ -505,6 +526,10 @@ int main() {
     auto list = (ListView(&rows, selected)).name("files");
     ListIcons(list);   // a folder should look like a folder, not like a name with a slash
     auto icons = (IconView(&rows, selected)).name("icons");
+    reset_selection = [&] {
+        ListSetCursor(list, -1);
+        IconsClearSelection(icons);
+    };
     State<std::string> last_action("");
     last_action.bind(&w);
 
@@ -516,7 +541,7 @@ int main() {
         if (name.back() == '/') {
             const std::string leaf = name.substr(0, name.size() - 1);
             const std::string base = path.get() == "/" ? "" : path.get();
-            go(base + "/" + leaf, true);
+            go(base + "/" + leaf);
         } else {
             last_action.set("open " + name);
         }
@@ -528,7 +553,7 @@ int main() {
         if (name.back() == '/') {
             const std::string leaf = name.substr(0, name.size() - 1);
             const std::string base = path.get() == "/" ? "" : path.get();
-            go(base + "/" + leaf, true);
+            go(base + "/" + leaf);
         } else {
             last_action.set("open " + name);
         }
@@ -600,10 +625,7 @@ int main() {
             return false;
         }
         last_action.set("renamed " + from + " -> " + to);
-        rows.Open(path.get());            // re-read: the listing and its order have changed
-        rows.SetFilter(filter.get());
-        status.set(grouped(rows.Count()) + " items");
-        w.Invalidate();
+        refresh();
         return true;
     });
 
@@ -678,13 +700,7 @@ int main() {
             }
             done++;
         }
-        if (done) {
-            rows.Open(path.get());
-            rows.SetShowHidden(show_hidden.get());
-            rows.SetFilter(filter.get());
-            status.set(grouped(rows.Count()) + " items");
-            selected.set(-1);
-        }
+        if (done) refresh();
         std::string msg;
         if (done) msg = "moved " + std::to_string(done) + (done == 1 ? " item" : " items") + " to the trash";
         if (!err.empty()) msg += (msg.empty() ? "" : "; ") + ("refused: " + err);
@@ -722,20 +738,16 @@ int main() {
             last_action.set(std::string("could not create a folder: ") + strerror(errno));
             return;
         }
-        rows.Open(path.get());
-        rows.SetShowHidden(show_hidden.get());
-        rows.SetFilter(filter.get());
-        status.set(grouped(rows.Count()) + " items");
-        // Find it in the new listing and open its name for editing.
-        for (int i = 0; i < rows.Count(); i++) {
-            std::string n = rows.Cell(i, 0).text;
-            if (!n.empty() && n.back() == '/') n.pop_back();
-            if (n == name) {
-                selected.set(i);
-                w.Defer([&, i] { BeginListRename(list, i); });
-                break;
+        refresh([&, name] {
+            // Find it in the committed listing and open its name for editing.
+            for (int i = 0; i < rows.Count(); i++) {
+                if (rows.Cell(i, 0).text == name + "/") {
+                    selected.set(i);
+                    BeginListRename(list, i);
+                    break;
+                }
             }
-        }
+        });
         last_action.set("created " + name);
         w.Invalidate();
     };
@@ -746,8 +758,8 @@ int main() {
     // file manager puts there, so a copy here can be pasted elsewhere and vice versa.
     //
     // A paste copies on a worker thread. Bytes take time proportional to the file, and a file
-    // manager that freezes while copying a video is one people kill. The thread reports through
-    // InvalidateThreadsafe, the same way the directory lister already does.
+    // manager that freezes while copying a video is one people kill. Task posts the result to
+    // the window thread, where a refresh can be requested safely.
     //
     // Directories are refused rather than copied. A recursive copy needs progress, cancellation
     // and a decision about what to do on a failure half way down a tree -- that is `copy@v1` in
@@ -796,7 +808,7 @@ int main() {
         const std::vector<std::string> src = clip->paths;
         const bool cut = clip->cut;
         if (cut) clip->paths.clear();           // a cut pastes once
-        std::thread([&w, &rows, &path, &status, &last_action, &show_hidden, &filter, &grouped, src, cut, dest_dir, copy_file] {
+        Task(w, [src, cut, dest_dir, copy_file] {
             int done = 0;
             std::string err;
             for (const std::string& from : src) {
@@ -845,15 +857,11 @@ int main() {
             std::string msg;
             if (done) msg = (cut ? "moved " : "copied ") + std::to_string(done) + (done == 1 ? " item" : " items");
             if (!err.empty()) msg += (msg.empty() ? "" : "; ") + ("refused: " + err);
-            last_action.set(msg.empty() ? "nothing to paste" : msg);
-            if (done) {
-                rows.Open(path.get());
-                rows.SetShowHidden(show_hidden.get());
-                rows.SetFilter(filter.get());
-                status.set(grouped(rows.Count()) + " items");
-            }
-            w.InvalidateThreadsafe();
-        }).detach();
+            return std::pair{done, std::move(msg)};
+        }, [&](std::pair<int, std::string> result) {
+            last_action.set(result.second.empty() ? "nothing to paste" : result.second);
+            if (result.first) refresh();
+        });
     };
 
     // ---- dragging files ------------------------------------------------------------------------
@@ -895,12 +903,7 @@ int main() {
             }
             moved++;
         }
-        if (moved) {
-            rows.Open(path.get());        // the listing changed under us either way
-            rows.SetFilter(filter.get());
-            status.set(grouped(rows.Count()) + " items");
-            selected.set(-1);
-        }
+        if (moved) refresh();
         // Both halves are reported. "3 moved, 1 refused" is the honest answer to a multi-file
         // drop, and silence about the refusal is how a user loses track of a file.
         std::string msg;
@@ -1031,7 +1034,7 @@ int main() {
                                      const std::string n2 = rows.Cell(row, 0).text;
                                      if (!n2.empty() && n2.back() == '/') {
                                          const std::string b2 = path.get() == "/" ? "" : path.get();
-                                         go(b2 + "/" + n2.substr(0, n2.size() - 1), true);
+                                         go(b2 + "/" + n2.substr(0, n2.size() - 1));
                                      } else {
                                          last_action.set("open " + n2);
                                      }
@@ -1150,7 +1153,7 @@ int main() {
                             (TextField(path_text, nullptr,
                                        [&](const std::string& to) {
                                            path_edit.set(false);
-                                           go(to, true);
+                                           go(to);
                                            w.FocusNamed("files");
                                        },
                                        [&] {
@@ -1159,7 +1162,7 @@ int main() {
                                        },
                                        FieldOpts{"go to…", false, 0, true})).name("pathbar"),
                             (Breadcrumb(path,
-                                        [&](const std::string& to) { go(to, true); },
+                                        [&](const std::string& to) { go(to); },
                                         [&] { open_path_bar(); })).name("crumbs"))).name("location");
 
     // The toolbar's two control clusters, as functions rather than as values: when the shell draws
@@ -1193,7 +1196,7 @@ int main() {
                                      }),
                           IconButton(Glyph::Back, [&] { go_back(); }, can_back),
                           IconButton(Glyph::Forward, [&] { go_forward(); }, can_fwd),
-                          IconButton(Glyph::Up, [&] { go(parent_of(path.get()), true); },
+                          IconButton(Glyph::Up, [&] { go(parent_of(path.get())); },
                                      can_up),
                       },
                       0.5f);
@@ -1278,12 +1281,12 @@ int main() {
         const bool ctrl = (k.mods & AU_MOD_CTRL) != 0;
         if (alt && k.raw_char == 0x1c) { go_back(); return true; }        // Alt+Left
         if (alt && k.raw_char == 0x1d) { go_forward(); return true; }     // Alt+Right
-        if (alt && k.raw_char == 0x1e) { go(parent_of(path.get()), true); return true; }  // Alt+Up
+        if (alt && k.raw_char == 0x1e) { go(parent_of(path.get())); return true; }  // Alt+Up
         // Backspace, and only when Ctrl is NOT held: Ctrl+H types 0x08 on every layout, and a
         // "go up" that fired on the hidden-files shortcut would be baffling.
-        if (!ctrl && k.raw_char == 0x08) { go(parent_of(path.get()), true); return true; }
+        if (!ctrl && k.raw_char == 0x08) { go(parent_of(path.get())); return true; }
         if (k.evdev == 63) {                                             // F5
-            go(path.get(), false);
+            refresh();
             last_action.set("refreshed");
             return true;
         }
@@ -1339,11 +1342,13 @@ int main() {
 
     rows.SetOnChange([&w] { w.InvalidateThreadsafe(); });
     rows.StartWorker();
+    refresh();
 
     const char* fr = getenv("ATLAS_FRAMES");
     const bool force = getenv("ATLAS_FORCE") != nullptr;
     const char* ms = getenv("ATLAS_MAX_MS");
     w.Run(fr ? atoi(fr) : 0, force, ms ? atoi(ms) : 0);
+    reader.Stop();
     rows.Stop();
 
     if (getenv("ATLAS_REPORT")) {

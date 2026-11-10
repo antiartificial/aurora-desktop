@@ -1,5 +1,5 @@
-// The file-browsing model Atlas and the capability chooser share: DirRows (a directory as Rows, readdir on the
-// caller's thread and lstat on a worker) and PlacesTree (the sidebar's TreeSource). Moved out of
+// The file-browsing model Atlas and the capability chooser share: DirRows (a directory as Rows, a names scan followed by demand-driven
+// metadata on a worker) and PlacesTree (the sidebar's TreeSource). Moved out of
 // demo/atlas.cpp unchanged; the comments on both classes record measurements and bugs and travel with them.
 // Header-only because the two binaries that use it are the only callers.
 #pragma once
@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -20,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <strings.h>
 #include <thread>
@@ -103,50 +106,123 @@ inline std::string when_relative(time_t t, float col_width = 132) {
     return when_relative(t, col_width, time(nullptr));
 }
 
+// A detached scan owns its entries until the caller publishes the whole directory.
+struct DirectoryScan {
+    std::string path;
+    std::vector<std::unique_ptr<Entry>> entries;
+    int error = 0;
+    double elapsed_ms = 0;
+};
+
+inline DirectoryScan ScanDirectory(const std::string& path,
+                                   const std::function<bool()>& cancelled = {}) {
+    const auto start = std::chrono::steady_clock::now();
+    DirectoryScan result;
+    result.path = path;
+    const auto close_directory = [](DIR* dir) { closedir(dir); };
+    const std::unique_ptr<DIR, decltype(close_directory)> dir(opendir(path.c_str()), close_directory);
+    if (!dir) {
+        result.error = errno;
+        return result;
+    }
+    while (!cancelled || !cancelled()) {
+        errno = 0;
+        const dirent* de = readdir(dir.get());
+        if (!de) {
+            result.error = errno;
+            break;
+        }
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        auto entry = std::make_unique<Entry>();
+        entry->name = de->d_name;
+        entry->dir = de->d_type == DT_DIR;
+        entry->hidden = de->d_name[0] == '.';
+        result.entries.push_back(std::move(entry));
+    }
+    result.elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    return result;
+}
+
+// One scan can run and one request can wait. A new request replaces the waiting one and
+// cancels the running scan between filesystem calls. A result posted just before cancellation
+// can still be queued for the UI, so the consumer checks IsCurrent again before committing it.
+class DirectoryReader {
+public:
+    using Ready = std::function<void(uint64_t, DirectoryScan)>;
+
+    explicit DirectoryReader(Ready ready)
+        : ready_(std::move(ready)), worker_([this] { Run(); }) {}
+    ~DirectoryReader() { Stop(); }
+
+    void Request(std::string path) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            pending_ = RequestData{++generation_, std::move(path)};
+        }
+        wake_.notify_one();
+    }
+
+    bool IsCurrent(uint64_t generation) const { return generation == generation_.load(); }
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopping_ = true;
+            ++generation_;
+        }
+        wake_.notify_one();
+        if (worker_.joinable()) worker_.join();
+    }
+
+private:
+    struct RequestData {
+        uint64_t generation;
+        std::string path;
+    };
+
+    void Run() {
+        for (;;) {
+            std::unique_lock<std::mutex> lock(mu_);
+            wake_.wait(lock, [this] { return stopping_ || pending_.has_value(); });
+            if (stopping_) return;
+            RequestData request = std::move(*pending_);
+            pending_.reset();
+            lock.unlock();
+
+            if (!IsCurrent(request.generation)) continue;
+            auto result = ScanDirectory(request.path, [&] { return !IsCurrent(request.generation); });
+            if (IsCurrent(request.generation)) ready_(request.generation, std::move(result));
+        }
+    }
+
+    Ready ready_;
+    std::mutex mu_;
+    std::condition_variable wake_;
+    std::optional<RequestData> pending_;
+    std::atomic<uint64_t> generation_{0};
+    bool stopping_ = false;
+    std::thread worker_;
+};
+
 class DirRows : public Rows {
 public:
-    // readdir only. No lstat: that is the worker's job, and it is why the first frame is cheap.
+    // The chooser still opens synchronously. Atlas publishes a detached scan on its UI thread.
     double Open(const std::string& path) {
-        const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            generation_++;
-            e_.clear();
-            // The view indexes into `e_`, so it cannot outlive it. Leaving it behind is what
-            // gave the worker a stale index to follow while the new listing was being read.
-            view_.clear();
-        }
-        DIR* d = opendir(path.c_str());
-        if (!d) return 0;
-        std::vector<std::unique_ptr<Entry>> fresh;
-        while (struct dirent* de = readdir(d)) {
-            // Hide "." and "..". The Up button and the breadcrumb are the way out of a
-            // directory; a ".." row that produces a path containing ".." is the worse of the two
-            // affordances and it is what the first run actually did (path=/usr/bin/..).
-            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            auto en = std::make_unique<Entry>();
-            en->name = de->d_name;
-            // d_type is free when the filesystem gives it; it is NOT a stat.
-            en->dir = de->d_type == DT_DIR;
-            en->hidden = de->d_name[0] == '.';
-            // Read ALWAYS, filtered on display. Hiding at readdir would mean re-reading the
-            // directory every time the toggle flips, and re-reading is the expensive part.
-            fresh.push_back(std::move(en));
-        }
-        closedir(d);
-        sort_into(fresh);
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            e_ = std::move(fresh);
-            path_ = path;
-            // The view indexes into e_, so a new directory means a new view. Before the hidden
-            // rule existed, an empty filter meant the view was unused and this did not matter;
-            // now the view is in use whenever dotfiles are off, which is the default, and
-            // leaving it stale made every directory open EMPTY.
-            rebuild_view_locked();
-        }
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-            .count();
+        auto result = ScanDirectory(path);
+        const double elapsed = result.elapsed_ms;
+        Commit(std::move(result));
+        return elapsed;
+    }
+
+    void Commit(DirectoryScan result) {
+        std::lock_guard<std::mutex> lock(mu_);
+        generation_++;
+        stated_ = 0;
+        e_ = std::move(result.entries);
+        path_ = std::move(result.path);
+        sort_locked(e_);
+        rebuild_view_locked();
     }
 
     // The filter is a view over what readdir already gave us, not a re-read. The names are in
@@ -233,16 +309,6 @@ public:
     }
 
     // Row index to entry index. Called with the lock held.
-    // A row number to an index into `e_`, or -1. TOTAL: it never returns an index that is not
-    // valid in `e_` right now.
-    //
-    // It used to check `view_` only against its own length and hand the stored index back
-    // unchecked, which is a different vector's bounds. `Open` clears `e_` and bumps the
-    // generation before readdir, so between the clear and the refill `e_` is empty while
-    // `view_` still holds the previous directory's indices -- and the stat worker, which maps
-    // rows off the main thread, read `e_[i]` straight off the end and aborted the process.
-    // Opening a directory was enough to do it, because `show_hidden_` is false by default, so
-    // the unchecked branch is the one that always runs.
     int map(int row) const {
         if (filter_.empty() && show_hidden_) return (row >= 0 && row < (int)e_.size()) ? row : -1;
         if (row < 0 || row >= (int)view_.size()) return -1;
@@ -377,11 +443,6 @@ private:
             if (!filter_.empty() && !strcasestr(e_[i]->name.c_str(), filter_.c_str())) continue;
             view_.push_back((int)i);
         }
-    }
-
-    void sort_into(std::vector<std::unique_ptr<Entry>>& v) {
-        std::lock_guard<std::mutex> g(mu_);
-        sort_locked(v);
     }
 
     void sort_locked(std::vector<std::unique_ptr<Entry>>& v) {
