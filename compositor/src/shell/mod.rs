@@ -130,6 +130,9 @@ pub struct Shell {
     pub hidden: Vec<(smithay::desktop::Window, smithay::utils::Point<i32, smithay::utils::Logical>)>,
     pub scale: f64,
     start: Instant,
+    /// Starts on the first shader-background frame, after renderer startup, so
+    /// slow GPU initialization does not consume the visible reveal duration.
+    desktop_reveal_start: Option<Instant>,
     dock: Dock,
     desktop: Desktop,
     font: FontCfg,
@@ -223,6 +226,7 @@ impl Shell {
             hidden: vec![],
             scale: 1.0,
             start: Instant::now(),
+            desktop_reveal_start: None,
             dock: Dock::default(),
             desktop: Desktop::default(),
             font,
@@ -928,19 +932,37 @@ impl Shell {
     // ---- drawing into an open frame -------------------------------------
 
     /// The desktop: shader, image, gradient or solid colour, over the whole output.
-    pub fn draw_background(&self, f: &mut GlesFrame<'_, '_>, bg_prog: &GlesTexProgram, size: Size<i32, Physical>) -> Res<()> {
+    pub fn draw_background(&mut self, f: &mut GlesFrame<'_, '_>, bg_prog: &GlesTexProgram, size: Size<i32, Physical>, motion_mode: crate::fx::theme::MotionMode) -> Res<()> {
         let full = Rectangle::<i32, Physical>::from_size(size);
         let (mode, _) = self.bg_mode();
+        if mode != BgMode::Shader {
+            // Static image/gradient/solid backgrounds use the documented
+            // instant fallback and do not retain a reveal clock.
+            self.desktop_reveal_start = None;
+        }
         if mode == BgMode::Shader {
             let tex = self.dummy.as_ref().ok_or("no placeholder texture")?;
             let t = if self.freeze_time { 0.0 } else { self.start.elapsed().as_secs_f32() * self.bg.speed };
             let (top, bottom, accent) = (oklab_to_srgb(self.bg.top), oklab_to_srgb(self.bg.bottom), oklab_to_srgb(self.bg.accent));
+            let reveal = match motion_mode {
+                crate::fx::theme::MotionMode::Off => {
+                    self.desktop_reveal_start = None;
+                    None
+                }
+                _ => {
+                    let started = *self.desktop_reveal_start.get_or_insert_with(Instant::now);
+                    motion::desktop_arrival(started.elapsed().as_secs_f32() * 1000.0, motion_mode)
+                }
+            };
+            let (reveal_progress, aperture) = reveal.map_or((-1.0, 0.0), |(p, a)| (p, if a { 1.0 } else { 0.0 }));
             let u = [
                 Uniform::new("time", t),
                 Uniform::new("res", (size.w as f32, size.h as f32)),
                 Uniform::new("top", top),
                 Uniform::new("bottom", bottom),
                 Uniform::new("accent", accent),
+                Uniform::new("reveal", reveal_progress),
+                Uniform::new("aperture", aperture),
             ];
             let src = Rectangle::<f64, BufferCoords>::from_size((1.0, 1.0).into());
             f.render_texture_from_to(tex, src, full, &[full], &[], Transform::Normal, 1.0, Some(bg_prog), &u)?;

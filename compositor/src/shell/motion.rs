@@ -22,6 +22,11 @@ pub const START_SCALE: f32 = 0.94;
 /// stops reading as "arriving" and starts reading as "the machine is busy".
 pub const WINDOW_MS: u64 = 170;
 
+/// The one-time desktop reveal is longer than a window arrival, but still short
+/// enough to finish before it reads as a loading screen.
+pub const DESKTOP_REVEAL_MS: u64 = 420;
+pub const DESKTOP_REVEAL_REDUCED_MS: u64 = 180;
+
 /// A dock item arriving. Shorter than a window: it is small, close, and there may be several at
 /// once when a session restores.
 pub const DOCK_ITEM_MS: u64 = 150;
@@ -160,6 +165,20 @@ pub fn window_arrival(elapsed_ms: f32, mode: MotionMode) -> Option<(f32, f32)> {
     Some((t, WINDOW_START_SCALE + (1.0 - WINDOW_START_SCALE) * t))
 }
 
+/// Startup background reveal progress and whether it uses the expanding aperture.
+/// `None` means no motion state is needed (Off or complete).
+pub fn desktop_arrival(elapsed_ms: f32, mode: MotionMode) -> Option<(f32, bool)> {
+    let (duration, aperture) = match mode {
+        MotionMode::Full => (DESKTOP_REVEAL_MS, true),
+        MotionMode::Reduced => (DESKTOP_REVEAL_REDUCED_MS, false),
+        MotionMode::Off => return None,
+    };
+    if elapsed_ms >= duration as f32 {
+        return None;
+    }
+    Some((ease_out_cubic(elapsed_ms / duration as f32), aperture))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +277,18 @@ mod arrival_tests {
     fn motion_off_completes_window_transitions_immediately() {
         assert!(window_arrival(0.0, MotionMode::Off).is_none());
         assert!(window_departure(0.0, MotionMode::Off).is_none());
+    }
+
+    #[test]
+    fn desktop_arrival_is_a_brief_aperture_or_reduced_fade_and_off_has_no_state() {
+        assert_eq!(desktop_arrival(0.0, MotionMode::Full), Some((0.0, true)));
+        let (p, aperture) = desktop_arrival(DESKTOP_REVEAL_MS as f32 * 0.5, MotionMode::Full).unwrap();
+        assert!(p > 0.5 && aperture);
+        assert_eq!(desktop_arrival(DESKTOP_REVEAL_MS as f32, MotionMode::Full), None);
+
+        assert_eq!(desktop_arrival(0.0, MotionMode::Reduced), Some((0.0, false)));
+        assert_eq!(desktop_arrival(DESKTOP_REVEAL_REDUCED_MS as f32, MotionMode::Reduced), None);
+        assert_eq!(desktop_arrival(0.0, MotionMode::Off), None);
     }
 
     #[test]

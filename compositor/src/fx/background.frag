@@ -15,6 +15,10 @@ uniform vec2 res;        // output size in device pixels
 uniform vec3 top;        // sRGB, from the theme's Oklab tokens
 uniform vec3 bottom;
 uniform vec3 accent;
+// One-time desktop arrival. Negative progress means the animation is inactive;
+// aperture selects a soft expanding mask, while reduced motion fades uniformly.
+uniform float reveal;
+uniform float aperture;
 varying vec2 v_coords;
 
 float hash(vec2 p) {
@@ -46,5 +50,14 @@ void main() {
     col = mix(col, accent, clamp(bloom * 0.55, 0.0, 1.0));
     col *= 1.0 - 0.28 * pow(length(v_coords - 0.5) * 1.35, 2.0);   // soft vignette
     col += (hash(gl_FragCoord.xy + fract(time)) - 0.5) / 255.0;    // dither: no banding on the gradient
+    if (reveal >= 0.0) {
+        float visible = reveal;
+        if (aperture > 0.5) {
+            float d = length((v_coords - 0.5) * vec2(res.x / min(res.x, res.y), res.y / min(res.x, res.y)));
+            float radius = reveal * 1.18;
+            visible = 1.0 - smoothstep(radius - 0.055, radius + 0.055, d);
+        }
+        col *= visible;
+    }
     gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0) * alpha;
 }
