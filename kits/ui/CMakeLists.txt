@@ -199,6 +199,12 @@ target_link_libraries(test_atlas_frame PRIVATE aurora_ui_tk)
 add_test(NAME atlas_frame COMMAND test_atlas_frame)
 set_tests_properties(atlas_frame PROPERTIES TIMEOUT 60)
 
+# Media preview is provided by an isolated service; the toolkit owns only the async contract and
+# generation filtering, so it cannot accidentally grow an in-process decoder.
+add_executable(test_preview_provider tests/test_preview_provider.cpp)
+target_link_libraries(test_preview_provider PRIVATE aurora_ui_tk)
+add_test(NAME preview_provider COMMAND test_preview_provider)
+
 # Atlas links the bus client so its context menu can ask registry.plumb@v1 what can be done with
 # a file. aurora_ui_tk itself does NOT: a toolkit that needs a message bus to draw a button would
 # be the wrong shape.
