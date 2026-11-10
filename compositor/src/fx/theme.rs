@@ -291,6 +291,22 @@ pub struct Theme {
     pub font: FontCfg,
     pub input: Input,
     pub output: OutputCfg,
+    pub motion: Motion,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MotionMode {
+    #[default]
+    Full,
+    Reduced,
+    Off,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default)]
+#[serde(default)]
+pub struct Motion {
+    pub mode: MotionMode,
 }
 
 impl Default for Background {
@@ -453,6 +469,16 @@ fn read(p: &Path) -> Option<std::io::Result<String>> { p.exists().then(|| std::f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_mode_defaults_to_full_and_round_trips_all_choices() {
+        assert_eq!(Theme::parse("").unwrap().motion.mode, MotionMode::Full);
+        for (value, mode) in [("full", MotionMode::Full), ("reduced", MotionMode::Reduced), ("off", MotionMode::Off)] {
+            let source = format!("[motion]\nmode = {value:?}\n");
+            assert_eq!(Theme::parse(&source).unwrap().motion.mode, mode);
+        }
+        assert!(Theme::parse("[motion]\nmode = \"sometimes\"\n").is_err());
+    }
     #[test]
     fn builtin_theme_parses() {
         let t = Theme::parse(BUILTIN_THEME).unwrap();

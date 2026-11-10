@@ -14,7 +14,7 @@ use super::menu::{Rt, Style};
 use crate::{
     fx::{
         edit::{Edit, Val},
-        theme::{BgMode, DockEdge, Theme},
+        theme::{BgMode, DockEdge, MotionMode, Theme},
     },
     text::{FontSpec, TextSystem},
     trusted::draw::Canvas,
@@ -209,6 +209,19 @@ pub fn pages(c: &Ctx) -> Vec<Page> {
     };
 
     let desktop = Page { title: "Desktop", rows: vec![mode_row, oklab("Top", "top", b.top), oklab("Bottom", "bottom", b.bottom), oklab("Accent", "accent", b.accent)] };
+    let motion_mode = t.motion.mode;
+    let motion = Page {
+        title: "Motion",
+        rows: vec![row("Motion", Control::Segments([
+            (MotionMode::Full, "full", "Full"),
+            (MotionMode::Reduced, "reduced", "Reduced"),
+            (MotionMode::Off, "off", "Off"),
+        ].into_iter().map(|(mode, key, label)| Seg {
+            label: label.into(),
+            edits: vec![Edit::s("motion", "mode", key)],
+            on: motion_mode == mode,
+        }).collect()))],
+    };
     // Dock and text
     let d = &t.dock;
     let edges = [(DockEdge::Bottom, "bottom", "Bottom"), (DockEdge::Left, "left", "Left"), (DockEdge::Top, "top", "Top"), (DockEdge::Right, "right", "Right")];
@@ -272,7 +285,7 @@ pub fn pages(c: &Ctx) -> Vec<Page> {
             ),
         ],
     };
-    vec![display, network, desktop, dock, keyboard, pointer]
+    vec![display, network, desktop, motion, dock, keyboard, pointer]
 }
 
 // ---- layout ----------------------------------------------------------------
@@ -349,15 +362,17 @@ pub fn build(pages: &[Page], page: usize, status: &str, font: f32, scale: f64, m
     // beside it. The close button is a hotspot and wins the press.
     b.drag_h = ty;
     let mut x = M;
+    let tab_spec = FontSpec::new(font * 0.9);
+    let tab_metrics = t.metrics(&tab_spec);
     for (i, p) in pages.iter().enumerate() {
-        let w = (t.string_width(p.title, &spec, scale) + 26.0).ceil();
+        let w = (t.string_width(p.title, &tab_spec, scale) + 16.0).ceil();
         let r = Rt { x, y: ty, w, h: ih };
         if i == page {
             b.prims.push(Prim::Pill { r, rad: 7.0, col: [255, 255, 255, 52] });
         }
-        text(&mut b, x + 13.0, line(&m, ty, ih), p.title, font, i == page, if i == page { 255 } else { 170 }, false);
+        text(&mut b, x + 8.0, line(&tab_metrics, ty, ih), p.title, font * 0.9, i == page, if i == page { 255 } else { 170 }, false);
         b.hots.push(Hot { r, kind: HotKind::Tab(i), row: None });
-        x += w + 6.0;
+        x += w + 4.0;
     }
 
     // rows
@@ -527,6 +542,22 @@ mod tests {
         // Multi-monitor is the one that genuinely needs a backend we do not have.
         let m = d.rows.iter().find(|r| r.label == "Monitors").unwrap();
         assert!(m.note.as_deref().unwrap().contains("DRM/KMS"));
+    }
+
+    #[test]
+    fn motion_page_exposes_full_reduced_and_off_as_theme_edits() {
+        let t = Theme::default();
+        let fams = vec![];
+        let p = pages(&ctx(&t, &fams));
+        let motion = p.iter().find(|page| page.title == "Motion").unwrap();
+        let row = motion.rows.iter().find(|row| row.label == "Motion").unwrap();
+        let Control::Segments(segments) = &row.ctl else { panic!("motion should be selectable") };
+        assert_eq!(segments.len(), 3);
+        for (label, value) in [("Full", "full"), ("Reduced", "reduced"), ("Off", "off")] {
+            let segment = segments.iter().find(|segment| segment.label == label).unwrap();
+            assert_eq!(segment.edits, vec![Edit::s("motion", "mode", value)]);
+            assert_eq!(segment.on, value == "full");
+        }
     }
 
     #[test]

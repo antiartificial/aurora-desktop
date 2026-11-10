@@ -40,12 +40,20 @@ pub const CLOSE_MS: u64 = 130;
 /// as it leaving rather than as it being crushed.
 pub const CLOSE_END_SCALE: f32 = 0.90;
 
+use crate::fx::theme::MotionMode;
+
 /// `(alpha, scale)` for a window `elapsed_ms` into leaving, or `None` once it is gone.
-pub fn window_departure(elapsed_ms: f32) -> Option<(f32, f32)> {
+pub fn window_departure(elapsed_ms: f32, mode: MotionMode) -> Option<(f32, f32)> {
+    if mode == MotionMode::Off {
+        return None;
+    }
     if elapsed_ms >= CLOSE_MS as f32 {
         return None;
     }
     let t = ease_out_cubic(elapsed_ms / CLOSE_MS as f32);
+    if mode == MotionMode::Reduced {
+        return Some((1.0 - t, 1.0));
+    }
     Some((1.0 - t, 1.0 - (1.0 - CLOSE_END_SCALE) * t))
 }
 
@@ -138,11 +146,17 @@ impl Ease {
 /// How far along a window's arrival is at `elapsed_ms`: `(alpha, scale)`, or `None` once it is
 /// over. The policy lives here rather than in the Shell so it can be checked without building a
 /// compositor, and so there is one place that decides what "arriving" looks like.
-pub fn window_arrival(elapsed_ms: f32) -> Option<(f32, f32)> {
+pub fn window_arrival(elapsed_ms: f32, mode: MotionMode) -> Option<(f32, f32)> {
+    if mode == MotionMode::Off {
+        return None;
+    }
     if elapsed_ms >= WINDOW_MS as f32 {
         return None;
     }
     let t = ease_out_cubic(elapsed_ms / WINDOW_MS as f32);
+    if mode == MotionMode::Reduced {
+        return Some((t, 1.0));
+    }
     Some((t, WINDOW_START_SCALE + (1.0 - WINDOW_START_SCALE) * t))
 }
 
@@ -217,30 +231,46 @@ mod arrival_tests {
 
     #[test]
     fn an_arrival_starts_small_and_faded_and_then_ends() {
-        let (a0, s0) = window_arrival(0.0).expect("just started");
+        let (a0, s0) = window_arrival(0.0, MotionMode::Full).expect("just started");
         assert_eq!(a0, 0.0, "it starts invisible");
         assert_eq!(s0, WINDOW_START_SCALE, "and at its starting size");
 
-        let (a1, s1) = window_arrival(WINDOW_MS as f32 * 0.5).expect("half way through time");
+        let (a1, s1) = window_arrival(WINDOW_MS as f32 * 0.5, MotionMode::Full).expect("half way through time");
         assert!(a1 > 0.5 && s1 > s0, "ease-out is past half way by half time: {a1}");
 
         // Over, and over for good: the entry has to retire or the compositor transforms that
         // window forever, for every window ever opened, with nothing on screen looking wrong.
-        assert!(window_arrival(WINDOW_MS as f32).is_none(), "done exactly at the end");
-        assert!(window_arrival(WINDOW_MS as f32 * 4.0).is_none(), "and stays done");
+        assert!(window_arrival(WINDOW_MS as f32, MotionMode::Full).is_none(), "done exactly at the end");
+        assert!(window_arrival(WINDOW_MS as f32 * 4.0, MotionMode::Full).is_none(), "and stays done");
+    }
+
+    #[test]
+    fn reduced_motion_keeps_window_fades_without_scaling() {
+        let (arrival_alpha, arrival_scale) = window_arrival(0.0, MotionMode::Reduced).unwrap();
+        assert_eq!(arrival_alpha, 0.0);
+        assert_eq!(arrival_scale, 1.0);
+        let (departure_alpha, departure_scale) = window_departure(0.0, MotionMode::Reduced).unwrap();
+        assert_eq!(departure_alpha, 1.0);
+        assert_eq!(departure_scale, 1.0);
+    }
+
+    #[test]
+    fn motion_off_completes_window_transitions_immediately() {
+        assert!(window_arrival(0.0, MotionMode::Off).is_none());
+        assert!(window_departure(0.0, MotionMode::Off).is_none());
     }
 
     #[test]
     fn a_departure_fades_out_and_is_quicker_than_an_arrival() {
-        let (a0, s0) = window_departure(0.0).expect("just started");
+        let (a0, s0) = window_departure(0.0, MotionMode::Full).expect("just started");
         assert_eq!(a0, 1.0, "it starts fully visible: it was on screen a moment ago");
         assert_eq!(s0, 1.0, "and at its real size");
 
-        let (a1, s1) = window_departure(CLOSE_MS as f32 * 0.5).expect("mid-flight");
+        let (a1, s1) = window_departure(CLOSE_MS as f32 * 0.5, MotionMode::Full).expect("mid-flight");
         assert!(a1 < 0.5 && s1 < 1.0, "fading and shrinking: {a1} {s1}");
         assert!(s1 > CLOSE_END_SCALE, "and not past where it stops");
 
-        assert!(window_departure(CLOSE_MS as f32).is_none());
+        assert!(window_departure(CLOSE_MS as f32, MotionMode::Full).is_none());
         // An arrival is worth watching; a departure is in the way.
         assert!(CLOSE_MS < WINDOW_MS);
     }
