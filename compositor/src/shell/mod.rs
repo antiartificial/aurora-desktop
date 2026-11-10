@@ -1053,11 +1053,15 @@ fn local_time(fmt: &str) -> String {
     }
 }
 
-/// `auto` -> the first terminal found on PATH; empty -> none; else the command as given.
+/// `auto` prefers Aurora's first-party terminal, then a familiar external terminal on PATH.
+/// Empty disables terminal-dependent actions; any other value is the user's explicit command.
 pub fn resolve_terminal(cfg: &str) -> Option<String> {
     match cfg {
         "" => None,
-        "auto" => ["ghostty", "foot", "kitty", "alacritty", "konsole", "xterm"].into_iter().find(|t| on_path(t)).map(String::from),
+        "auto" => resolve_near(None, "aurora-terminal",
+            &["../../../kits/build/terminal/aurora-terminal", "../../../../kits/build/terminal/aurora-terminal"],
+            "--terminal", "the terminal")
+            .or_else(|| ["ghostty", "foot", "kitty", "alacritty", "konsole", "xterm"].into_iter().find(|t| on_path(t)).map(String::from)),
         t => Some(t.to_string()),
     }
 }
@@ -1166,6 +1170,12 @@ pub fn launch_argv(aurora: &str, terminal: Option<&str>, app_id: &str, verb: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_resolution_honours_disabled_and_explicit_choices() {
+        assert_eq!(resolve_terminal(""), None);
+        assert_eq!(resolve_terminal("/usr/bin/my-terminal"), Some("/usr/bin/my-terminal".into()));
+    }
 
     #[test]
     fn resolve_atlas_accepts_a_real_file_and_refuses_a_missing_one() {
