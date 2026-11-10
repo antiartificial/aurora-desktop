@@ -46,6 +46,30 @@ public:
     virtual void Cancel(uint64_t generation) = 0;
 };
 
+// Used when no isolated decoder service is installed. This provider makes the
+// limitation an explicit result in the UI instead of silently attempting to
+// decode an untrusted image or PDF in the Atlas process.
+class UnavailableProvider final : public Provider {
+public:
+    explicit UnavailableProvider(std::string reason =
+        "isolated image and PDF preview service is unavailable")
+        : reason_(std::move(reason)) {}
+
+    void RequestPreview(const Request& request, Completion completion) override {
+        if (!completion) return;
+        Reply reply;
+        reply.status = Status::Unsupported;
+        reply.title = request.path;
+        reply.message = reason_;
+        completion(request.generation, std::move(reply));
+    }
+
+    void Cancel(uint64_t) override {}
+
+private:
+    std::string reason_;
+};
+
 // A single-selection coordinator. It cancels the prior request on selection changes and filters
 // late completions, so a slow image/PDF cannot replace the preview for the item currently selected.
 // All methods and completions are expected on the UI thread; a provider worker must marshal its

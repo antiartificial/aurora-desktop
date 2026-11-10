@@ -31,6 +31,17 @@ struct FakeProvider final : Provider {
 }
 
 int main() {
+    UnavailableProvider unavailable;
+    bool explicitly_unsupported = false;
+    unavailable.RequestPreview({42, "/home/photo.png", "image/png", Kind::Image},
+        [&](uint64_t generation, Reply reply) {
+            explicitly_unsupported = generation == 42 && reply.status == Status::Unsupported &&
+                reply.title == "/home/photo.png" && !reply.message.empty() &&
+                reply.width == 0 && reply.height == 0 && reply.rgba.empty();
+        });
+    CHECK(explicitly_unsupported,
+          "missing isolated service reports Unsupported without pixel data");
+
     FakeProvider provider;
     Selection selection(provider);
     int received = 0;
