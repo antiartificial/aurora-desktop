@@ -4785,6 +4785,7 @@ void Window::Defer(std::function<void()> f) {
     // Wake the loop. ext_dirty_ is atomic and the loop turns it into real damage on its own thread;
     // Defer is called OFF the loop (an event handler's thread), so a plain dirty_ = true would race.
     ext_dirty_.store(true, std::memory_order_release);
+    au_wl_wake(wl_);
 }
 
 void Window::RequestCopy(const std::string& text) {
