@@ -169,6 +169,9 @@ clock = true
 hostname = true
 clock_oklab = [0.97, 0.0, 0.0]
 
+[motion]
+mode = "full"
+
 [dock]
 enabled = true
 # bottom | top | left | right. The dock reserves its strip, so a maximised

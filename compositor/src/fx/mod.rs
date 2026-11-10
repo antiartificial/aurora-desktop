@@ -265,7 +265,7 @@ impl Fx {
             // the shrink is applied to every destination rectangle that makes up the window --
             // its glass, its title bar and its surfaces -- about the window's own centre, so it
             // grows into place as one object instead of coming apart.
-            let arrival = crate::windeco::win_key(w).and_then(|k| shell.window_arrival(&k));
+            let arrival = crate::windeco::win_key(w).and_then(|k| shell.window_arrival(&k, self.theme.motion.mode));
             let (alpha, k) = arrival.unwrap_or((1.0, 1.0));
             let geo = scale_about(geo_full, geo_full, k);
             let ol: Point<i32, smithay::utils::Logical> = space.output_geometry(output).map(|g| g.loc).unwrap_or_default();
@@ -390,7 +390,7 @@ impl Fx {
                     return Some((c.geo, 1.0, 1.0));
                 }
                 let a = c.gone.as_ref()?;
-                let (alpha, k) = crate::shell::motion::window_departure(a.elapsed_ms())?;
+                let (alpha, k) = crate::shell::motion::window_departure(a.elapsed_ms(), self.theme.motion.mode)?;
                 c.tex.as_ref().map(|_| (c.geo, alpha, k))
             })
             .collect();
@@ -405,7 +405,7 @@ impl Fx {
                     (1.0f32, 1.0f32)
                 } else {
                     let Some(a) = c.gone.as_ref() else { continue };
-                    let Some(v) = crate::shell::motion::window_departure(a.elapsed_ms()) else { continue };
+                    let Some(v) = crate::shell::motion::window_departure(a.elapsed_ms(), self.theme.motion.mode) else { continue };
                     v
                 };
                 let Some(tex) = c.tex.as_ref() else { continue };
@@ -577,7 +577,7 @@ impl Fx {
         self.closing.retain(|k, c| {
             match &c.gone {
                 // Leaving: keep it until its animation is over.
-                Some(a) => crate::shell::motion::window_departure(a.elapsed_ms()).is_some(),
+                Some(a) => crate::shell::motion::window_departure(a.elapsed_ms(), self.theme.motion.mode).is_some(),
                 None if live.contains(k) => true,            // still alive, still closing
                 // Gone, and we have a picture of it: start the departure.
                 None if c.tex.is_some() => {

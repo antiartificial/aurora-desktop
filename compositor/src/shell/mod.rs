@@ -500,9 +500,9 @@ impl Shell {
     /// Reading it ALSO retires it. An entry that outlived its animation would keep the
     /// compositor drawing a window at alpha 1.0 and scale 1.0 through a transform that does
     /// nothing, forever, for every window ever opened.
-    pub fn window_arrival(&mut self, key: &str) -> Option<(f32, f32)> {
+    pub fn window_arrival(&mut self, key: &str, mode: crate::fx::theme::MotionMode) -> Option<(f32, f32)> {
         let elapsed = self.appearing.get(key)?.elapsed_ms();
-        match motion::window_arrival(elapsed) {
+        match motion::window_arrival(elapsed, mode) {
             Some(v) => Some(v),
             None => {
                 self.appearing.remove(key);
