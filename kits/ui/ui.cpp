@@ -1287,6 +1287,7 @@ public:
     // The cursor with nothing selected. The same state a Ctrl-click that DESELECTED a row
     // leaves behind, reachable by an app that has just navigated or just deleted something.
     void SetCursorOnly(int row) {
+        if (row < 0 && renaming()) CancelRename();
         mark_all_dirty();
         multi_.clear();
         if (sel_.live()) sel_.set(row);
@@ -4418,6 +4419,10 @@ void OnIconsSelectionChanged(const Desc& d, std::function<void(const std::vector
 std::vector<int> IconsSelection(const Desc& d) {
     IconsNode* i = dynamic_cast<IconsNode*>(d.get());
     return i ? i->selection() : std::vector<int>();
+}
+
+void IconsClearSelection(const Desc& d) {
+    if (IconsNode* i = dynamic_cast<IconsNode*>(d.get())) i->select(-1);
 }
 
 void OnIconsDragPaths(const Desc& d, std::function<std::vector<std::string>(int)> f) {

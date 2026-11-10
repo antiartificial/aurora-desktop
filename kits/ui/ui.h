@@ -877,6 +877,7 @@ void OnIconsSelect(const Desc& icons, std::function<void(int)> f);
 // up the row between, which is what reading order means and what every icon view does.
 void OnIconsSelectionChanged(const Desc& icons, std::function<void(const std::vector<int>&)> f);
 std::vector<int> IconsSelection(const Desc& icons);
+void IconsClearSelection(const Desc& icons);
 void OnIconsDragPaths(const Desc& icons, std::function<std::vector<std::string>(int)> f);
 
 // ---- selecting more than one row ---------------------------------------------------------------
