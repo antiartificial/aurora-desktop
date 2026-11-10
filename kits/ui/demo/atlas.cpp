@@ -509,6 +509,9 @@ int main() {
     place.bind(&w);
     sidebar.bind(&w);
     tree = (TreeView(&places, place)).name("places");
+    places.SetOnChange([&w, &tree] {
+        w.Defer([&w, &tree] { TreeInvalidate(w, tree); });
+    });
     // Selecting in the sidebar navigates. That is single-click-to-navigate, which is what a
     // sidebar is for and what every explorer does there -- unlike the main pane, where a single
     // click selects and only a double-click opens. The two panes mean different things by a
@@ -1428,6 +1431,7 @@ int main() {
     const bool force = getenv("ATLAS_FORCE") != nullptr;
     const char* ms = getenv("ATLAS_MAX_MS");
     w.Run(fr ? atoi(fr) : 0, force, ms ? atoi(ms) : 0);
+    places.Stop();
     reader.Stop();
     rows.Stop();
 

@@ -18,11 +18,13 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <strings.h>
 #include <thread>
@@ -504,15 +506,13 @@ private:
 // not pay for it. This is the same lesson DirRows measured: readdir on 3-5k entries is 0.9-1.8 ms
 // and the lstats are 13-43 ms.
 //
-// It reads SYNCHRONOUSLY, once per expand, which is a 1-2 ms stall on a local directory and an
-// unbounded one on a dead network mount. The TreeSource contract already has the answer -- return
-// false for "not yet" and invalidate when the worker lands, which the widget draws as pending --
-// so making this async is a change to this class and to nothing else. It is not done because
-// nothing here mounts anything, and a thread per sidebar expand to fix a problem we do not have
-// would be the kind of weight this whole project is arguing against.
+// Expands are asynchronous: Children returns false on a cache miss, and the TreeSource contract
+// draws that row as pending until the worker calls on_change_. A network mount therefore never
+// stalls the event loop or a frame.
 class PlacesTree : public aurora::ui::TreeSource {
 public:
-    explicit PlacesTree(const std::string& home) : home_(home) {}
+    explicit PlacesTree(const std::string& home) : home_(home), worker_([this] { work(); }) {}
+    ~PlacesTree() override { Stop(); }
 
     bool Children(const std::string& id, std::vector<aurora::ui::TreeItem>* out) override {
         if (id.empty()) {
@@ -523,10 +523,14 @@ public:
             out->push_back(aurora::ui::TreeItem{"/", "Filesystem", true});
             return true;
         }
-        std::map<std::string, std::vector<aurora::ui::TreeItem>>::iterator it = cache_.find(id);
-        if (it == cache_.end()) it = cache_.emplace(id, read(id)).first;
-        *out = it->second;
-        return true;
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = cache_.find(id);
+        if (it != cache_.end()) { *out = it->second; return true; }
+        if (!stopping_ && pending_.insert(id).second) {
+            queue_.push_back(id);
+            ready_.notify_one();
+        }
+        return false;
     }
 
     std::string Parent(const std::string& id) const override {
@@ -541,9 +545,50 @@ public:
     }
 
     // A directory whose contents changed on disk, or one we want re-read after a rename.
-    void Forget(const std::string& id) { cache_.erase(id); }
+    void Forget(const std::string& id) {
+        std::lock_guard<std::mutex> lock(mu_);
+        cache_.erase(id);
+    }
+
+    void SetOnChange(std::function<void()> callback) {
+        std::lock_guard<std::mutex> lock(mu_);
+        on_change_ = std::move(callback);
+    }
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopping_) return;
+            stopping_ = true;
+            ready_.notify_all();
+        }
+        if (worker_.joinable()) worker_.join();
+    }
 
 private:
+    void work() {
+        for (;;) {
+            std::string id;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                ready_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+                if (stopping_) return;
+                id = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            std::vector<aurora::ui::TreeItem> children = read(id);
+            std::function<void()> changed;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                pending_.erase(id);
+                if (stopping_) return;
+                cache_[id] = std::move(children);
+                changed = on_change_;
+            }
+            if (changed) changed();
+        }
+    }
+
     std::vector<aurora::ui::TreeItem> read(const std::string& dir) const {
         std::vector<aurora::ui::TreeItem> kids;
         DIR* d = opendir(dir.c_str());
@@ -571,7 +616,14 @@ private:
     }
 
     std::string home_;
-    mutable std::map<std::string, std::vector<aurora::ui::TreeItem>> cache_;
+    mutable std::mutex mu_;
+    std::condition_variable ready_;
+    std::map<std::string, std::vector<aurora::ui::TreeItem>> cache_;
+    std::set<std::string> pending_;
+    std::deque<std::string> queue_;
+    std::function<void()> on_change_;
+    bool stopping_ = false;
+    std::thread worker_;
 };
 
 
