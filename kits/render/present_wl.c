@@ -602,6 +602,14 @@ int au_wl_wait(au_wl* g, int timeout_ms)
 	return 0;
 }
 
+void au_wl_wake(au_wl* g)
+{
+	if (!g || g->wake < 0) return;
+	uint64_t one = 1;
+	ssize_t n = write(g->wake, &one, sizeof one);
+	(void)n; /* eventfd is already readable when a wake is pending */
+}
+
 au_wl* au_wl_connect(void)
 {
 	au_wl* g = calloc(1, sizeof(*g));

@@ -54,6 +54,8 @@ void au_wl_win_destroy(au_wl_win*);
  * 1920x1200 window at scale 1.45 copies 19 MB every frame whether one pixel changed or not.
  * rects is nrects quadruples of {x, y, w, h} in BUFFER (device) pixels; nrects 0 damages all. */
 int au_wl_wait(au_wl*, int timeout_ms);
+/* Wake a thread sleeping in au_wl_wait, for worker completions that are not Wayland events. */
+void au_wl_wake(au_wl*);
 
 /* Deliver the secondary and middle buttons to this window, as AU_EV_POINTER_BUTTON with a = 2
  * (right) and a = 3 (middle). OFF by default, and that is deliberate: the app_server's own
