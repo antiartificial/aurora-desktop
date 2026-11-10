@@ -120,6 +120,34 @@ int main() {
         }
     }
 
+    // Expanding Places never performs readdir inline. The source reports pending, not an empty
+    // result, then invalidates when the worker has cached the directory.
+    {
+        PlacesTree places(dir);
+        std::mutex mutex;
+        std::condition_variable ready;
+        bool changed = false;
+        places.SetOnChange([&] {
+            std::lock_guard<std::mutex> lock(mutex);
+            changed = true;
+            ready.notify_one();
+        });
+        std::vector<TreeItem> kids;
+        CHECK(!places.Children(dir, &kids) && kids.empty(),
+              "first Places expansion returns pending without children");
+        CHECK(!places.Children(dir, &kids), "a repeated request remains pending until completion");
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            CHECK(ready.wait_for(lock, std::chrono::seconds(5), [&] { return changed; }),
+                  "Places worker completes the requested directory");
+        }
+        CHECK(places.Children(dir, &kids), "completed Places expansion is served from cache");
+        bool found_picture = false;
+        for (const TreeItem& item : kids) if (item.label == "Pictures") found_picture = true;
+        CHECK(found_picture, "asynchronous Places result contains the child directory");
+        places.Stop();
+    }
+
     // A new directory must clear the widget's entire multiselection, even when the cursor
     // binding is already empty. A leftover index may now refer to an unrelated file.
     {
