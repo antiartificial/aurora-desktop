@@ -12,6 +12,7 @@
 // only at a fractional scale, one of which displaced 140 of 145 rows.
 #include "filebrowse.h"
 #include "demo/atlas_chrome.h"
+#include "../gallery_layout.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -73,6 +74,37 @@ int main() {
     tzset();
 
     Env e;
+
+    // Gallery geometry is deterministic, bounded, and collision-free. Stable file-kind aspect
+    // inputs keep cards fixed while optional stat metadata arrives asynchronously.
+    {
+        const std::vector<float> aspects{1.28f, 0.82f, 0.90f, 1.08f, 1.0f, 1.28f, 0.82f};
+        const auto a = gallery::Compute(640, aspects);
+        const auto b = gallery::Compute(640, aspects);
+        CHECK(a.tiles.size() == aspects.size(), "gallery lays out each item");
+        CHECK(a.columns >= 2, "gallery uses multiple columns");
+        CHECK(a.tiles.size() == b.tiles.size(), "gallery layout is repeatable");
+        bool staggered = false;
+        for (size_t i = 0; i < a.tiles.size(); ++i) {
+            const auto& t = a.tiles[i];
+            CHECK(std::isfinite(t.x) && std::isfinite(t.y) && std::isfinite(t.w) && std::isfinite(t.h),
+                  "gallery tile %zu has finite geometry", i);
+            CHECK(t.x >= 0 && t.y >= 0 && t.x + t.w <= 640.01f,
+                  "gallery tile %zu stays in bounds", i);
+            CHECK(t.x == b.tiles[i].x && t.y == b.tiles[i].y && t.w == b.tiles[i].w && t.h == b.tiles[i].h,
+                  "gallery tile %zu is deterministic", i);
+            if (i && t.y != a.tiles[i - 1].y) staggered = true;
+            for (size_t j = 0; j < i; ++j) {
+                const auto& p = a.tiles[j];
+                const bool overlap = t.x < p.x + p.w && p.x < t.x + t.w &&
+                                     t.y < p.y + p.h && p.y < t.y + t.h;
+                CHECK(!overlap, "gallery tiles %zu and %zu do not overlap", i, j);
+            }
+        }
+        CHECK(staggered, "gallery creates a staggered composition");
+        CHECK(gallery::Compute(0, aspects).tiles.empty(), "zero-width gallery is safe");
+    }
+
     float sys_size = 0;
     const bool have_font = au_font_system("plain", &e.font, &sys_size) != 0;
     if (!au_font_system("bold", &e.bold, &sys_size)) e.bold = e.font;

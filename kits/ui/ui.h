@@ -844,6 +844,23 @@ public:
     // same bargain the procedural icons already keep -- see IconSpec.
     virtual IconSpec Icon(int row) const;
 
+    // Stable visual rhythm for the Gallery view. This is a card aspect ratio selected from row
+    // kind, not an image decoder result; asynchronous metadata must not reshuffle the masonry.
+    virtual float GalleryAspectRatio(int row) const {
+        switch (Icon(row).kind) {
+            case IconKind::Document:
+            case IconKind::Code:
+            case IconKind::Executable: return 0.82f;
+            case IconKind::Image:
+            case IconKind::Video: return 1.28f;
+            case IconKind::Audio: return 0.90f;
+            case IconKind::Folder: return 1.08f;
+            case IconKind::Archive:
+            case IconKind::Generic: return 1.0f;
+        }
+        return 1.0f;
+    }
+
     // ---- sorting ----
     //
     // The source sorts, not the widget. The widget has cells of text and no idea that one column
@@ -872,6 +889,15 @@ Desc ListView(Rows* rows, Binding<int> selected);
 // be worse than a list. A procedural icon per class carries real information at zero risk.
 // HVIF, when it lands, replaces the drawing and not the widget.
 Desc IconView(Rows* rows, Binding<int> selected);
+// A shortest-column, variable-card-height Gallery over the same source and selection binding.
+// Card proportions use stable file-kind metadata; this view does not decode files.
+Desc GalleryView(Rows* rows, Binding<int> selected);
+void OnGalleryActivate(const Desc& gallery, std::function<void(int)> f);
+void OnGalleryContext(const Desc& gallery, std::function<void(int, float, float)> f);
+void OnGallerySelectionChanged(const Desc& gallery, std::function<void(const std::vector<int>&)> f);
+std::vector<int> GallerySelection(const Desc& gallery);
+void GalleryClearSelection(const Desc& gallery);
+void GallerySetSelection(const Desc& gallery, const std::vector<int>& rows, int cursor);
 void OnIconsActivate(const Desc& icons, std::function<void(int)> f);
 void OnIconsContext(const Desc& icons, std::function<void(int, float, float)> f);
 // A right-click on a row calls this with (row, x, y) in window coordinates, so the app can open

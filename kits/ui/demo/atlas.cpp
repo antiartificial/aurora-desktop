@@ -523,15 +523,18 @@ int main() {
         if (!revealing) go(id);
     });
 
-    State<bool> list_view(true);
+    State<int> view_mode(0); // 0 list, 1 icons, 2 Gallery
     State<bool> preview_open(false);
     State<bool> quicklook_open(false);
-    list_view.bind(&w);
+    view_mode.bind(&w);
     preview_open.bind(&w);
     quicklook_open.bind(&w);
     auto list = (ListView(&rows, selected)).name("files");
     ListIcons(list);   // a folder should look like a folder, not like a name with a slash
     auto icons = (IconView(&rows, selected)).name("icons");
+    auto gallery = (GalleryView(&rows, selected)).name("gallery");
+    Derived<bool> list_mode([](int mode) { return mode == 0; }, view_mode);
+    Derived<bool> gallery_mode([](int mode) { return mode == 2; }, view_mode);
     std::mutex identity_mutex;
     std::vector<std::string> selected_identities;
     std::string cursor_identity;
@@ -563,6 +566,7 @@ int main() {
         const int cursor = rows.RowForIdentity(cursor_id);
         ListSetSelection(list, restored, cursor);
         IconsSetSelection(icons, restored, cursor);
+        GallerySetSelection(gallery, restored, cursor);
     };
     reset_selection = [&] {
         {
@@ -572,6 +576,7 @@ int main() {
         }
         ListSetCursor(list, -1);
         IconsClearSelection(icons);
+        GalleryClearSelection(gallery);
     };
     State<std::string> last_action("");
     last_action.bind(&w);
@@ -591,6 +596,18 @@ int main() {
     });
 
     OnIconsActivate(icons, [&](int row) {
+        const std::string name = rows.Cell(row, 0).text;
+        if (name.empty()) return;
+        if (name.back() == '/') {
+            const std::string leaf = name.substr(0, name.size() - 1);
+            const std::string base = path.get() == "/" ? "" : path.get();
+            go(base + "/" + leaf);
+        } else {
+            last_action.set("open " + name);
+        }
+    });
+
+    OnGalleryActivate(gallery, [&](int row) {
         const std::string name = rows.Cell(row, 0).text;
         if (name.empty()) return;
         if (name.back() == '/') {
@@ -643,6 +660,11 @@ int main() {
     OnIconsSelectionChanged(icons, [&](const std::vector<int>& v) {
         remember_selection(v);
         report_selection(v);
+    });
+    OnGallerySelectionChanged(gallery, [&](const std::vector<int>& v) {
+        remember_selection(v);
+        report_selection(v);
+        load_preview(selected.get());
     });
 
     // The status line says what is selected, because a multi-selection you cannot count is one
@@ -763,7 +785,8 @@ int main() {
         std::vector<std::string> out;
         const std::string base = path.get() == "/" ? "" : path.get();
         std::vector<int> rowsel = ListSelection(list);
-        if (rowsel.empty() && !list_view.get()) rowsel = IconsSelection(icons);
+        if (rowsel.empty() && view_mode.get() == 1) rowsel = IconsSelection(icons);
+        if (rowsel.empty() && view_mode.get() == 2) rowsel = GallerySelection(gallery);
         if (rowsel.empty() && selected.get() >= 0) rowsel.push_back(selected.get());
         for (int r : rowsel) {
             std::string n = rows.Cell(r, 0).text;
@@ -1068,7 +1091,7 @@ int main() {
         return out;
     };
 
-    OnListContext(list, [&](int row, float x, float y) {
+    auto show_context_menu = [&](int row, float x, float y) {
         const std::string name = rows.Cell(row, 0).text;
         const bool is_dir = !name.empty() && name.back() == '/';
         std::string leaf = name;
@@ -1091,7 +1114,16 @@ int main() {
         items.push_back(MenuItem{"Copy path", "", Effect::Read, true, false, false,
                                  [&, full] { w.RequestCopy(full); last_action.set("copied path"); }});
         items.push_back(MenuItem{"Rename", "F2", Effect::Write, true, false, false,
-                                 [&, row] { w.Defer([&, row] { BeginListRename(list, row); }); }});
+                                 [&, row] {
+                                     if (view_mode.get() != 0) {
+                                         view_mode.set(0);
+                                         w.Invalidate();
+                                     }
+                                     w.Defer([&, row] {
+                                         w.FocusNamed("files");
+                                         BeginListRename(list, row);
+                                     });
+                                 }});
         items.push_back(MenuItem{"New folder", "Ctrl+Shift+N", Effect::Write, true, false, false,
                                  [&] { w.Defer([&] { new_folder(); }); }});
         // Destructive, so it goes after a separator -- decision 0009's ordering, and the reason
@@ -1116,7 +1148,9 @@ int main() {
         w.Defer([&w, x, y, items = std::move(items)]() mutable {
             w.ShowMenu(x, y, std::move(items), 4000);
         });
-    });
+    };
+    OnListContext(list, show_context_menu);
+    OnGalleryContext(gallery, show_context_menu);
 
     // ---- the frame (docs/atlas-design.md section 2.1) ---------------------------------------
     //
@@ -1137,17 +1171,23 @@ int main() {
     auto view_items = [&]() -> std::vector<MenuItem> {
         const char* tick = "\xe2\x9c\x93";
         std::vector<MenuItem> it;
-        it.push_back(MenuItem{"View as list", list_view.get() ? tick : "", Effect::Read, true,
+        it.push_back(MenuItem{"View as list", view_mode.get() == 0 ? tick : "", Effect::Read, true,
                               false, false, [&] {
-                                  list_view.set(true);
+                                  view_mode.set(0);
                                   w.Invalidate();
                                   w.FocusNamed("files");
                               }});
-        it.push_back(MenuItem{"View as icons", list_view.get() ? "" : tick, Effect::Read, true,
+        it.push_back(MenuItem{"View as icons", view_mode.get() == 1 ? tick : "", Effect::Read, true,
                               false, false, [&] {
-                                  list_view.set(false);
+                                  view_mode.set(1);
                                   w.Invalidate();
                                   w.FocusNamed("icons");
+                              }});
+        it.push_back(MenuItem{"View as Gallery", view_mode.get() == 2 ? tick : "", Effect::Read, true,
+                              false, false, [&] {
+                                  view_mode.set(2);
+                                  w.Invalidate();
+                                  w.FocusNamed("gallery");
                               }});
         it.push_back(MenuItem::sep());
         const char* names[3] = {"Sort by name", "Sort by size", "Sort by date"};
@@ -1173,7 +1213,8 @@ int main() {
     // they are the whole body. Only one arm is ever measured, placed, drawn or walked for focus,
     // which is what makes sharing the subtree between them safe rather than clever.
     Desc body = HStack({
-                           (Either(list_view, list, icons)).weight(2),
+                           (Either(list_mode, list,
+                                   Either(gallery_mode, gallery, icons))).weight(2),
                            (Reveal(preview_open,
                                         // 280 wide, the design's default, and STATED: a pane
                                         // that answers "all of it" beside a weighted sibling
@@ -1322,10 +1363,8 @@ int main() {
     // ATLAS_VIEW=icons starts in the grid, so a scripted run does not depend on hitting a
     // toolbar button by guessed coordinates -- which cost two runs before this existed.
     if (const char* v = getenv("ATLAS_VIEW")) {
-        if (!strcmp(v, "icons")) {
-            list_view.set(false);
-            w.FocusNamed("icons");
-        }
+        if (!strcmp(v, "icons")) { view_mode.set(1); w.FocusNamed("icons"); }
+        else if (!strcmp(v, "gallery")) { view_mode.set(2); w.FocusNamed("gallery"); }
     }
     if (getenv("ATLAS_PREVIEW")) {
         preview_open.set(true);
@@ -1343,7 +1382,7 @@ int main() {
         if (quicklook_open.get()) {
             if (k.evdev == 57 || k.evdev == 1) { // Space or Escape
                 quicklook_open.set(false);
-                w.FocusNamed(list_view.get() ? "files" : "icons");
+                w.FocusNamed(view_mode.get() == 0 ? "files" : view_mode.get() == 1 ? "icons" : "gallery");
                 return true;
             }
             return false;
@@ -1452,7 +1491,7 @@ int main() {
         printf("ATLAS motion_degraded=%zu\n", w.motion_degraded());
         printf("ATLAS last_action=\"%s\"\n", last_action.get().c_str());
         printf("ATLAS path=%s history=%zu view=%s\n", path.get().c_str(), history.size(),
-               list_view.get() ? "list" : "icons");
+               view_mode.get() == 0 ? "list" : view_mode.get() == 1 ? "icons" : "gallery");
         printf("ATLAS preview open=%s head=\"%s\" bytes=%zu first=\"%.48s\"\n",
                preview_open.get() ? "yes" : "no", preview_head.get().c_str(),
                preview_text.get().size(), preview_text.get().c_str());
