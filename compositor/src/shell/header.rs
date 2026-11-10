@@ -878,20 +878,27 @@ fn published(sock: &Path) -> Result<Vec<Descriptor>, String> {
 /// order is not meaningful to the header map (it is keyed by `app`), but keeping
 /// the manifest entries in place means a republish does not reshuffle the list.
 fn merge_published(published: Vec<Descriptor>, into: &mut Vec<Descriptor>) {
-    // Published entries are per-window and supersede the manifest statement
-    // for the same app. Keep every live publisher instead of replacing the
-    // prior window by app id.
-    let published_apps: std::collections::HashSet<_> =
-        published.iter().map(|d| d.app.as_str()).collect();
-    into.retain(|d| d.publisher.is_empty() && !published_apps.contains(d.app.as_str()));
+    // A publication supersedes the manifest descriptor in its existing slot,
+    // preserving the manifest order. Additional publishers for that app are
+    // separate windows and append after the first replacement.
     for d in published {
-        match into
+        if let Some(slot) = into
             .iter_mut()
             .find(|x| x.app == d.app && x.publisher == d.publisher)
         {
-            Some(slot) => *slot = d,
-            None => into.push(d),
+            *slot = d;
+            continue;
         }
+        if !d.publisher.is_empty() {
+            if let Some(slot) = into
+                .iter_mut()
+                .find(|x| x.app == d.app && x.publisher.is_empty())
+            {
+                *slot = d;
+                continue;
+            }
+        }
+        into.push(d);
     }
 }
 
@@ -1535,6 +1542,39 @@ mod tests {
                 ("c", "Only published")
             ],
             "a publication wins on its app id and adds the apps only it names"
+        );
+    }
+
+    #[test]
+    fn multiple_published_windows_keep_the_manifest_slot_for_the_first_window() {
+        let desc = |app: &str, title: &str, publisher: &str| {
+            Descriptor::from_value(&serde_json::json!({
+                "app": app,
+                "title": title,
+                "publisher": publisher,
+                "actions": [{"id": "open", "label": "Open", "effect": "read"}],
+            }))
+            .unwrap()
+        };
+        let mut manifest = vec![desc("a", "Manifest", ""), desc("b", "B", "")];
+        merge_published(
+            vec![
+                desc("a", "First", "domain:first"),
+                desc("a", "Second", "domain:second"),
+            ],
+            &mut manifest,
+        );
+        let entries: Vec<(&str, &str, &str)> = manifest
+            .iter()
+            .map(|d| (d.app.as_str(), d.title.as_str(), d.publisher.as_str()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("a", "First", "domain:first"),
+                ("b", "B", ""),
+                ("a", "Second", "domain:second"),
+            ]
         );
     }
 

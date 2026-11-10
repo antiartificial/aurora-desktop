@@ -209,6 +209,10 @@ impl Shell {
     pub fn dock_click(&mut self, i: usize, out: Out) {
         let Some(item) = self.items.get(i).filter(|it| it.clickable) else { return };
         let id = item.id.clone();
+        if id == "aurora.window-switcher" {
+            self.menu = None;
+            return;
+        }
         if let Some(a) = self.registry.apps.iter().find(|a| a.id == id).filter(|a| a.windowed && a.launchable) {
             let exec = a.exec.clone();
             self.run_windowed(&id, &exec);

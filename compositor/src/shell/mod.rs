@@ -336,18 +336,22 @@ impl Shell {
             .iter()
             .map(|a| Item { id: a.id.clone(), label: a.name.clone(), clickable: true, problem: a.problem.clone() })
             .collect();
+        // Keep a built-in switcher control in the dock, even when no app registry is
+        // connected. This is also the reliable pointer-accessible switcher in nested
+        // compositors where the host reserves Alt+Tab.
+        self.items.push(Item { id: "aurora.window-switcher".into(), label: "Window Switcher".into(), clickable: true, problem: String::new() });
         // What the dock showed a moment ago, so anything the registry has dropped can be put
         // back for as long as it takes to shrink away. `prev` already contains items that were
         // leaving when this ran, which is how a departure survives several rebuilds.
         let prev: Vec<Item> = std::mem::take(&mut self.items_prev);
-        if self.items.is_empty() {
+        if self.registry.apps.is_empty() {
             let msg = match &self.registry.status {
                 Status::NoBus => "no registry (no --bus-socket)",
                 Status::Pending => "asking the registry...",
                 Status::Failed(_) => "registry unreachable",
                 Status::Ok => "no apps installed",
             };
-            self.items.push(Item { id: String::new(), label: msg.into(), clickable: false, problem: String::new() });
+            self.items.insert(0, Item { id: String::new(), label: msg.into(), clickable: false, problem: String::new() });
         }
         // `known` is what the REGISTRY says, taken before anything leaving is spliced back in,
         // so an app that goes and returns arrives again rather than being treated as present

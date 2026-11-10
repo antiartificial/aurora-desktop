@@ -214,6 +214,9 @@ impl Aurora {
                         _ => vec![],
                     };
                     self.shell.dock_secondary_click(i, (out.w, out.h), ids);
+                    if button == BTN_LEFT && self.shell.item(i).is_some_and(|it| it.id == "aurora.window-switcher") {
+                        self.switch(crate::fx::switcher::Act::Open);
+                    }
                 }
             }
             return;
