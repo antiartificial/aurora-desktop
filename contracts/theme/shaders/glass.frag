@@ -21,6 +21,10 @@ uniform vec4 edge;          // LINEAR rgb, strength
 uniform float edge_width;
 uniform float lum_max;      // luminance ceiling Ymax (linear light); 0 = none (window glass)
 uniform float linear;       // 1 = the texture holds sqrt(linear light)
+uniform vec2 glint_center;  // optional rectangle-local bloom centre in pixels
+uniform vec3 glint_color;   // linear light
+uniform float glint_strength;
+uniform float glint_radius;
 varying vec2 v_coords;
 float rbox(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + r;
@@ -50,6 +54,9 @@ void main() {
     float band = 1.0 - smoothstep(0.0, max(edge_width, 0.001), -d);
     float lit = mix(1.0, 0.45, clamp(px.y / rect.w, 0.0, 1.0));
     col = mix(col, edge.rgb, band * edge.a * lit * step(d, 0.0));
+    float gd = length(px - glint_center) / max(glint_radius, 1.0);
+    float bloom = exp(-3.0 * gd * gd) * clamp(glint_strength, 0.0, 0.24) * step(d, 0.0);
+    col = mix(col, glint_color, bloom);
     col = encode(col);
     gl_FragColor = vec4(col * cov, cov) * alpha;
 }

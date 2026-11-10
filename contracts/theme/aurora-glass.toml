@@ -172,6 +172,14 @@ clock_oklab = [0.97, 0.0, 0.0]
 [motion]
 mode = "full"
 
+[glint]
+# Soft bloom behind the dock glass, centred on the hovered item. Set enabled=false or motion.mode="off" to disable.
+enabled = true
+colour = [0.68, 0.12, -0.12]
+strength = 0.12
+radius = 104.0
+speed = 1.2
+
 [dock]
 enabled = true
 # bottom | top | left | right. The dock reserves its strip, so a maximised

@@ -75,6 +75,7 @@ pub struct Fx {
     mem_text: Option<String>,
     /// Per-phase timing of the effects pass (`--frame-stats`); inert unless enabled.
     pub phases: crate::stats::Phases,
+    glint_start: Instant,
 }
 
 fn uniform_names(i: usize) -> Vec<UniformName<'static>> {
@@ -82,7 +83,7 @@ fn uniform_names(i: usize) -> Vec<UniformName<'static>> {
     let l: &[(&'static str, UniformType)] = match i {
         0 | 1 | 5 => &[("halfpixel", _2f), ("offset", _1f), ("linear", _1f)],
         4 => &[("time", _1f), ("res", _2f), ("top", _3f), ("bottom", _3f), ("accent", _3f), ("reveal", _1f), ("aperture", _1f)],
-        2 => &[("rect", _4f), ("texsize", _2f), ("radius", _1f), ("tint", _4f), ("edge", _4f), ("edge_width", _1f), ("lum_max", _1f), ("linear", _1f)],
+        2 => &[("rect", _4f), ("texsize", _2f), ("radius", _1f), ("tint", _4f), ("edge", _4f), ("edge_width", _1f), ("lum_max", _1f), ("linear", _1f), ("glint_center", _2f), ("glint_color", _3f), ("glint_strength", _1f), ("glint_radius", _1f)],
         _ => &[("screen", _2f), ("pose", _4f), ("csize", _2f), ("focal", _1f), ("shade", _1f), ("sel", _1f), ("accent", _3f)],
     };
     l.iter().map(|(n, t)| UniformName::new(*n, *t)).collect()
@@ -92,7 +93,7 @@ impl Fx {
     pub fn new(dir: Option<PathBuf>) -> Fx {
         Fx {
             theme: Theme::default(), files: dir.map(Files::new), initialised: false, next_poll: Instant::now(),
-            progs: Default::default(), switcher: Default::default(), scratch: None, cards: vec![], closing: Default::default(), loads: 0, mem_text: None, phases: Default::default(),
+            progs: Default::default(), switcher: Default::default(), scratch: None, cards: vec![], closing: Default::default(), loads: 0, mem_text: None, phases: Default::default(), glint_start: Instant::now(),
         }
     }
 
@@ -440,7 +441,30 @@ impl Fx {
                 if glass.enabled {
                     let mut g = chrome_glass(&glass);
                     g.corner_radius = shell.dock_radius();
-                    draw_glass(&mut f, glass_p, &s.chrome.up[0], geo, size, &g, glass.chrome.luminance_max, linear)?;
+                    let layout = shell.layout(size.w, size.h);
+                    let glint = shell.hover
+                        .and_then(|i| layout.items.get(i))
+                        .filter(|_| self.theme.glint.enabled && self.theme.motion.mode != theme::MotionMode::Off)
+                        .map(|item| {
+                            let strength = theme::glint_strength(
+                                &self.theme.glint, self.theme.motion.mode, true,
+                                self.glint_start.elapsed().as_secs_f32(),
+                            );
+                            (
+                                (item.x + item.w / 2 - geo.loc.x) as f32,
+                                (item.y + item.h / 2 - geo.loc.y) as f32,
+                                oklab_to_linear(self.theme.glint.colour),
+                                strength,
+                                self.theme.glint.radius * scale as f32,
+                            )
+                        });
+                    if let Some((cx, cy, color, strength, radius)) = glint {
+                        draw_glass_glint(&mut f, glass_p, &s.chrome.up[0], geo, size, &g,
+                            glass.chrome.luminance_max, linear, (cx, cy), color, strength, radius)?;
+                    } else {
+                        draw_glass(&mut f, glass_p, &s.chrome.up[0], geo, size, &g,
+                            glass.chrome.luminance_max, linear)?;
+                    }
                     self.phases.surfaces += 1;
                 }
                 crate::shell::draw_tex(&mut f, tex, panel)?;
@@ -650,6 +674,11 @@ pub fn draw_elements_scaled(f: &mut GlesFrame<'_, '_>, els: &[WaylandSurfaceRend
 /// shader is told the OUTPUT size so its rectangle maths stays in output pixels. `lum_max` is the
 /// luminance ceiling (0 = none); tint and edge colours go in as LINEAR light.
 pub fn draw_glass(f: &mut GlesFrame<'_, '_>, prog: &GlesTexProgram, blurred: &GlesTexture, geo: Rectangle<i32, Physical>, out: Size<i32, Physical>, g: &theme::Glass, lum_max: f32, linear: bool) -> Res<()> {
+    draw_glass_glint(f, prog, blurred, geo, out, g, lum_max, linear, (0.0, 0.0), [0.0; 3], 0.0, 1.0)
+}
+
+/// Draw glass with an optional soft bloom in rectangle-local device pixels.
+fn draw_glass_glint(f: &mut GlesFrame<'_, '_>, prog: &GlesTexProgram, blurred: &GlesTexture, geo: Rectangle<i32, Physical>, out: Size<i32, Physical>, g: &theme::Glass, lum_max: f32, linear: bool, glint_center: (f32, f32), glint_color: [f32; 3], glint_strength: f32, glint_radius: f32) -> Res<()> {
     use smithay::backend::renderer::Texture;
     let ts = blurred.size();
     let (kx, ky) = (ts.w as f64 / out.w as f64, ts.h as f64 / out.h as f64);
@@ -665,6 +694,10 @@ pub fn draw_glass(f: &mut GlesFrame<'_, '_>, prog: &GlesTexProgram, blurred: &Gl
         Uniform::new("edge_width", g.edge.width),
         Uniform::new("lum_max", lum_max),
         Uniform::new("linear", if linear { 1.0f32 } else { 0.0 }),
+        Uniform::new("glint_center", glint_center),
+        Uniform::new("glint_color", glint_color),
+        Uniform::new("glint_strength", glint_strength),
+        Uniform::new("glint_radius", glint_radius),
     ];
     let local = Rectangle::<i32, Physical>::from_size(dst.size);
     f.render_texture_from_to(blurred, src, dst, &[local], &[], Transform::Normal, 1.0, Some(prog), &u)?;

@@ -71,6 +71,17 @@ pub struct Glass {
     pub share_prepass: bool,
     pub chrome: Chrome,
 }
+/// A small colour bloom over the dock's glass, anchored to the hovered item.
+/// This is a material response rather than a lighting pass over the whole scene.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Glint {
+    pub enabled: bool,
+    pub colour: [f32; 3],
+    pub strength: f32,
+    pub radius: f32,
+    pub speed: f32,
+}
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Layout { Grid, Flip }
@@ -292,6 +303,7 @@ pub struct Theme {
     pub input: Input,
     pub output: OutputCfg,
     pub motion: Motion,
+    pub glint: Glint,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -351,6 +363,23 @@ impl Default for Glass {
         Glass { enabled: true, blur_radius: 2.0, blur_passes: 2, corner_radius: 12.0, tint: Tint::default(), edge: Edge::default(), linear_blur: true, precision: Precision::Rgb10, share_prepass: true, chrome: Chrome::default() }
     }
 }
+impl Default for Glint {
+    fn default() -> Self {
+        Glint { enabled: true, colour: [0.68, 0.12, -0.12], strength: 0.12, radius: 104.0, speed: 1.2 }
+    }
+}
+
+/// Strength for an item-centred glass bloom. Full motion breathes gently, Reduced is steady,
+/// and Off removes the effect. A non-hovered panel has no effect at all.
+pub fn glint_strength(g: &Glint, mode: MotionMode, hovered: bool, time: f32) -> f32 {
+    if !g.enabled || !hovered || mode == MotionMode::Off { return 0.0; }
+    let strength = g.strength.clamp(0.0, 0.24);
+    match mode {
+        MotionMode::Full => strength * (0.90 + 0.10 * (time * g.speed.clamp(0.0, 4.0)).sin()),
+        MotionMode::Reduced => strength,
+        MotionMode::Off => 0.0,
+    }
+}
 impl Default for SwitcherParams {
     fn default() -> Self { SwitcherParams { layout: Layout::Flip, backdrop_dim: 0.45, flip_angle_deg: 42.0, accent: [0.72, 0.10, 0.12] } }
 }
@@ -359,14 +388,14 @@ impl Theme {
     pub fn parse(text: &str) -> Result<Theme, String> {
         let mut t: Theme = toml::from_str(text).map_err(|e| e.to_string())?;
         let g = &mut t.glass;
-        for v in [g.blur_radius, g.corner_radius, g.tint.strength, g.edge.width, g.edge.strength, t.switcher.backdrop_dim, t.switcher.flip_angle_deg, g.chrome.tint.strength, g.chrome.luminance_max, g.chrome.blur_radius]
+        for v in [g.blur_radius, g.corner_radius, g.tint.strength, g.edge.width, g.edge.strength, t.switcher.backdrop_dim, t.switcher.flip_angle_deg, g.chrome.tint.strength, g.chrome.luminance_max, g.chrome.blur_radius, t.glint.strength, t.glint.radius, t.glint.speed]
             .into_iter().chain(g.tint.oklab).chain(g.edge.oklab).chain(t.switcher.accent).chain(g.chrome.tint.oklab)
         {
             if !v.is_finite() { return Err("non-finite number in theme".into()); }
         }
         let (b, d, f) = (&mut t.background, &mut t.dock, &mut t.font);
         for v in [b.speed, d.item_height, d.gap, d.padding, d.spacing, d.hover_strength, f.size]
-            .into_iter().chain(b.top).chain(b.bottom).chain(b.accent).chain(d.hover_oklab).chain(d.text_oklab).chain(t.desktop.clock_oklab)
+            .into_iter().chain(b.top).chain(b.bottom).chain(b.accent).chain(d.hover_oklab).chain(d.text_oklab).chain(t.desktop.clock_oklab).chain(t.glint.colour)
         {
             if !v.is_finite() { return Err("non-finite number in theme".into()); }
         }
@@ -403,6 +432,9 @@ impl Theme {
         d.spacing = d.spacing.clamp(0.0, 32.0);
         d.hover_strength = d.hover_strength.clamp(0.0, 1.0);
         f.size = f.size.clamp(6.0, 64.0);
+        t.glint.strength = t.glint.strength.clamp(0.0, 0.24);
+        t.glint.radius = t.glint.radius.clamp(24.0, 256.0);
+        t.glint.speed = t.glint.speed.clamp(0.0, 4.0);
         t.input.repeat_delay = t.input.repeat_delay.clamp(1, 5000);
         t.input.repeat_rate = t.input.repeat_rate.clamp(0, 200);
         let g = &mut t.glass;
@@ -478,6 +510,27 @@ mod tests {
             assert_eq!(Theme::parse(&source).unwrap().motion.mode, mode);
         }
         assert!(Theme::parse("[motion]\nmode = \"sometimes\"\n").is_err());
+    }
+    #[test]
+    fn dock_glint_pulses_in_full_is_static_in_reduced_and_is_absent_when_disabled() {
+        let g = Glint::default();
+        let a = glint_strength(&g, MotionMode::Full, true, 0.0);
+        let b = glint_strength(&g, MotionMode::Full, true, std::f32::consts::FRAC_PI_2 / g.speed);
+        assert!(a > 0.0 && b > a, "a mild full-motion pulse should be visible: {a} -> {b}");
+        assert_eq!(glint_strength(&g, MotionMode::Reduced, true, 0.0), g.strength);
+        assert_eq!(glint_strength(&g, MotionMode::Reduced, true, 12.0), g.strength);
+        assert_eq!(glint_strength(&g, MotionMode::Off, true, 0.0), 0.0);
+        assert_eq!(glint_strength(&g, MotionMode::Full, false, 0.0), 0.0);
+        let mut disabled = g;
+        disabled.enabled = false;
+        assert_eq!(glint_strength(&disabled, MotionMode::Full, true, 0.0), 0.0);
+    }
+    #[test]
+    fn builtin_glass_shader_keeps_optional_glint_available_for_theme_fallback() {
+        let glass = BUILTIN_SHADERS[2];
+        assert!(glass.contains("uniform float glint_strength;"));
+        assert!(glass.contains("uniform float glint_radius;"));
+        assert!(glass.contains("clamp(glint_strength, 0.0, 0.24)"));
     }
     #[test]
     fn builtin_theme_parses() {
