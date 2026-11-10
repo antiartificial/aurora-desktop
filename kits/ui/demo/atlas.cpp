@@ -521,8 +521,10 @@ int main() {
 
     State<bool> list_view(true);
     State<bool> preview_open(false);
+    State<bool> quicklook_open(false);
     list_view.bind(&w);
     preview_open.bind(&w);
+    quicklook_open.bind(&w);
     auto list = (ListView(&rows, selected)).name("files");
     ListIcons(list);   // a folder should look like a folder, not like a name with a slash
     auto icons = (IconView(&rows, selected)).name("icons");
@@ -1233,7 +1235,7 @@ int main() {
                                         44, atlas::BandFill::Chrome, atlas::BandEdge::Bottom,
                                         Insets(8, 8));
 
-    w.SetRoot(VStack({
+    Desc explorer = VStack({
         chrome_row,
         // The sidebar and the rest. The preview stays a RevealX rather than becoming a second
         // split, and the difference is real: appearing is not resizing.
@@ -1245,7 +1247,20 @@ int main() {
         // without each knowing the other's width.
         atlas::Band((atlas::StatusLine(&status, &last_action)).name("statusline"), 26,
                     atlas::BandFill::Chrome, atlas::BandEdge::Top, Insets(8, 4)),
-    }, 0));
+    }, 0);
+
+    // Quick Look replaces the browsing surface temporarily. The row cursor and its scroll
+    // container remain owned by explorer, so closing the preview returns to the same place.
+    Desc quicklook = atlas::Band(
+        VStack({
+            HStack({Label("Quick Look"), Spacer(), Label("Space or Esc to close")}, 1.0f),
+            Label(preview_head).style(TextStyle{Ratio(1.0f), true}),
+            (TextView(preview_text)).weight(1),
+        }, 0.75f),
+        0, atlas::BandFill::Chrome, atlas::BandEdge::Bottom, Insets(24, 20));
+    Desc quicklook_page = Reveal(quicklook_open, quicklook,
+                                 Transition{Motion::Fade, 130, Curve::EaseOut});
+    w.SetRoot(Either(quicklook_open, quicklook_page, explorer));
 
     // Focus the LIST on open, by name. FocusFirst would focus the toolbar's button, because
     // tree order is reading order and the toolbar comes first -- correct for Tab, wrong for
@@ -1277,8 +1292,23 @@ int main() {
     // "go up" would be one people stop using without being able to say why.
     w.SetKeyHook([&](const au_key& k) -> bool {
         if (!k.pressed) return false;
+        if (quicklook_open.get()) {
+            if (k.evdev == 57 || k.evdev == 1) { // Space or Escape
+                quicklook_open.set(false);
+                w.FocusNamed(list_view.get() ? "files" : "icons");
+                return true;
+            }
+            return false;
+        }
         const bool alt = (k.mods & AU_MOD_ALT) != 0;
         const bool ctrl = (k.mods & AU_MOD_CTRL) != 0;
+        if (k.evdev == 57 && !ctrl && !alt && !filter_open.get() && !path_edit.get()) {
+            if (selected.get() >= 0) {
+                load_preview(selected.get());
+                quicklook_open.set(true);
+                return true;
+            }
+        }
         if (alt && k.raw_char == 0x1c) { go_back(); return true; }        // Alt+Left
         if (alt && k.raw_char == 0x1d) { go_forward(); return true; }     // Alt+Right
         if (alt && k.raw_char == 0x1e) { go(parent_of(path.get())); return true; }  // Alt+Up
