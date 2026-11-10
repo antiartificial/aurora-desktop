@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/antiartificial/aurora/bus/proto"
 	"github.com/antiartificial/aurora/contracts/surface"
+	"github.com/antiartificial/aurora/controller/internal/apps"
 	"github.com/antiartificial/aurora/controller/internal/invoke"
 )
 
@@ -20,6 +22,71 @@ func sessionCaller() string { return fmt.Sprintf("uid%d:test", os.Getuid()) }
 // the controller derives it everywhere else.
 func domainCaller(app string) string {
 	return "domain:" + invoke.DomainName(app) + ":00112233aabbccdd"
+}
+
+type recordingActionCaller struct {
+	to      string
+	request proto.Envelope
+}
+
+func (r *recordingActionCaller) Call(_ context.Context, req proto.Envelope) (proto.Envelope, error) {
+	r.to, r.request = req.To, req
+	return proto.Envelope{Kind: proto.KindResponse, Payload: json.RawMessage(`{"ok":true,"receipt":{"action":"open","effect":"read"}}`)}, nil
+}
+
+func TestTwoWindowPublicationsRouteToTheSelectedPublisher(t *testing.T) {
+	const app = "org.example.same"
+	first := "domain:" + invoke.DomainName(app) + ":1111222233334444"
+	second := "domain:" + invoke.DomainName(app) + ":aaaabbbbccccdddd"
+	desc := func(title string) surface.Descriptor {
+		return surface.Descriptor{App: app, Title: title, Actions: []surface.Action{{ID: "open", Label: "Open", Effect: surface.EffectRead}}}
+	}
+	s := &Service{Reg: &apps.Registry{}}
+	if e := publish(t, s, first, desc("First")); e != nil {
+		t.Fatalf("first publish: %+v", e)
+	}
+	if e := publish(t, s, second, desc("Second")); e != nil {
+		t.Fatalf("second publish: %+v", e)
+	}
+	listed := listRaw(t, s, sessionCaller())
+	if len(listed) != 2 {
+		t.Fatalf("same-app publishers collapsed into %d surface(s): %s", len(listed), listed)
+	}
+	var publishers []string
+	for _, raw := range listed {
+		var got surface.Descriptor
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		publishers = append(publishers, got.Publisher)
+	}
+	if strings.Join(publishers, ",") != first+","+second {
+		t.Fatalf("publisher list is not stable or lost identity: %v", publishers)
+	}
+
+	route := &recordingActionCaller{}
+	s.Actions = route
+	body, _ := json.Marshal(ActRequest{App: app, Action: "open", Publisher: second})
+	result, e := s.dispatch(proto.Envelope{From: sessionCaller(), Verb: "ui.act@v1", Payload: body})
+	if e != nil {
+		t.Fatalf("ui.act: %+v", e)
+	}
+	if route.to != actionServiceName(second) || route.request.Verb != "ui.action@v1" {
+		t.Fatalf("action was not routed to selected publisher: to=%q verb=%q", route.to, route.request.Verb)
+	}
+	var receipt map[string]any
+	if err := json.Unmarshal(mustJSON(t, result), &receipt); err != nil || receipt["ok"] != true {
+		t.Fatalf("publisher receipt was not relayed: %v err=%v", receipt, err)
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func publishPayload(t *testing.T, d surface.Descriptor) json.RawMessage {
@@ -240,6 +307,7 @@ func TestListIsCanonical(t *testing.T) {
 	// Each entry must be byte-identical to the canonical encoding of what was
 	// published, not merely equal after decoding.
 	for i, d := range []surface.Descriptor{a, z} {
+		d.Publisher = sessionCaller()
 		want, err := d.Marshal()
 		if err != nil {
 			t.Fatal(err)

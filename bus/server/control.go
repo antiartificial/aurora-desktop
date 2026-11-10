@@ -34,7 +34,7 @@ func (s *Server) control(c *conn, e proto.Envelope, clientID string) {
 	// verb added later is refused by default and must be let in deliberately.
 	if c.surfaceOnly {
 		switch e.Verb {
-		case "bus.ping@v1", "bus.subscribe@v1", "bus.unsubscribe@v1":
+		case "bus.ping@v1", "bus.subscribe@v1", "bus.unsubscribe@v1", "bus.register@v1":
 			// The minimum a peer needs to be connected and to listen for
 			// events on the topics a domain may subscribe to.
 		default:
@@ -95,12 +95,23 @@ func (s *Server) ctlRegister(c *conn, raw json.RawMessage) (any, error) {
 	if err := json.Unmarshal(raw, &p); err != nil || !nameRE.MatchString(p.Name) || p.Name == proto.BusTarget {
 		return nil, fmt.Errorf("register needs {\"name\":\"...\"} using [A-Za-z0-9_.-], not %q", proto.BusTarget)
 	}
+	if c.surfaceOnly && p.Name != surfaceActionServiceName(c.domain) {
+		return nil, cerr("forbidden", "a launched window may register only its own surface action endpoint")
+	}
 	if owner := s.services[p.Name]; owner != nil {
 		return nil, fmt.Errorf("service %q is already registered by %s", p.Name, owner.domain)
 	}
 	s.services[p.Name] = c
 	c.services = append(c.services, p.Name)
 	return map[string]string{"registered": p.Name, "domain": c.domain}, nil
+}
+
+// surfaceActionServiceName is deterministic and scoped to the domain identity
+// busd assigned to a launched window. The window can expose one request service
+// to receive actions for the surface it published, without gaining the ability
+// to register a general-purpose bus service.
+func surfaceActionServiceName(identity string) string {
+	return "surface." + strings.ReplaceAll(identity, ":", ".")
 }
 
 func (s *Server) ctlSubscribe(c *conn, raw json.RawMessage, add bool) (any, error) {

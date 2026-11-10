@@ -24,6 +24,10 @@ import (
 type Service struct {
 	Reg *apps.Registry
 	Inv *invoke.Invoker
+	// Actions is the bus client used to send a published surface action to its
+	// exact publisher window. It is nil in unit tests that exercise only the
+	// manifest-backed invoke path.
+	Actions ActionCaller
 	// Rules is the plumb rule set for registry.plumb@v1; nil means the
 	// embedded default.
 	Rules *plumb.RuleSet
@@ -54,7 +58,7 @@ type Service struct {
 	Logf func(format string, args ...any)
 
 	// published holds the surfaces apps announced over surface.publish@v1,
-	// keyed by app id, each with the publisher session that keeps it alive.
+	// keyed by publisher identity, so two windows of one app remain distinct.
 	// Serve answers each request in its own goroutine on a Service that every
 	// connection shares, so the map needs a lock; the zero value is ready to
 	// use, because most constructors are struct literals.
@@ -65,6 +69,12 @@ type Service struct {
 	// is logged once rather than every time the set is read.
 	peerMu  sync.Mutex
 	peerErr string
+}
+
+// ActionCaller is the subset of bus.Client used to route an action request to
+// the bus service registered by the exact window that published its surface.
+type ActionCaller interface {
+	Call(context.Context, proto.Envelope) (proto.Envelope, error)
 }
 
 // audio is Audio, or the real exec.

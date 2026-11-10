@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strings"
 
 	"github.com/antiartificial/aurora/bus/proto"
 	"github.com/antiartificial/aurora/contracts/surface"
@@ -39,18 +40,16 @@ import (
 // re-read into the stored value, so the in-memory set and what list puts on
 // the wire are the same sorted shape rather than two descriptions that drift.
 //
-// The app id is the key: republishing replaces. A window that redraws its
-// chrome is describing the same surface again, not adding a second one, and
-// two descriptors for one app would leave the compositor choosing between
-// claims the app never meant to make together.
+// The publisher identity plus app id is the key: republishing from one window
+// replaces its descriptor while another window of the same app remains
+// distinct and independently routable.
 //
 // # HOW LONG IT LASTS
 //
-// The stored descriptor is bound to the session that published it and is
-// dropped when that session has no connection left; lifetime.go holds the
-// rule and says why it is a session and not a deadline. Publishing records
-// which daemon connections carry the caller's identity, which is why the bind
-// happens here and not in the store.
+// The stored descriptor is bound to the bus connection identity that published
+// it and is dropped when that publisher is no longer connected; lifetime.go
+// holds the rule. Publishing records which daemon connections carry the
+// caller's identity, which is why the bind happens here and not in the store.
 func (s *Service) publish(req proto.Envelope) (any, *invoke.Error) {
 	var q struct {
 		Surface json.RawMessage `json:"surface"`
@@ -72,6 +71,9 @@ func (s *Service) publish(req proto.Envelope) (any, *invoke.Error) {
 	if e := s.surfaceCaller(req.From, d.App); e != nil {
 		return nil, e
 	}
+	if d.Publisher != "" {
+		return nil, &invoke.Error{Code: "bad_surface", Msg: "publisher is controller metadata and may not be set by an app"}
+	}
 	// Unmarshal already validated, so Marshal cannot fail here; it is still
 	// checked rather than ignored, because a silent store of unvalidated bytes
 	// would be exactly the failure this path exists to prevent.
@@ -87,11 +89,14 @@ func (s *Service) publish(req proto.Envelope) (any, *invoke.Error) {
 			Msg:    "the published surface does not survive canonicalisation",
 			Detail: err.Error()}
 	}
-	s.setPublished(publication{d: canon, from: req.From, bound: s.bind(context.Background(), req.From)})
-	return map[string]any{"ok": true}, nil
+	p := publication{d: canon, from: req.From, bound: s.bind(context.Background(), req.From)}
+	s.setPublished(p)
+	return map[string]any{"ok": true, "publisher": p.from, "action_service": actionServiceName(p.from)}, nil
 }
 
-// setPublished records p under its app id, replacing any earlier descriptor.
+// setPublished records p under its bus-stamped publisher identity. A process
+// may publish one surface per connection; another window of the same app has
+// another identity and therefore another entry.
 func (s *Service) setPublished(p publication) {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
@@ -99,8 +104,10 @@ func (s *Service) setPublished(p publication) {
 		s.published = make(map[string]publication)
 	}
 	p.d = cloneDescriptor(p.d)
-	s.published[p.d.App] = p
+	s.published[publicationKey(p.from, p.d.App)] = p
 }
+
+func publicationKey(publisher, app string) string { return publisher + "\x00" + app }
 
 // Published returns every surface published over the bus whose publisher is
 // still connected, ordered by app id and already canonical (actions and
@@ -122,10 +129,23 @@ func (s *Service) Published() []surface.Descriptor {
 	defer s.pubMu.Unlock()
 	out := make([]surface.Descriptor, 0, len(s.published))
 	for _, p := range s.published {
-		out = append(out, cloneDescriptor(p.d))
+		d := cloneDescriptor(p.d)
+		d.Publisher = p.from
+		out = append(out, d)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].App < out[j].App })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].App == out[j].App {
+			return out[i].Publisher < out[j].Publisher
+		}
+		return out[i].App < out[j].App
+	})
 	return out
+}
+
+// actionServiceName is a bus service name a launched window may claim for its
+// own identity. busd enforces the same derivation when accepting registration.
+func actionServiceName(identity string) string {
+	return "surface." + strings.ReplaceAll(identity, ":", ".")
 }
 
 // cloneDescriptor copies the slices a Descriptor owns, so a caller holding the
