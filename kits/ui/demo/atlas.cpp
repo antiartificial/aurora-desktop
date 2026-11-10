@@ -326,7 +326,7 @@ int main() {
 
     enum class Navigation { Open, Back, Forward, Refresh };
     Navigation pending_navigation = Navigation::Refresh;
-    std::function<void()> after_refresh, reset_selection;
+    std::function<void()> after_refresh, reset_selection, restore_selection;
     DirectoryReader reader([&](uint64_t generation, DirectoryScan result) {
         auto scan = std::make_shared<DirectoryScan>(std::move(result));
         w.Defer([&, generation, scan] {
@@ -352,7 +352,8 @@ int main() {
                 readdir_ms = scan->elapsed_ms;
                 rows.Commit(std::move(*scan));
                 path.set(to);
-                reset_selection();
+                if (navigation == Navigation::Refresh) restore_selection();
+                else reset_selection();
                 status.set(grouped(rows.Count()) + " items");
                 if (done) done();
             }
@@ -528,7 +529,44 @@ int main() {
     auto list = (ListView(&rows, selected)).name("files");
     ListIcons(list);   // a folder should look like a folder, not like a name with a slash
     auto icons = (IconView(&rows, selected)).name("icons");
+    std::mutex identity_mutex;
+    std::vector<std::string> selected_identities;
+    std::string cursor_identity;
+    auto remember_selection = [&](const std::vector<int>& chosen) {
+        std::vector<std::string> ids;
+        for (int row : chosen) {
+            const std::string id = rows.Identity(row);
+            if (!id.empty()) ids.push_back(id);
+        }
+        const int cursor = selected.get();
+        const std::string cursor_id = rows.Identity(cursor);
+        std::lock_guard<std::mutex> lock(identity_mutex);
+        selected_identities = std::move(ids);
+        cursor_identity = cursor_id;
+    };
+    restore_selection = [&] {
+        std::vector<std::string> ids;
+        std::string cursor_id;
+        {
+            std::lock_guard<std::mutex> lock(identity_mutex);
+            ids = selected_identities;
+            cursor_id = cursor_identity;
+        }
+        std::vector<int> restored;
+        for (const std::string& id : ids) {
+            const int row = rows.RowForIdentity(id);
+            if (row >= 0) restored.push_back(row);
+        }
+        const int cursor = rows.RowForIdentity(cursor_id);
+        ListSetSelection(list, restored, cursor);
+        IconsSetSelection(icons, restored, cursor);
+    };
     reset_selection = [&] {
+        {
+            std::lock_guard<std::mutex> lock(identity_mutex);
+            selected_identities.clear();
+            cursor_identity.clear();
+        }
         ListSetCursor(list, -1);
         IconsClearSelection(icons);
     };
@@ -599,11 +637,17 @@ int main() {
         const std::string base = path.get() == "/" ? "" : path.get();
         return {base + "/" + name};
     });
-    OnIconsSelectionChanged(icons, [&](const std::vector<int>& v) { report_selection(v); });
+    OnIconsSelectionChanged(icons, [&](const std::vector<int>& v) {
+        remember_selection(v);
+        report_selection(v);
+    });
 
     // The status line says what is selected, because a multi-selection you cannot count is one
     // you cannot trust before pressing Delete.
-    OnListSelectionChanged(list, [&](const std::vector<int>& v) { report_selection(v); });
+    OnListSelectionChanged(list, [&](const std::vector<int>& v) {
+        remember_selection(v);
+        report_selection(v);
+    });
 
     OnListRename(list, [&](int row, const std::string& to) -> bool {
         std::string from = rows.Cell(row, 0).text;
@@ -1109,6 +1153,7 @@ int main() {
                                   true, false, false, [&, c] {
                                       rows.Sort(c, rows.SortColumn() == c ? !rows.SortAscending()
                                                                           : true);
+                                      restore_selection();
                                       w.Invalidate();
                                   }});
         it.push_back(MenuItem::sep());
@@ -1370,7 +1415,12 @@ int main() {
         return false;
     });
 
-    rows.SetOnChange([&w] { w.InvalidateThreadsafe(); });
+    rows.SetOnChange([&w, &restore_selection] {
+        w.Defer([&w, &restore_selection] {
+            restore_selection();
+            w.Invalidate();
+        });
+    });
     rows.StartWorker();
     refresh();
 

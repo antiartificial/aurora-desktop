@@ -903,6 +903,8 @@ void OnIconsSelect(const Desc& icons, std::function<void(int)> f);
 void OnIconsSelectionChanged(const Desc& icons, std::function<void(const std::vector<int>&)> f);
 std::vector<int> IconsSelection(const Desc& icons);
 void IconsClearSelection(const Desc& icons);
+// Restore a selection after the source reorders rows. Indices outside the current row count are ignored.
+void IconsSetSelection(const Desc& icons, const std::vector<int>& rows, int cursor);
 void OnIconsDragPaths(const Desc& icons, std::function<std::vector<std::string>(int)> f);
 
 // ---- selecting more than one row ---------------------------------------------------------------
@@ -918,6 +920,7 @@ void OnIconsDragPaths(const Desc& icons, std::function<std::vector<std::string>(
 // multi-selects pays nothing.
 void OnListSelectionChanged(const Desc& list, std::function<void(const std::vector<int>&)> f);
 std::vector<int> ListSelection(const Desc& list);
+void ListSetSelection(const Desc& list, const std::vector<int>& rows, int cursor);
 // Make a list refuse multi-selection: Ctrl-click, Shift-click, Shift+arrows and Ctrl+A all behave
 // as the plain gesture, so highlighted rows and the cursor are always the same single row. For a
 // picker, where what is highlighted is exactly what will be granted.
