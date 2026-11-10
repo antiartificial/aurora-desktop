@@ -75,6 +75,9 @@ endif()
 # That is the point of ADR 0003: a clean checkout builds the toolkit, atlas and the chooser.
 add_subdirectory(render)
 add_subdirectory(ui)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_subdirectory(terminal)
+endif()
 
 # Real Haiku kit code (Vitruvian's src/kits/app, compiled in place, read-only): haiku_ledger_real and the
 # haiku-compat + compat tests. Off when the Haiku source or Go (for busd) is absent. See haiku-compat/README.md.

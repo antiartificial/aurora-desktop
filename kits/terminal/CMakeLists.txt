@@ -1,0 +1,8 @@
+add_library(aurora_terminal_pty STATIC pty_session.cpp)
+target_include_directories(aurora_terminal_pty PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(aurora_terminal_pty PRIVATE util)
+
+add_executable(test_terminal_pty test_pty_session.cpp)
+target_link_libraries(test_terminal_pty PRIVATE aurora_terminal_pty)
+add_test(NAME terminal_pty COMMAND test_terminal_pty)
+set_tests_properties(terminal_pty PROPERTIES TIMEOUT 10)
