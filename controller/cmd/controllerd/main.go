@@ -167,7 +167,7 @@ func main() {
 	}
 	log.Printf("registered service %q on %s", config.Service, *sock)
 
-	svc := &service.Service{Reg: reg, Inv: inv, ThemeDir: *themeDir,
+	svc := &service.Service{Reg: reg, Inv: inv, ThemeDir: *themeDir, Actions: c,
 		// The lifetime rule for surface.publish@v1: a publication ends when the
 		// bus connection that carried it is gone, and busd's client table is
 		// the only account of that (lifetime.go).

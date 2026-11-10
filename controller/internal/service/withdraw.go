@@ -1,6 +1,8 @@
 package service
 
 import (
+	"strings"
+
 	"github.com/antiartificial/aurora/bus/proto"
 	"github.com/antiartificial/aurora/controller/internal/invoke"
 )
@@ -29,7 +31,8 @@ import (
 // actually removed.
 func (s *Service) withdraw(req proto.Envelope) (any, *invoke.Error) {
 	var q struct {
-		App string `json:"app"`
+		App       string `json:"app"`
+		Publisher string `json:"publisher,omitempty"`
 	}
 	if e := decode(req, &q); e != nil {
 		return nil, e
@@ -42,9 +45,28 @@ func (s *Service) withdraw(req proto.Envelope) (any, *invoke.Error) {
 	if e := s.surfaceCaller(req.From, q.App); e != nil {
 		return nil, e
 	}
+	key := req.From
+	if !strings.HasPrefix(req.From, "domain:") {
+		key = q.Publisher
+	}
 	s.pubMu.Lock()
-	_, had := s.published[q.App]
-	delete(s.published, q.App)
+	had := false
+	if key != "" {
+		storedKey := publicationKey(key, q.App)
+		if _, ok := s.published[storedKey]; ok {
+			delete(s.published, storedKey)
+			had = true
+		}
+	} else {
+		// The session may withdraw all windows of an app when no publisher was
+		// named explicitly; domains can only remove their own identity above.
+		for publisher, p := range s.published {
+			if p.d.App == q.App {
+				delete(s.published, publisher)
+				had = true
+			}
+		}
+	}
 	s.pubMu.Unlock()
 	if had {
 		s.logf("surface: publication for %s withdrawn by %s", q.App, req.From)

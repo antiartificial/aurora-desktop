@@ -188,7 +188,7 @@ func (s *Service) reap() {
 	}
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
-	for app, p := range s.published {
+	for publisher, p := range s.published {
 		ids := live[p.from]
 		kept := false
 		if len(p.bound) == 0 {
@@ -202,8 +202,8 @@ func (s *Service) reap() {
 			}
 		}
 		if !kept {
-			delete(s.published, app)
-			s.logf("surface: publication for %s ended: its publisher (%s) is no longer connected", app, p.from)
+			delete(s.published, publisher)
+			s.logf("surface: publication for %s ended: its publisher (%s) is no longer connected", p.d.App, p.from)
 		}
 	}
 }

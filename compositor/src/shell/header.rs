@@ -48,8 +48,8 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            gles::{GlesRenderer, GlesTexture},
             ImportMem,
+            gles::{GlesRenderer, GlesTexture},
         },
     },
     desktop::{Space, Window},
@@ -57,10 +57,10 @@ use smithay::{
     wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
 
-use super::{apps::display_text, layout::Rect, Res, Shell};
+use super::{Res, Shell, apps::display_text, layout::Rect};
 use crate::{
     text::{FontSpec, TextSystem},
-    trusted::draw::{clean, Canvas},
+    trusted::draw::{Canvas, clean},
     windeco::win_key,
 };
 
@@ -119,6 +119,10 @@ pub struct Descriptor {
     /// toolbar would otherwise get two headers, which is worse than no header at all.
     #[serde(default)]
     pub shell_chrome: bool,
+    /// Controller-added identity of the window that published this descriptor.
+    /// Empty for manifest-derived and fixture descriptors.
+    #[serde(default)]
+    pub publisher: String,
 }
 
 impl Descriptor {
@@ -182,7 +186,10 @@ impl Descriptor {
             .iter()
             .map(|a| format!("{}={};", a.id, a.label))
             .collect();
-        format!("{}|{}|{}|{:?}", self.app, self.title, acts, self.grants)
+        format!(
+            "{}|{}|{}|{}|{:?}",
+            self.app, self.title, self.publisher, acts, self.grants
+        )
     }
 }
 
@@ -208,6 +215,23 @@ pub struct WindowFrame {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+}
+
+/// Resolve a published descriptor to the mapped window it names. A single
+/// window of an app is unambiguous. With multiple windows, the publisher's
+/// title must select exactly one; duplicate or stale titles fail closed so a
+/// click can never be routed to a sibling window.
+fn target_for<'a>(desc: &Descriptor, targets: &'a [WindowFrame]) -> Option<&'a WindowFrame> {
+    let same_app: Vec<_> = targets.iter().filter(|t| t.app == desc.app).collect();
+    if same_app.len() == 1 {
+        return same_app.first().copied();
+    }
+    if desc.publisher.is_empty() {
+        return same_app.first().copied();
+    }
+    let mut matching = same_app.into_iter().filter(|t| t.title == desc.title);
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
 }
 
 /// The band's last answer to a click: what the controller did, or why it would
@@ -243,6 +267,7 @@ impl Notice {
 /// One finished `ui.act@v1`, on its way from the bus thread back to the loop.
 pub struct ActDone {
     app: String,
+    publisher: String,
     action: String,
     /// The label the person clicked. The reply names an action id; the band
     /// must say what was asked, not make the person map an id back to a word.
@@ -270,7 +295,14 @@ impl ActRelay {
 
     /// Ask the controller to run `action` of `app`. Returns only when the
     /// thread is running, never when the bus answered.
-    fn ask(&self, sock: PathBuf, app: String, action: String, label: String) -> Result<(), String> {
+    fn ask(
+        &self,
+        sock: PathBuf,
+        app: String,
+        publisher: String,
+        action: String,
+        label: String,
+    ) -> Result<(), String> {
         let tx = self.tx.clone();
         std::thread::Builder::new()
             .name("header-act".into())
@@ -283,10 +315,13 @@ impl ActRelay {
                     &sock,
                     "registry",
                     "ui.act@v1",
-                    Some(serde_json::json!({ "app": app, "action": action })),
+                    Some(
+                        serde_json::json!({ "app": app, "publisher": publisher, "action": action }),
+                    ),
                 );
                 let _ = tx.send(ActDone {
                     app,
+                    publisher,
                     action,
                     label,
                     result,
@@ -843,8 +878,17 @@ fn published(sock: &Path) -> Result<Vec<Descriptor>, String> {
 /// order is not meaningful to the header map (it is keyed by `app`), but keeping
 /// the manifest entries in place means a republish does not reshuffle the list.
 fn merge_published(published: Vec<Descriptor>, into: &mut Vec<Descriptor>) {
+    // Published entries are per-window and supersede the manifest statement
+    // for the same app. Keep every live publisher instead of replacing the
+    // prior window by app id.
+    let published_apps: std::collections::HashSet<_> =
+        published.iter().map(|d| d.app.as_str()).collect();
+    into.retain(|d| d.publisher.is_empty() && !published_apps.contains(d.app.as_str()));
     for d in published {
-        match into.iter_mut().find(|x| x.app == d.app) {
+        match into
+            .iter_mut()
+            .find(|x| x.app == d.app && x.publisher == d.publisher)
+        {
             Some(slot) => *slot = d,
             None => into.push(d),
         }
@@ -928,23 +972,25 @@ impl Shell {
         // this loop reads the published set.
         let live = self.surface_live.clone();
         for d in &live {
-            if !self.surface_targets.iter().any(|t| t.app == d.app) {
+            if target_for(d, &self.surface_targets).is_none() {
                 continue;
             }
             // The same descriptor republished every poll must NOT rebuild the
             // texture: compare what the picture depends on, not the JSON.
-            if self
-                .surface_headers
-                .iter()
-                .any(|h| h.live && h.desc.app == d.app && h.desc.key() == d.key())
-            {
+            if self.surface_headers.iter().any(|h| {
+                h.live
+                    && h.desc.app == d.app
+                    && h.desc.publisher == d.publisher
+                    && h.desc.key() == d.key()
+            }) {
                 continue;
             }
             // NOTE: `shell_chrome` is parsed but NOT yet honoured here. Gating the band on it is
             // the obvious move, and it is wrong until the semantics are settled: today a band also
             // carries the grants, which are not opt-out-able, and every describe-derived descriptor
             // defaults the flag to false. Deciding that is a design question, not a patch.
-            self.clear_surface_header(&d.app);
+            self.surface_headers
+                .retain(|h| !(h.desc.app == d.app && (!h.live || h.desc.publisher == d.publisher)));
             let mut h = Header::new(d.clone());
             h.live = true;
             tracing::info!(
@@ -959,7 +1005,10 @@ impl Shell {
         // Drop what is no longer true. A `--surface-header` fixture is NOT
         // live: it is a standing statement by whoever started the compositor,
         // and its band already hides and returns with the window.
-        let published = |app: &str| live.iter().any(|d| d.app == app);
+        let published = |h: &Header| {
+            live.iter()
+                .any(|d| d.app == h.desc.app && d.publisher == h.desc.publisher)
+        };
         // Cloned for the same reason: `retain` mutably borrows the header list,
         // so the closure cannot reach back into `self`.
         let targets = self.surface_targets.clone();
@@ -968,14 +1017,16 @@ impl Shell {
             if !h.live {
                 return true;
             }
-            let keep = published(&h.desc.app) && targets.iter().any(|t| t.app == h.desc.app);
+            let keep = published(h) && target_for(&h.desc, &targets).is_some();
             if !keep {
-                dropped.push(h.desc.app.clone());
+                dropped.push(format!("{} ({})", h.desc.app, h.desc.publisher));
             }
             keep
         });
         for app in dropped {
-            tracing::info!("surface: header removed app={app} (no window or no longer published)");
+            tracing::info!(
+                "surface: header removed {app} (no matching window or no longer published)"
+            );
         }
     }
 
@@ -1040,9 +1091,7 @@ impl Shell {
         let targets = &self.surface_targets;
         let text = &mut self.text;
         for h in self.surface_headers.iter_mut() {
-            let target = targets
-                .iter()
-                .find(|t| !h.desc.app.is_empty() && t.app == h.desc.app);
+            let target = target_for(&h.desc, targets);
             let Some(t) = target else {
                 // Already known to have no window: nothing to hide, place or
                 // log, and the big `format!` below is not built at all.
@@ -1194,9 +1243,9 @@ impl Shell {
                 let label = clean(if a.label.is_empty() { &a.id } else { &a.label });
                 (a.id.clone(), label)
             });
-            (h.desc.app.clone(), action)
+            (h.desc.app.clone(), h.desc.publisher.clone(), action)
         });
-        let Some((app, action)) = resolved else {
+        let Some((app, publisher, action)) = resolved else {
             return;
         };
         let Some((action, label)) = action else {
@@ -1216,7 +1265,7 @@ impl Shell {
         };
         match self
             .header_acts
-            .ask(sock, app.clone(), action.clone(), label.clone())
+            .ask(sock, app.clone(), publisher, action.clone(), label.clone())
         {
             Ok(()) => {
                 // The band says what it is waiting for, so a slow invoke does
@@ -1273,7 +1322,7 @@ impl Shell {
         let Some(i) = self
             .surface_headers
             .iter()
-            .position(|h| h.desc.app == d.app)
+            .position(|h| h.desc.app == d.app && h.desc.publisher == d.publisher)
         else {
             tracing::info!(
                 "surface: action {}/{} finished after its band went",
@@ -1444,9 +1493,11 @@ mod tests {
     fn an_unpoliced_effect_or_a_duplicate_id_is_refused_rather_than_drawn() {
         let bad_effect =
             r#"{"app":"a","title":"t","actions":[{"id":"x","label":"X","effect":"nuke"}]}"#;
-        assert!(load(bad_effect)
-            .unwrap_err()
-            .contains("not read/write/nominal"));
+        assert!(
+            load(bad_effect)
+                .unwrap_err()
+                .contains("not read/write/nominal")
+        );
         let dup = r#"{"app":"a","title":"t","actions":[
             {"id":"x","label":"X","effect":"read"},{"id":"x","label":"Y","effect":"read"}]}"#;
         assert!(load(dup).unwrap_err().contains("duplicate action id"));
@@ -1553,5 +1604,66 @@ mod tests {
             1,
             "a fixture survives a poll that publishes nothing"
         );
+    }
+
+    #[test]
+    fn same_app_windows_bind_only_to_the_matching_publisher_title() {
+        let first = Descriptor::from_value(&serde_json::json!({
+            "app": "org.aurora.demo", "title": "First", "publisher": "domain:first",
+            "actions": [{"id": "open", "label": "Open", "effect": "read"}],
+        }))
+        .unwrap();
+        let second = Descriptor::from_value(&serde_json::json!({
+            "app": "org.aurora.demo", "title": "Second", "publisher": "domain:second",
+            "actions": [{"id": "open", "label": "Open", "effect": "read"}],
+        }))
+        .unwrap();
+        let targets = vec![
+            WindowFrame {
+                id: "w1".into(),
+                app: "org.aurora.demo".into(),
+                title: "First".into(),
+                x: 0,
+                y: 0,
+                w: 300,
+                h: 200,
+            },
+            WindowFrame {
+                id: "w2".into(),
+                app: "org.aurora.demo".into(),
+                title: "Second".into(),
+                x: 400,
+                y: 0,
+                w: 300,
+                h: 200,
+            },
+        ];
+        assert_eq!(
+            target_for(&first, &targets).map(|t| t.id.as_str()),
+            Some("w1")
+        );
+        assert_eq!(
+            target_for(&second, &targets).map(|t| t.id.as_str()),
+            Some("w2")
+        );
+
+        let ambiguous = Descriptor::from_value(&serde_json::json!({
+            "app": "org.aurora.demo", "title": "Same", "publisher": "domain:third",
+            "actions": [{"id": "open", "label": "Open", "effect": "read"}],
+        }))
+        .unwrap();
+        assert!(
+            target_for(&ambiguous, &targets).is_none(),
+            "ambiguous publishers must not bind to a sibling window"
+        );
+
+        let mut merged = vec![];
+        merge_published(vec![first, second], &mut merged);
+        assert_eq!(
+            merged.len(),
+            2,
+            "same-app publishers must remain separate in the live snapshot"
+        );
+        assert_ne!(merged[0].publisher, merged[1].publisher);
     }
 }

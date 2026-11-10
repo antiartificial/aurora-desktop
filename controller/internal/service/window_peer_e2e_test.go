@@ -68,6 +68,7 @@ func surfacePeerMain() int {
 	defer f.Close()
 	say := func(k, v string) { fmt.Fprintf(f, "%s=%s\n", k, v) }
 	say("socket", os.Getenv("AURORA_BUS_SOCK"))
+	say("socket_alias", os.Getenv("AURORA_BUS_SOCKET"))
 
 	c, err := client.Dial(os.Getenv("AURORA_BUS_SOCK"))
 	if err != nil {
@@ -78,6 +79,7 @@ func surfacePeerMain() int {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	var actionService string
 	publish := func(app string) error {
 		body, _ := json.Marshal(map[string]any{"surface": map[string]any{
 			"app":   app,
@@ -86,7 +88,20 @@ func surfacePeerMain() int {
 				{"id": "open@v1", "label": "Open", "effect": "read"},
 			},
 		}})
-		_, err := c.Call(ctx, proto.Envelope{To: "registry", Verb: "surface.publish@v1", Payload: body})
+		r, err := c.Call(ctx, proto.Envelope{To: "registry", Verb: "surface.publish@v1", Payload: body})
+		if err == nil && app == peerApp && actionService == "" {
+			var reply struct {
+				ActionService string `json:"action_service"`
+			}
+			err = json.Unmarshal(r.Payload, &reply)
+			if err == nil {
+				actionService = reply.ActionService
+				err = c.Register(ctx, actionService)
+				say("register_own", answer(err))
+				_, callErr := c.Call(ctx, proto.Envelope{To: actionService, Verb: "ui.action@v1", Payload: json.RawMessage(`{}`)})
+				say("call_surface", answer(callErr))
+			}
+		}
 		return err
 	}
 	if err := publish(peerApp); err != nil {
@@ -94,6 +109,14 @@ func surfacePeerMain() int {
 	} else {
 		say("own", "ok")
 	}
+	go func() {
+		for req := range c.Requests() {
+			if req.Verb == "ui.action@v1" {
+				say("action", "received")
+				_ = c.Reply(req, json.RawMessage(`{"ok":true,"receipt":{"action":"open@v1","effect":"read","detail":"received"}}`))
+			}
+		}
+	}()
 	// The publisher's own way out, and back: withdraw, observe the set empty,
 	// then announce again so the rest of the test has a surface to read.
 	withdraw := func() error {
@@ -262,7 +285,7 @@ func TestALaunchedWindowPublishesItsOwnSurfaceAndNothingElse(t *testing.T) {
 	iv := &invoke.Invoker{Reg: reg, Runner: domain.CLI{Bin: domBin},
 		Bus: busreg.Client{C: ctrl}, Logf: t.Logf, LaunchGrace: 2 * time.Second}
 	t.Cleanup(iv.Close)
-	svc := &Service{Reg: reg, Inv: iv, Peers: BusPeers{C: ctrl}, Logf: t.Logf}
+	svc := &Service{Reg: reg, Inv: iv, Peers: BusPeers{C: ctrl}, Actions: ctrl, Logf: t.Logf}
 	go svc.Serve(ctrl)
 
 	res, e := iv.Launch(ctx, invoke.LaunchRequest{App: peerApp})
@@ -293,8 +316,9 @@ func TestALaunchedWindowPublishesItsOwnSurfaceAndNothingElse(t *testing.T) {
 	})
 	got := listSurfaces()
 	var desc struct {
-		App     string `json:"app"`
-		Actions []struct {
+		App       string `json:"app"`
+		Publisher string `json:"publisher"`
+		Actions   []struct {
 			ID string `json:"id"`
 		} `json:"actions"`
 	}
@@ -303,6 +327,20 @@ func TestALaunchedWindowPublishesItsOwnSurfaceAndNothingElse(t *testing.T) {
 	}
 	if desc.App != peerApp || len(desc.Actions) != 1 || desc.Actions[0].ID != "open@v1" {
 		t.Fatalf("surface.list@v1 carries %s", got[0])
+	}
+	if desc.Publisher == "" {
+		t.Fatalf("surface list omitted publisher identity: %s", got[0])
+	}
+	actBody, _ := json.Marshal(map[string]any{"app": peerApp, "action": "open@v1", "publisher": desc.Publisher})
+	actReply, err := ctrl.Call(ctx, proto.Envelope{To: "registry", Verb: "ui.act@v1", Payload: actBody})
+	if err != nil {
+		t.Fatalf("ui.act@v1: %v", err)
+	}
+	var receipt struct {
+		Receipt map[string]any `json:"receipt"`
+	}
+	if err := json.Unmarshal(actReply.Payload, &receipt); err != nil || receipt.Receipt["detail"] != "received" {
+		t.Fatalf("ui.act@v1 did not relay the window receipt: %s (%v)", actReply.Payload, err)
 	}
 
 	// The app's own account: it reached the socket, its own publish was
@@ -315,14 +353,14 @@ func TestALaunchedWindowPublishesItsOwnSurfaceAndNothingElse(t *testing.T) {
 			return false
 		}
 		body = string(b)
-		for _, k := range []string{"own=", "withdraw=", "afterwithdraw=", "republish=", "other=", "log=", "register=", "inspect=", "mint="} {
+		for _, k := range []string{"own=", "withdraw=", "afterwithdraw=", "republish=", "other=", "log=", "register=", "register_own=", "call_surface=", "inspect=", "mint=", "action="} {
 			if !strings.Contains(body, k) {
 				return false
 			}
 		}
 		return true
 	})
-	for _, want := range []string{"socket=/run/aurora/bus.sock", "own=ok", "withdraw=ok", "afterwithdraw=0", "republish=ok", "other=not_permitted"} {
+	for _, want := range []string{"socket=/run/aurora/bus.sock", "socket_alias=/run/aurora/bus.sock", "own=ok", "register_own=ok", "withdraw=ok", "afterwithdraw=0", "republish=ok", "other=not_permitted", "action=received"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("peer.log lacks %q:\n%s", want, body)
 		}
@@ -336,7 +374,7 @@ func TestALaunchedWindowPublishesItsOwnSurfaceAndNothingElse(t *testing.T) {
 	// the evidence for "it reached the socket" and "the foreign app was not
 	// authorised" rather than the test asserting from the outside only.
 	t.Logf("the window's peer.log:\n%s", body)
-	for _, ban := range []string{"log=forbidden", "register=forbidden", "inspect=forbidden", "mint=forbidden"} {
+	for _, ban := range []string{"log=forbidden", "register=forbidden", "call_surface=forbidden", "inspect=forbidden", "mint=forbidden"} {
 		if !strings.Contains(body, ban) {
 			t.Fatalf("peer.log lacks %q:\n%s", ban, body)
 		}

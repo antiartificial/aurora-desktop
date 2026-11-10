@@ -6,67 +6,54 @@
 ## Context
 
 A window launched through `registry.launch@v1` runs in a sandbox (`--clearenv`, a per-window domain
-named `win-…`). It has no bus connection at all: the sandbox sets `AURORA_BUS_SOCKET` while the
-toolkit dials `AURORA_BUS_SOCK`, and even if it dialled the right name, `surface.publish@v1` is gated
-by `surfaceCaller`, which accepts a domain only when its name equals `invoke.DomainName(app)` —
-`app-…`. A launched window is therefore `win-…` and can publish nothing. Measured, not inferred:
-the same binary in the same sandbox is refused as `win-…` and accepted as `app-…`.
+named `win-…`). The original adversarial probe ran a fresh domain directly, outside the controller
+launch path, so busd had no per-window socket registered for that probe. Controller launch registers
+the window identity and cgroup before the child runs; `domain run` bind-mounts that socket at
+`/run/aurora/bus.sock`. The sandbox sets both `AURORA_BUS_SOCK` (toolkit) and `AURORA_BUS_SOCKET`
+(other clients). The remaining publication gate was `surfaceCaller`, which accepted a domain only
+when its name equalled `invoke.DomainName(app)` (`app-…`). A launched window is `win-…` and could
+not publish.
 
-The consequence is that the surface seam only works for apps started by hand on the session socket.
-Every app the launcher starts — the intended path — draws no band, and (once routing exists) could
-not receive an action either. Meanwhile the machinery to fix it exists and is unused: busd can open a
-listener for a domain at runtime (`bus.domain.add@v1`), the controller already registers each launch
-with its cgroup for attestation (`domainIdentity`), and `domain run` binds that socket into the
-sandbox at `/run/aurora`.
-
-The reason this was not simply switched on is that a bus connection is authority. A sandboxed app
-with a bus can call any service it can reach, read the log, or register itself as a service.
+A bus connection carries authority. A sandboxed app can attempt any verb, read the log, or register
+as a service. Giving a launched window a bus peer is therefore a real widening from no bus access,
+which is made explicit in this decision. Busd grants and leases continue to decide which operations
+are permitted.
 
 ## Decision
 
-A launched window may become an **attested bus peer for its own surface**: it may publish, withdraw
-and receive actions for itself, and nothing else. Connecting grants no additional filesystem,
-device or network access.
+A launched window is an **attested, surface-only bus peer**. It may publish and withdraw its own
+surface, and receive actions directed to that publication. It receives no new filesystem, device,
+network, grant, or lease authority.
 
-- The window connects only to the socket busd opened for its own domain, attested by the cgroup the
-  controller registered before the child starts. The identity and its attestation are recorded
-  against the app at launch, and the shared surface authorisation check (`surfaceCaller`, and every
-  verb that delegates to it: publish, withdraw, describe, act, list) consults that binding, so a
-  `win-…` domain acts for exactly the app it was minted for and for no other.
-- The peer is **surface-only**. Log access (`bus.log@v1`) and service registration
-  (`bus.register@v1`) are refused for it, along with the rest of the daemon's control surface. These
-  refusals are part of the same change that opens the socket, not a later hardening pass: a peer is
-  not exposed before it is bounded. The implementation is a **deny-by-default allowlist** at the
-  control-verb dispatch point (`bus/server/control.go`): `bus.ping@v1`, `bus.subscribe@v1` and
-  `bus.unsubscribe@v1`, and every other verb answers `forbidden` with the reason. That also closes
-  `bus.inspect@v1` and `bus.mint@v1`, which a narrower two-verb gate would have left open.
-- `subscribe` is allowed because receiving an action is receiving an event. Subscriptions from a
-  domain are already refused for system topics (`reserved_topic`, including `provenance.*` and
-  `bus.*`), so a window cannot listen to the daemon's own voice or another app's outputs. When an
-  action-delivery topic exists, it must be scoped per app: today nothing stops a window subscribing
-  to a non-system topic that names another app's surface.
+- The window connects only to the socket busd opened for its controller-minted domain identity,
+  attested by the cgroup registered before the child starts. The controller launch table binds that
+  identity to an app. The shared surface authorization check (`surfaceCaller`) accepts that exact
+  binding, so a window acts for its own app only.
+- The peer has a deny-by-default control allowlist. It may ping, subscribe/unsubscribe, and register
+  one action endpoint whose name busd derives from its attested identity. General registration,
+  log access, inspect, mint, and other control verbs remain forbidden. A domain peer is also
+  forbidden from calling any `surface.*` endpoint; only the controller relays actions to them.
+- The endpoint alias is controller-derived metadata: the publish response exposes it to the
+  controller, the controller stores the bus-stamped publisher identity with the publication, and
+  `surface.list@v1` returns that identity. `ui.act@v1` validates the selected publisher against
+  this table and relays the request to that endpoint. Two windows of one app stay distinct. The
+  compositor binds by publisher and exact title; a missing or ambiguous title fails closed.
+- Subscriptions remain allowed for compatibility with domain event handling, but system topics are
+  refused and delivery filters continue to apply. Action delivery uses a directed request endpoint,
+  not a broadcast topic.
 - Registration happens before the child starts, and the launch table entry is published before the
-  child can run, so "attested" is never a claim the window can outrun.
-- General bus access for app peers stays **deferred** until there is an explicit policy for what
-  they may call. This decision is deliberately narrower than "sandboxed apps get a bus".
+  child can run, so the window cannot outrun its attestation.
+- Manifest-backed actions keep their existing effect checks, grants/leases, and
+  `registry.invoke@v1` path. A published action without a manifest verb is handled by that window
+  inside its existing sandbox. Any bus operation it attempts remains subject to busd grants and
+  leases.
 
 ## Consequences
 
-- Publication lifetime (0027) now applies to launched windows too: the publication dies with the
-  window's connection, so a closed window's band cannot be inherited.
-- Action routing (the descriptor-authority decision) has a transport: one window, one connection,
-  one descriptor, one action channel. An action delivered to a window runs **inside that window's
-  existing sandbox permissions**; anything needing more authority still goes through the
-  controller's grant path, unchanged.
-- The sandbox's reachable surface grows from "no bus" to "a bus peer under a per-window identity".
-  That is the trade, stated rather than implied, and it is the same trade a normal desktop app makes
-  by existing.
-
-## Not covered
-
-- `bus.mint@v1` and the rest of the control verbs are not part of the window's vocabulary; the
-  surface-only flag is the carrier and any future verb must be added to the gate deliberately.
-- The window may not register a service, so it cannot receive calls from anything except the
-  controller's surface path.
-- Deferring general access means an app that wants to be a bus service still needs a manifest-based
-  launch path and a policy that does not exist yet.
+- Publication lifetime (0027) applies to launched windows: the publication dies with the window's
+  connection, so a closed window's surface cannot be inherited.
+- One window, one connection, one descriptor, and one directed action channel provide per-window
+  routing and lifetime.
+- Sandboxed apps become bus clients under per-window identities. They can attempt verbs, but busd
+  grants and leases remain the authority for whether those requests succeed. Broader app bus policy
+  remains outside this decision.

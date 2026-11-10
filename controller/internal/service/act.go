@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/antiartificial/aurora/bus/proto"
 	"github.com/antiartificial/aurora/contracts/manifest"
@@ -25,11 +26,15 @@ import (
 // the descriptor is an app's CLAIM about its own window, and the whole point
 // of ui.act is to police that claim rather than believe it -- see act.
 type ActRequest struct {
-	App    string                     `json:"app"`
-	Action string                     `json:"action"`
-	Input  string                     `json:"input,omitempty"`
-	Output string                     `json:"output,omitempty"`
-	Args   map[string]json.RawMessage `json:"args,omitempty"`
+	App    string `json:"app"`
+	Action string `json:"action"`
+	// Publisher is copied from surface.list@v1 by the shell. It selects the
+	// exact launched window; the controller validates it against its own
+	// publication table before sending a request to that window.
+	Publisher string                     `json:"publisher,omitempty"`
+	Input     string                     `json:"input,omitempty"`
+	Output    string                     `json:"output,omitempty"`
+	Args      map[string]json.RawMessage `json:"args,omitempty"`
 	// Tickets are passed through to the invoke path unchanged. ui.act adds a
 	// gate; it must not become a way to skip one.
 	Ticket       string          `json:"ticket,omitempty"`
@@ -99,30 +104,68 @@ func (s *Service) act(req proto.Envelope) (any, *invoke.Error) {
 		return nil, &invoke.Error{Code: "bad_request", Msg: "ui.act@v1 needs {\"app\": ..., \"action\": ...}",
 			Detail: "the app names whose surface, the action names what to run; neither is guessed"}
 	}
-	app, ok := s.Reg.App(q.App)
-	if !ok {
-		return nil, &invoke.Error{Code: "no_such_app", Msg: "no such app: " + q.App}
-	}
 	if e := s.surfaceCaller(req.From, q.App); e != nil {
 		return nil, e
 	}
-	d, e := surfaceFor(app, q.Surface)
-	if e != nil {
-		return nil, e
+	var d surface.Descriptor
+	if q.Publisher != "" {
+		s.pubMu.Lock()
+		p, found := s.published[publicationKey(q.Publisher, q.App)]
+		s.pubMu.Unlock()
+		if !found || p.d.App != q.App || p.from != q.Publisher {
+			return nil, &invoke.Error{Code: "no_surface", Msg: "the selected window no longer publishes this surface"}
+		}
+		d = cloneDescriptor(p.d)
+	} else {
+		app, ok := s.Reg.App(q.App)
+		if !ok {
+			return nil, &invoke.Error{Code: "no_such_app", Msg: "no such app: " + q.App}
+		}
+		var e *invoke.Error
+		d, e = surfaceFor(app, q.Surface)
+		if e != nil {
+			return nil, e
+		}
 	}
 	action, ok := actionByID(d, q.Action)
 	if !ok {
 		return nil, &invoke.Error{Code: "no_such_action", Msg: "app " + q.App + " offers no action " + q.Action,
 			Detail: "the surface lists the actions it offers; an action it does not list is not run"}
 	}
-	// The invoke path runs verbs, so the action must be one. A surface action
-	// with no verb behind it has no existing path to run on, and inventing one
-	// here would be a second execution policy.
-	v, ok := app.Verb(action.ID)
-	if !ok {
-		return nil, &invoke.Error{Code: "no_such_action",
-			Msg:    "action " + q.Action + " of app " + q.App + " names no verb, so there is nothing to run",
-			Detail: "ui.act runs an action through registry.invoke's path; an action with no manifest verb has no such path"}
+	// Manifest-backed actions keep using the invoke path and its effect/grant
+	// checks. A published action without a manifest verb instead goes to the
+	// exact publishing window, where it executes under that window's existing
+	// sandbox identity.
+	app, hasManifest := s.Reg.App(q.App)
+	v, hasVerb := manifest.Verb{}, false
+	if hasManifest {
+		v, hasVerb = app.Verb(action.ID)
+	}
+	if !hasVerb {
+		if q.Publisher == "" {
+			return nil, &invoke.Error{Code: "no_such_action",
+				Msg:    "action " + q.Action + " of app " + q.App + " names no manifest verb",
+				Detail: "a manifest-free action needs the publisher identity from surface.list@v1"}
+		}
+		if s.Actions == nil {
+			return nil, &invoke.Error{Code: "unavailable", Msg: "the controller has no bus route to the publishing window"}
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"app": q.App, "action": q.Action, "input": q.Input, "args": q.Args,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		reply, err := s.Actions.Call(ctx, proto.Envelope{
+			Kind: proto.KindRequest, To: actionServiceName(q.Publisher), Verb: "ui.action@v1", Payload: payload,
+		})
+		if err != nil {
+			return nil, &invoke.Error{Code: "action_delivery_failed", Msg: "the publishing window did not answer the action", Detail: err.Error()}
+		}
+		var result map[string]any
+		if err := json.Unmarshal(reply.Payload, &result); err != nil {
+			return nil, &invoke.Error{Code: "bad_action_reply", Msg: "the publishing window returned an unreadable action reply", Detail: err.Error()}
+		}
+		return result, nil
 	}
 	// The manifest's effect is the authority signal (decision 0012). Refusing
 	// a disagreement keeps the shell's chrome and the receipt honest: neither

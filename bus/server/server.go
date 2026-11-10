@@ -386,6 +386,14 @@ func (s *Server) dispatch(c *conn, e proto.Envelope) {
 		s.control(c, e, clientID)
 		return
 	}
+	// Window action endpoints are controller-to-window relays. Domain peers
+	// must not be able to invoke a sibling window's endpoint by guessing its
+	// controller-minted service alias. Session callers (including registry)
+	// remain subject to their normal grants and leases.
+	if c.viaDomain && strings.HasPrefix(e.To, "surface.") {
+		s.sendError(c, clientID, "forbidden", "window action endpoints are callable only through the controller")
+		return
+	}
 	switch e.Kind {
 	case proto.KindRequest:
 		svc := s.services[e.To]
