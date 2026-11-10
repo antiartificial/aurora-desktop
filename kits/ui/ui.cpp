@@ -2,6 +2,7 @@
 // the reasoning.
 
 #include "ui.h"
+#include "gallery_layout.h"
 #include "text_util.h"
 
 #include <algorithm>
@@ -13,6 +14,8 @@
 #include <strings.h>
 #include <cctype>
 #include <cmath>
+#include <climits>
+#include <limits>
 #include <set>
 #include <sys/stat.h>
 
@@ -2969,6 +2972,230 @@ private:
     std::function<void(int, float, float)> on_ctx_;
 };
 
+// ---- GalleryView -------------------------------------------------------------------------------
+
+class GalleryNode final : public Node {
+public:
+    GalleryNode(Rows* rows, Binding<int> selected) : rows_(rows), selected_(std::move(selected)) {
+        selected_.attach(this);
+    }
+    const char* Role() const override { return "list"; }
+    Size Measure(const Env&, Constraints c) override {
+        return Size{c.max_w >= 0 ? c.max_w : 640, c.max_h >= 0 ? c.max_h : 420};
+    }
+    void Place(Rect r) override { Node::Place(r); ensure_layout(); }
+    void Attached(Window* w) override { win_ = w; }
+
+    void Draw(au_surface* s, const Env& e) override {
+        ensure_layout();
+        au_fill_rect(s, frame.box(), e.content);
+        if (layout_.tiles.empty()) {
+            const char* msg = "This folder is empty";
+            au_text_draw(s, e.font, e.size, msg, -1, frame.x + 20, frame.y + e.size * 2, e.fg);
+            return;
+        }
+        int first = INT_MAX, last = -1;
+        au_clip_set(s, frame.box());
+        for (const gallery::Tile& tile : layout_.tiles) {
+            const float y = frame.y + tile.y - scroll_y_;
+            if (y + tile.h < frame.y || y > frame.y + frame.h) continue;
+            first = std::min(first, tile.index);
+            last = std::max(last, tile.index);
+            const bool chosen = multi_.count(tile.index) != 0;
+            const bool cursor = selected_.get_or(-1) == tile.index;
+            const ControlSkin skin = ResolveSkin(
+                e, row_state(chosen, focused_, tile.index == hover_ && !(cursor && focused_)));
+            Rect card{frame.x + tile.x, y, tile.w, tile.h};
+            const au_rect box = card.box();
+            if (skin.fill.a) au_fill_round_rect(s, box, 12, 12, skin.fill);
+            const float icon_size = std::min(76.0f, card.w * 0.46f);
+            const Rect icon{card.x + (card.w - icon_size) / 2, card.y + 14, icon_size, icon_size};
+            if (focused_ && cursor && (win_ ? win_->keyboard_driven() : true))
+                draw_halo(s, box, 12, skin.ring, e.content);
+            draw_icon(s, icon, rows_->Icon(tile.index), au_surface_scale(s), chosen && focused_, e.content);
+
+            const CellValue name_cell = rows_->Cell(tile.index, 0);
+            const std::string label = name_cell.text.empty() ? "Untitled" : name_cell.text;
+            const float label_y = card.y + card.h - 38;
+            const std::string shown = elide_middle(e.font, e.size, label, card.w - 20);
+            au_text_draw(s, e.font, e.size, shown.c_str(), -1, card.x + 10, label_y,
+                         chosen && focused_ ? skin.ink : e.fg);
+            const CellValue detail = rows_->Cell(tile.index, 1);
+            if (!detail.text.empty()) {
+                const std::string short_detail = elide_middle(e.font, e.size * 0.82f, detail.text,
+                                                               card.w - 20);
+                au_text_draw(s, e.font, e.size * 0.82f, short_detail.c_str(), -1,
+                             card.x + 10, card.y + card.h - 14, e.dim);
+            }
+        }
+        au_clip_reset(s);
+        if (last >= first && rows_->Count() > 0)
+            rows_->Want(std::max(0, first - layout_.columns),
+                        std::min(rows_->Count() - 1, last + layout_.columns * 2));
+        sb_.set(frame, static_cast<int>(std::ceil(layout_.height)),
+                std::max(1, static_cast<int>(frame.h)), static_cast<int>(scroll_y_));
+        sb_.draw(s, e);
+    }
+
+    bool CanFocus() const override { return true; }
+    void OnFocus(bool f) override { focused_ = f; }
+    Node* HitTest(float x, float y) override { return frame.has(x, y) ? this : nullptr; }
+    bool OnHoverAt(float x, float y) override {
+        const int was = hover_;
+        hover_ = index_at(x, y);
+        return was != hover_;
+    }
+    void OnLeave() override { hover_ = -1; }
+    bool OnWheel(float dy) override {
+        scroll_y_ = clamp_scroll(scroll_y_ + (dy > 0 ? -112.0f : 112.0f));
+        return true;
+    }
+    void OnPressAt(float x, float y, int clicks) override {
+        if (sb_.hit(x, y)) {
+            scroll_y_ = clamp_scroll(static_cast<float>(sb_.press(y,
+                static_cast<int>(std::ceil(layout_.height)), std::max(1, static_cast<int>(frame.h)),
+                static_cast<int>(scroll_y_))));
+            return;
+        }
+        const int i = index_at(x, y);
+        if (i < 0) { if (!(mods() & (AU_MOD_CTRL | AU_MOD_SHIFT))) set_only(-1); return; }
+        if (mods() & AU_MOD_CTRL) toggle(i);
+        else if (mods() & AU_MOD_SHIFT) extend(i);
+        else select(i);
+        if (clicks >= 2 && on_activate_) on_activate_(i);
+    }
+    bool OnContext(float x, float y) override {
+        const int i = index_at(x, y);
+        if (i < 0) return false;
+        if (selected_.get_or(-1) != i) select(i);
+        if (on_context_) on_context_(i, x, y);
+        return true;
+    }
+    bool OnKey(const au_key& k) override {
+        if (!k.pressed || rows_->Count() == 0) return false;
+        const int cur = selected_.get_or(-1);
+        if ((k.mods & AU_MOD_CTRL) && (k.raw_char | 0x20) == 'a') {
+            multi_.clear();
+            for (int i = 0; i < rows_->Count(); ++i) multi_.insert(i);
+            if (on_multi_) on_multi_(selection());
+            return true;
+        }
+        if (k.raw_char == 0x01 || k.raw_char == 0x04) {
+            const int next = k.raw_char == 0x01 ? 0 : rows_->Count() - 1;
+            if (k.mods & AU_MOD_SHIFT) extend(next); else select(next);
+            reveal(next);
+            return true;
+        }
+        if (k.raw_char == 0x0a || k.raw_char == 0x0d) {
+            if (cur >= 0 && on_activate_) on_activate_(cur);
+            return cur >= 0;
+        }
+        int next = directional(cur, k.raw_char);
+        if (next < 0) return false;
+        if (k.mods & AU_MOD_SHIFT) extend(next); else select(next);
+        reveal(next);
+        return true;
+    }
+
+    void SetActivate(std::function<void(int)> f) { on_activate_ = std::move(f); }
+    void SetContext(std::function<void(int, float, float)> f) { on_context_ = std::move(f); }
+    void SetSelectionChanged(std::function<void(const std::vector<int>&)> f) { on_multi_ = std::move(f); }
+    std::vector<int> selection() const { return {multi_.begin(), multi_.end()}; }
+    void SetSelection(const std::vector<int>& rows, int cursor) {
+        multi_.clear();
+        for (int r : rows) if (r >= 0 && r < rows_->Count()) multi_.insert(r);
+        if (cursor < 0 || cursor >= rows_->Count()) cursor = -1;
+        selected_.set(cursor);
+        anchor_ = cursor;
+        reveal(cursor);
+    }
+    void ClearSelection() { set_only(-1); }
+
+private:
+    void ensure_layout() {
+        const int count = rows_->Count();
+        if (layout_count_ == count && layout_width_ == frame.w) return;
+        std::vector<float> aspects;
+        aspects.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) aspects.push_back(rows_->GalleryAspectRatio(i));
+        layout_ = gallery::Compute(frame.w, aspects);
+        layout_count_ = count;
+        layout_width_ = frame.w;
+        scroll_y_ = clamp_scroll(scroll_y_);
+    }
+    float clamp_scroll(float y) const {
+        return std::clamp(y, 0.0f, std::max(0.0f, layout_.height - frame.h));
+    }
+    int index_at(float x, float y) const {
+        for (const gallery::Tile& t : layout_.tiles) {
+            const Rect r{frame.x + t.x, frame.y + t.y - scroll_y_, t.w, t.h};
+            if (r.has(x, y)) return t.index;
+        }
+        return -1;
+    }
+    uint32_t mods() const { return win_ ? win_->mods() : 0; }
+    void select(int i) { anchor_ = i; set_only(i); }
+    void set_only(int i) {
+        multi_.clear();
+        if (i >= 0) multi_.insert(i);
+        selected_.set(i);
+        if (on_multi_) on_multi_(selection());
+    }
+    void toggle(int i) {
+        if (multi_.count(i)) multi_.erase(i); else multi_.insert(i);
+        anchor_ = i;
+        selected_.set(i);
+        if (on_multi_) on_multi_(selection());
+    }
+    void extend(int i) {
+        if (anchor_ < 0) anchor_ = i;
+        multi_.clear();
+        for (int j = std::min(anchor_, i); j <= std::max(anchor_, i); ++j) multi_.insert(j);
+        selected_.set(i);
+        if (on_multi_) on_multi_(selection());
+    }
+    void reveal(int i) {
+        if (i < 0 || i >= static_cast<int>(layout_.tiles.size())) return;
+        const auto& t = layout_.tiles[static_cast<size_t>(i)];
+        if (t.y < scroll_y_) scroll_y_ = clamp_scroll(t.y);
+        else if (t.y + t.h > scroll_y_ + frame.h)
+            scroll_y_ = clamp_scroll(t.y + t.h - frame.h);
+    }
+    int directional(int cur, uint32_t key) const {
+        if (cur < 0) return 0;
+        const bool left = key == 0x1c, right = key == 0x1d;
+        const bool up = key == 0x1e, down = key == 0x1f;
+        if (!(left || right || up || down)) return -1;
+        const auto& from = layout_.tiles[static_cast<size_t>(cur)];
+        const float fx = from.x + from.w / 2, fy = from.y + from.h / 2;
+        int best = -1;
+        float best_score = std::numeric_limits<float>::max();
+        for (const auto& to : layout_.tiles) {
+            if (to.index == cur) continue;
+            const float dx = to.x + to.w / 2 - fx, dy = to.y + to.h / 2 - fy;
+            if ((left && dx >= -1) || (right && dx <= 1) || (up && dy >= -1) || (down && dy <= 1)) continue;
+            const float primary = (left || right) ? std::abs(dx) : std::abs(dy);
+            const float secondary = (left || right) ? std::abs(dy) : std::abs(dx);
+            const float score = primary + secondary * 2.5f;
+            if (score < best_score) { best = to.index; best_score = score; }
+        }
+        return best;
+    }
+
+    Rows* rows_;
+    Binding<int> selected_;
+    Window* win_ = nullptr;
+    Scroller sb_;
+    gallery::Layout layout_;
+    std::set<int> multi_;
+    std::function<void(int)> on_activate_;
+    std::function<void(int, float, float)> on_context_;
+    std::function<void(const std::vector<int>&)> on_multi_;
+    int layout_count_ = -1, hover_ = -1, anchor_ = -1;
+    float layout_width_ = -1, scroll_y_ = 0;
+    bool focused_ = false;
+};
+
 // ---- TextField --------------------------------------------------------------------------------
 
 // Caret and selection are BYTE offsets into a UTF-8 string, moved a codepoint at a time. Byte
@@ -4596,6 +4823,26 @@ Desc TextView(Binding<std::string> t, bool wrap) {
 }
 
 Desc IconView(Rows* r, Binding<int> sel) { return std::make_shared<IconsNode>(r, std::move(sel)); }
+Desc GalleryView(Rows* r, Binding<int> sel) { return std::make_shared<GalleryNode>(r, std::move(sel)); }
+void OnGalleryActivate(const Desc& d, std::function<void(int)> f) {
+    if (auto* n = dynamic_cast<GalleryNode*>(d.get())) n->SetActivate(std::move(f));
+}
+void OnGalleryContext(const Desc& d, std::function<void(int, float, float)> f) {
+    if (auto* n = dynamic_cast<GalleryNode*>(d.get())) n->SetContext(std::move(f));
+}
+void OnGallerySelectionChanged(const Desc& d, std::function<void(const std::vector<int>&)> f) {
+    if (auto* n = dynamic_cast<GalleryNode*>(d.get())) n->SetSelectionChanged(std::move(f));
+}
+std::vector<int> GallerySelection(const Desc& d) {
+    auto* n = dynamic_cast<GalleryNode*>(d.get());
+    return n ? n->selection() : std::vector<int>();
+}
+void GalleryClearSelection(const Desc& d) {
+    if (auto* n = dynamic_cast<GalleryNode*>(d.get())) n->ClearSelection();
+}
+void GallerySetSelection(const Desc& d, const std::vector<int>& rows, int cursor) {
+    if (auto* n = dynamic_cast<GalleryNode*>(d.get())) n->SetSelection(rows, cursor);
+}
 void OnIconsActivate(const Desc& d, std::function<void(int)> f) {
     if (auto* n = dynamic_cast<IconsNode*>(d.get())) n->SetActivateHandler(std::move(f));
 }
