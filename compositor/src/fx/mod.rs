@@ -81,7 +81,7 @@ fn uniform_names(i: usize) -> Vec<UniformName<'static>> {
     use UniformType::*;
     let l: &[(&'static str, UniformType)] = match i {
         0 | 1 | 5 => &[("halfpixel", _2f), ("offset", _1f), ("linear", _1f)],
-        4 => &[("time", _1f), ("res", _2f), ("top", _3f), ("bottom", _3f), ("accent", _3f)],
+        4 => &[("time", _1f), ("res", _2f), ("top", _3f), ("bottom", _3f), ("accent", _3f), ("reveal", _1f), ("aperture", _1f)],
         2 => &[("rect", _4f), ("texsize", _2f), ("radius", _1f), ("tint", _4f), ("edge", _4f), ("edge_width", _1f), ("lum_max", _1f), ("linear", _1f)],
         _ => &[("screen", _2f), ("pose", _4f), ("csize", _2f), ("focal", _1f), ("shade", _1f), ("sel", _1f), ("accent", _3f)],
     };
@@ -237,7 +237,7 @@ impl Fx {
             let mut t = r.bind(&mut s.scene)?;
             let mut f = r.render(&mut t, size, Transform::Normal)?;
             f.clear(Color32F::new(crate::render::CLEAR[0], crate::render::CLEAR[1], crate::render::CLEAR[2], 1.0), &[full])?;
-            shell.draw_background(&mut f, bg_p, size)?;
+            shell.draw_background(&mut f, bg_p, size, self.theme.motion.mode)?;
             let sy = f.finish()?; self.phases.lap(Phase::Scene, &sy);
         }
         s.reset();
