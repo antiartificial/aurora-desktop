@@ -3340,7 +3340,7 @@ public:
         // rather than at the moment the tree was built. The axis is not resolvable -- it is what
         // this node IS -- so it comes from the transition the caller gave, and `eff_` only ever
         // decides how long the move takes, or whether it moves at all.
-        eff_ = env.motion.resolve(t_, affordable_);
+        eff_ = env.motion.resolve(t_, MotionCategory::Panel, affordable_);
         eff_none_ = eff_.motion == Motion::None;
         eff_.motion = t_.motion;
         if (eff_none_) e_.snap();
@@ -4857,6 +4857,19 @@ void Window::note_off_loop_read() const {
 void Window::adoptTask(std::thread t) {
     std::lock_guard<std::mutex> g(tasks_mu_);
     tasks_.push_back(std::move(t));
+}
+
+void Window::SetMotionPolicy(MotionMode mode, MotionCategory categories) {
+    const bool enabled = mode != MotionMode::Off;
+    const bool reduced = mode == MotionMode::Reduced;
+    MotionTable& motion = env_.motion;
+    if (motion.enabled == enabled && motion.reduced == reduced && motion.categories == categories)
+        return;
+    motion.enabled = enabled;
+    motion.reduced = reduced;
+    motion.categories = categories;
+    laid_ = false;
+    Invalidate();
 }
 
 void Window::Layout() {

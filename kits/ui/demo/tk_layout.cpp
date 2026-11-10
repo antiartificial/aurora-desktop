@@ -12,6 +12,7 @@
 #include "../ui.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <map>
 
@@ -421,6 +422,50 @@ int main() {
         shown.set(true);
         rv->Retarget(true);
         eq("an allowed reveal animates", rv->Animating());
+    }
+
+    // A policy change remeasures the running reveal against the new window environment.
+    {
+        setenv("WAYLAND_DISPLAY", "aurora-motion-policy-headless", 1);
+        Window window("motion policy", 200, 120);
+        State<bool> shown(false);
+        Desc child = std::make_shared<Box>(Size{200, 50});
+        Desc rv = Reveal(shown, child, window.env().motion.pane);
+        lay(rv, window.env(), box);
+
+        shown.set(true);
+        rv->Retarget(true);
+        eq("full motion schedules a reveal tick", rv->TickMs() > 0);
+
+        window.SetMotionPolicy(MotionMode::Reduced);
+        Size reduced = rv->Measure(window.env(), Constraints{box.w, box.h});
+        near("reduced motion settles a running reveal", reduced.w, 200);
+        eq("settled reduced reveal stops scheduling ticks", rv->TickMs() == 0);
+        const MotionTable& motion = window.env().motion;
+        eq("reduced motion still allows fades",
+           motion.resolve(motion.fade, MotionCategory::Interaction).motion == Motion::Fade);
+
+        window.SetMotionPolicy(MotionMode::Full);
+        lay(rv, window.env(), box);
+        shown.set(false);
+        rv->Retarget(true);
+        eq("full motion can start again", rv->TickMs() > 0);
+        window.SetMotionPolicy(MotionMode::Off);
+        Size off = rv->Measure(window.env(), Constraints{box.w, box.h});
+        near("off settles a running conceal", off.w, 0);
+        eq("off also suppresses fades",
+           motion.resolve(motion.fade, MotionCategory::Interaction).motion == Motion::None);
+
+        window.SetMotionPolicy(MotionMode::Full, MotionCategory::Interaction);
+        shown.set(true);
+        lay(rv, window.env(), box);
+        rv->Retarget(true);
+        Size category_disabled = rv->Measure(window.env(), Constraints{box.w, box.h});
+        near("a disabled panel category settles immediately", category_disabled.w, 200);
+        eq("a disabled panel category leaves interaction fades enabled",
+           motion.resolve(motion.fade, MotionCategory::Interaction).motion == Motion::Fade);
+        eq("budget degradation is independent of the selected policy",
+           motion.resolve(motion.fade, MotionCategory::Interaction, false).motion == Motion::None);
     }
 
     // ---- sized(), and the starvation it exists to prevent --------------------------------------

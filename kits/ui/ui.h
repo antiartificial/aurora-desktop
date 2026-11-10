@@ -105,7 +105,25 @@ struct Transition {
 // and a new curve is one case here rather than a new branch inside every animating node.
 float curve_at(Curve c, float t);
 
-// The named motions of the design and the two switches that turn them down. A node asks for the
+// Reduced permits opacity transitions. Off and a disabled category settle immediately.
+enum class MotionMode : uint8_t { Full, Reduced, Off };
+
+enum class MotionCategory : uint8_t {
+    None = 0,
+    Interaction = 1 << 0,
+    Panel = 1 << 1,
+    Directory = 1 << 2,
+    Window = 1 << 3,
+    Desktop = 1 << 4,
+    Effect = 1 << 5,
+    All = (1 << 6) - 1,
+};
+
+constexpr MotionCategory operator|(MotionCategory a, MotionCategory b) {
+    return static_cast<MotionCategory>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+// The named motions of the design and the policy that turns them down. A node asks for the
 // motion it MEANS (`env.motion.pane`), which is what makes a duration change one edit.
 struct MotionTable {
     bool enabled = true;       // [motion] enabled = false snaps everything, the fade included
@@ -114,6 +132,7 @@ struct MotionTable {
     Transition pane{Motion::RevealX, 160, Curve::EaseOut};   // sidebar and preview reveals
     Transition fade{Motion::Fade, 100, Curve::Linear};       // the type-ahead pill
     Transition tint{Motion::Fade, 200, Curve::EaseOut};      // a colour promotion (glass)
+    MotionCategory categories = MotionCategory::All;
 
     // What a transition becomes here and now. `affordable` is the window's frame-budget verdict
     // (Window::motion_allowed), so degradation and preference resolve in ONE place and a node
@@ -122,6 +141,12 @@ struct MotionTable {
         if (!enabled || !affordable) { t.motion = Motion::None; return t; }
         if (reduced && t.motion != Motion::Fade) t.motion = Motion::None;
         return t;
+    }
+
+    Transition resolve(Transition t, MotionCategory category, bool affordable = true) const {
+        if ((static_cast<uint8_t>(categories) & static_cast<uint8_t>(category)) == 0)
+            t.motion = Motion::None;
+        return resolve(t, affordable);
     }
 };
 
@@ -1314,6 +1339,8 @@ public:
         dirty_ = true;
     }
     Env& env() { return env_; }
+    // Apply user preferences on the window's loop thread, including during a running transition.
+    void SetMotionPolicy(MotionMode mode, MotionCategory categories = MotionCategory::All);
     void Invalidate() { dirty_ = true; damage_.all(); }
     // Mark one rectangle dirty. This is what a State<T> set and a hover should call: a hover that
     // restyles one button must not repaint the window.
