@@ -40,6 +40,7 @@ import (
 	"github.com/antiartificial/aurora/bus/client"
 	"github.com/antiartificial/aurora/bus/hlc"
 	"github.com/antiartificial/aurora/bus/proto"
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 const (
@@ -55,11 +56,11 @@ type LogReader interface {
 
 // ReadLog asks busd for the whole log (bus.log@v1, no limit).
 func (b *busBackend) ReadLog(ctx context.Context) ([]proto.Envelope, error) {
-	c, err := b.conn()
+	c, err := b.Client()
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 6*b.timeout)
+	ctx, cancel := context.WithTimeout(ctx, 6*b.Timeout())
 	defer cancel()
 	raw, err := c.Control(ctx, "bus.log@v1", map[string]any{"limit": 0})
 	if err != nil {
@@ -208,7 +209,7 @@ type ent struct {
 // approvalState is everything the log says about one approval request id.
 type approvalState struct {
 	id         string
-	requested  *ApprovalRequest
+	requested  *invoke.ApprovalRequest
 	reqEnt     ent
 	preflights []ent // from anyone; only a domain: sender proves "from inside"
 	decided    *actDecided
@@ -343,7 +344,7 @@ func correlate(entries []proto.Envelope) *timeline {
 	for i, e := range entries {
 		switch {
 		case e.Kind == proto.KindEvent && e.Topic == "approval.requested":
-			var r ApprovalRequest
+			var r invoke.ApprovalRequest
 			if !t.isController(e.From) || !decode(e, &r) || r.RequestID == "" {
 				continue
 			}
@@ -769,7 +770,7 @@ func (a *approvalState) domainTrustFor() (shown, trust string, extra []string) {
 			fromInside = p.e.From
 		}
 	}
-	req := ApprovalRequest{Domain: shown, DomainAttested: attested, DomainSource: source}
+	req := invoke.ApprovalRequest{Domain: shown, DomainAttested: attested, DomainSource: source}
 	switch {
 	case shown == "":
 		trust = "[UNVERIFIED: no domain identity recorded]"

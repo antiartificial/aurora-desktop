@@ -105,8 +105,8 @@ attribution (decision 0007); the file's record names the controller's view
 (app, verb, domain, grants, approval) and the agent is only in the audit events.
 
 **Terminal safety.** Tool names, arguments and paths come from the agent. Every
-string the gateway puts in a result is passed through `clean()`, a copy of
-`shell/launcher/approvals.go`'s (control characters including ESC, C1, bidi and
+string the gateway puts in a result is passed through `clean()`, a copy of the
+desktop shell launcher's own (control characters including ESC, C1, bidi and
 zero-width characters become `?`), including the strings inside the controller's
 own reply, which are app-supplied. Tested in `gateway_test.go`
 (`TestTerminalEscapesDoNotSurvive`, which fails if the cleaning is removed); the demo checks a real

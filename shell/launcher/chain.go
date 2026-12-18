@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 // splitStepArgs separates "1:k=v" / "2:k=v" (bound to a step) from plain
@@ -77,7 +79,7 @@ func cmdChain(env *Env, args []string) int {
 			fmt.Fprintf(env.Out, "!! step %d: %s is %s (will require approval; not enforced yet)\n", i, v.Name, v.Effect)
 		}
 		fmt.Fprintf(env.Out, "[step %d/2] %s on %s (%s)\n", i, v.Name, input, inMIME)
-		o := runOpts{interactive: interactive, pick: func(specs []ArgSpec) (map[string]string, error) {
+		o := runOpts{interactive: interactive, pick: func(specs []invoke.ArgSpec) (map[string]string, error) {
 			m := map[string]string{}
 			for k, val := range stepArgs[i] {
 				m[k] = val

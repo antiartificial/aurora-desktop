@@ -15,7 +15,6 @@ import (
 
 	"github.com/antiartificial/aurora/contracts/invoke"
 	"github.com/antiartificial/aurora/contracts/surface"
-	"github.com/antiartificial/aurora/shell/launcher"
 )
 
 type fakeCtl struct {
@@ -23,7 +22,7 @@ type fakeCtl struct {
 	verbs   []invoke.Verb
 	desc    map[string]describeReply
 	invoke  func(invoke.Request) (invoke.Result, error)
-	appr    chan launcher.ApprovalRequest
+	appr    chan invoke.ApprovalRequest
 	invoked []invoke.Request
 }
 
@@ -56,7 +55,7 @@ func (f *fakeCtl) Invoke(_ context.Context, r invoke.Request) (invoke.Result, er
 	f.mu.Unlock()
 	return f.invoke(r)
 }
-func (f *fakeCtl) WatchApprovals(context.Context) (<-chan launcher.ApprovalRequest, error) {
+func (f *fakeCtl) WatchApprovals(context.Context) (<-chan invoke.ApprovalRequest, error) {
 	return f.appr, nil
 }
 func (f *fakeCtl) count() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.invoked) }
@@ -104,7 +103,7 @@ func rig(t *testing.T) (*Gateway, *fakeCtl, *fakeAud, string) {
 			"app.a/resize@v1": {Description: invoke.Description{Input: raw(`{"width":"int?","format":"string"}`)}},
 			"app.a/redact@v1": {Description: invoke.Description{Input: raw(`{"word":"string"}`)}, Capabilities: []string{"path:" + declared}},
 		},
-		appr: make(chan launcher.ApprovalRequest, 4),
+		appr: make(chan invoke.ApprovalRequest, 4),
 	}
 	f.invoke = func(r invoke.Request) (invoke.Result, error) {
 		return invoke.Result{OK: true, Output: r.Output, Isolated: isoTrue()}, nil
@@ -311,7 +310,7 @@ func TestDestructiveStopsAtApprovalAndDenyLeavesNothing(t *testing.T) {
 		if !r.MayBlock {
 			t.Error("a destructive invoke must be allowed to block on approval")
 		}
-		f.appr <- launcher.ApprovalRequest{RequestID: "req1", GatewayCallID: r.GatewayCallID, App: r.App, Verb: r.Verb, Effect: "destructive", Args: json.RawMessage(`{"word":"secret"}`), TimeoutSeconds: 60, Domain: "domain:x", DomainSource: "bus", DomainAttested: true}
+		f.appr <- invoke.ApprovalRequest{RequestID: "req1", GatewayCallID: r.GatewayCallID, App: r.App, Verb: r.Verb, Effect: "destructive", Args: json.RawMessage(`{"word":"secret"}`), TimeoutSeconds: 60, Domain: "domain:x", DomainSource: "bus", DomainAttested: true}
 		<-release
 		return invoke.Result{}, &invoke.Error{Verb: r.Verb, Msg: "approval_denied: x was denied by uid1:y", Detail: "request req1; nothing was run"}
 	}

@@ -18,22 +18,22 @@ import (
 // like the controller does: it returns only after a decision was delivered.
 type approvingBackend struct {
 	*fakeBackend
-	reqs      chan ApprovalRequest
+	reqs      chan invoke.ApprovalRequest
 	mu        sync.Mutex
 	decisions []string
 	decided   chan string
 }
 
-func newApproving(reqs ...ApprovalRequest) *approvingBackend {
-	b := &approvingBackend{fakeBackend: newFake(), reqs: make(chan ApprovalRequest, 4), decided: make(chan string, 4)}
+func newApproving(reqs ...invoke.ApprovalRequest) *approvingBackend {
+	b := &approvingBackend{fakeBackend: newFake(), reqs: make(chan invoke.ApprovalRequest, 4), decided: make(chan string, 4)}
 	for _, r := range reqs {
 		b.reqs <- r
 	}
 	return b
 }
 
-func (b *approvingBackend) WatchApprovals(ctx context.Context) (<-chan ApprovalRequest, error) {
-	out := make(chan ApprovalRequest)
+func (b *approvingBackend) WatchApprovals(ctx context.Context) (<-chan invoke.ApprovalRequest, error) {
+	out := make(chan invoke.ApprovalRequest)
 	go func() {
 		defer close(out)
 		for {
@@ -82,9 +82,9 @@ func (t *scriptTTY) Write(p []byte) (int, error) { return t.out.Write(p) }
 func (t *scriptTTY) String() string              { return t.out.String() }
 func (t *scriptTTY) Len() int                    { return t.out.Len() }
 
-var sample = ApprovalRequest{
+var sample = invoke.ApprovalRequest{
 	RequestID: "req1", App: "org.aurora.shred", Domain: "domain:app-x:00", Verb: "wipe@v1", Effect: "destructive",
-	Grants: []ApprovalGrant{{Path: "/home/me/a.png", Mode: "ro", Source: "gesture"}, {Path: "/home/me/a.wipe.png", Mode: "rw", Source: "powerbox"}},
+	Grants: []invoke.ApprovalGrant{{Path: "/home/me/a.png", Mode: "ro", Source: "gesture"}, {Path: "/home/me/a.wipe.png", Mode: "rw", Source: "powerbox"}},
 	Args:   json.RawMessage(`{"passes":3}`), TimeoutSeconds: 60,
 }
 
@@ -108,7 +108,7 @@ func TestFormatApprovalShowsEverythingTheUserDecidesOn(t *testing.T) {
 func TestPromptNeutralisesTerminalEscapes(t *testing.T) {
 	r := sample
 	r.App = "evil\x1b[2J\x1b[Hfake"
-	r.Grants = []ApprovalGrant{{Path: "/a\x1b]0;x\x07", Mode: "ro", Source: "gesture"}}
+	r.Grants = []invoke.ApprovalGrant{{Path: "/a\x1b]0;x\x07", Mode: "ro", Source: "gesture"}}
 	if s := FormatApproval(r); strings.ContainsAny(s, "\x1b\x07") {
 		t.Fatalf("escape characters reach the terminal: %q", s)
 	}
@@ -215,30 +215,30 @@ func TestApprovalsCommandAnswersAndWatchRunsResponder(t *testing.T) {
 func TestFormatApprovalDomainTrust(t *testing.T) {
 	for _, c := range []struct {
 		name             string
-		req              ApprovalRequest
+		req              invoke.ApprovalRequest
 		want, wantNoneOf []string
 	}{
 		{
 			name:       "attested by the bus",
-			req:        ApprovalRequest{Domain: "app-org-aurora-demo-0011", DomainAttested: true, DomainSource: "bus"},
+			req:        invoke.ApprovalRequest{Domain: "app-org-aurora-demo-0011", DomainAttested: true, DomainSource: "bus"},
 			want:       []string{"app-org-aurora-demo-0011", "[attested by the bus]"},
 			wantNoneOf: []string{"UNVERIFIED", "MISMATCH"},
 		},
 		{
 			name:       "only the controller's claim",
-			req:        ApprovalRequest{Domain: "app-org-aurora-demo-0011", DomainSource: "claim"},
+			req:        invoke.ApprovalRequest{Domain: "app-org-aurora-demo-0011", DomainSource: "claim"},
 			want:       []string{"UNVERIFIED", "not attested"},
 			wantNoneOf: []string{"[attested by the bus]"},
 		},
 		{
 			name:       "no source at all is not trusted",
-			req:        ApprovalRequest{Domain: "d"},
+			req:        invoke.ApprovalRequest{Domain: "d"},
 			want:       []string{"UNVERIFIED"},
 			wantNoneOf: []string{"[attested by the bus]"},
 		},
 		{
 			name:       "an unrecognised source is never shown as trusted",
-			req:        ApprovalRequest{Domain: "d", DomainSource: "totally-fine-trust-me"},
+			req:        invoke.ApprovalRequest{Domain: "d", DomainSource: "totally-fine-trust-me"},
 			want:       []string{"UNVERIFIED"},
 			wantNoneOf: []string{"[attested by the bus]"},
 		},
@@ -262,7 +262,7 @@ func TestFormatApprovalDomainTrust(t *testing.T) {
 // A mismatch is the case to deny: the bus attested a domain the controller did
 // not expect. Both names must be on screen, and it must be unmissable.
 func TestFormatApprovalMismatchShowsBothDomains(t *testing.T) {
-	got := FormatApproval(ApprovalRequest{
+	got := FormatApproval(invoke.ApprovalRequest{
 		Domain: "app-evil-9999", DomainClaim: "app-org-aurora-demo-0011",
 		DomainAttested: true, DomainSource: "bus", DomainMismatch: true,
 	})
@@ -280,7 +280,7 @@ func TestFormatApprovalMismatchShowsBothDomains(t *testing.T) {
 // An app controls its own id, so it reaches these strings. It must not be able
 // to repaint the prompt that judges it.
 func TestFormatApprovalMismatchCleansControlChars(t *testing.T) {
-	got := FormatApproval(ApprovalRequest{
+	got := FormatApproval(invoke.ApprovalRequest{
 		Domain: "d", DomainClaim: "a\x1b[2Jb\nc", DomainMismatch: true, DomainSource: "bus", DomainAttested: true,
 	})
 	if strings.Contains(got, "\x1b") {
@@ -298,7 +298,7 @@ func TestFormatApprovalMismatchCleansControlChars(t *testing.T) {
 // the failure mode that hid the mismatch warning in the first place.
 func TestFormatApprovalDecodesTheControllersRealPayload(t *testing.T) {
 	const fromController = `{"request_id":"r1","app":"org.aurora.demo","domain":"app-evil-9999","domain_name":"","domain_attested":true,"domain_source":"bus","domain_mismatch":true,"domain_claim":"app-org-aurora-demo-0011","verb":"delete@v1","effect":"destructive","grants":null,"args":null,"timeout_seconds":60,"expires_at":""}`
-	var r ApprovalRequest
+	var r invoke.ApprovalRequest
 	if err := json.Unmarshal([]byte(fromController), &r); err != nil {
 		t.Fatal(err)
 	}

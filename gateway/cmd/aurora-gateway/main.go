@@ -11,12 +11,12 @@ import (
 	"time"
 
 	"github.com/antiartificial/aurora/gateway"
-	"github.com/antiartificial/aurora/shell/launcher"
+	"github.com/antiartificial/aurora/registry"
 )
 
 func main() {
 	fs := flag.NewFlagSet("aurora-gateway", flag.ExitOnError)
-	sock := fs.String("socket", launcher.DefaultSocket(), "bus socket (env AURORA_BUS_SOCK)")
+	sock := fs.String("socket", registry.DefaultSocket(), "bus socket (env AURORA_BUS_SOCK)")
 	policy := fs.String("policy", "", "policy file (JSON): apps, effects, roots (required)")
 	timeout := fs.Duration("timeout", 30*time.Second, "timeout for each registry call")
 	wait := fs.Duration("approval-wait", gateway.DefaultApprovalWait, "how long a destructive/external call waits for the controller to raise its approval before reporting 'running'")

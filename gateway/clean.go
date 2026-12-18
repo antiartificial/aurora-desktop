@@ -7,9 +7,11 @@ import (
 
 // clean makes caller- or app-supplied text safe to print on a terminal:
 // control characters (including escape) become '?', so nothing an agent sends
-// can repaint a prompt or a log a human is reading. It is a copy of
-// shell/launcher/approvals.go's clean(), which is unexported; the rule is the
-// same, and clean_test.go pins this copy against terminal-escape inputs.
+// can repaint a prompt or a log a human is reading. It is a copy of the
+// desktop shell's own clean() (the launcher package, approvals.go), which is
+// unexported there; the rule is the same, and clean_test.go pins this copy
+// against terminal-escape inputs. The gateway imports no shell package: a
+// nine-line duplicate is cheaper than that dependency.
 func clean(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || invisibleFormat(r) {

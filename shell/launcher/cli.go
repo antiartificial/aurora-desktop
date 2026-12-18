@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/antiartificial/aurora/contracts/invoke"
+	"github.com/antiartificial/aurora/registry"
 )
 
 // Env carries the process-level dependencies, injected by main or by tests.
@@ -91,7 +92,7 @@ func newFlags(env *Env, name, syn string, c *common) *flag.FlagSet {
 	fs := flag.NewFlagSet("aurora "+name, flag.ContinueOnError)
 	fs.SetOutput(env.Err)
 	fs.Usage = func() { fmt.Fprintf(env.Err, "Usage: aurora %s\n\n", syn); fs.PrintDefaults() }
-	fs.StringVar(&c.socket, "socket", DefaultSocket(), "bus socket path")
+	fs.StringVar(&c.socket, "socket", registry.DefaultSocket(), "bus socket path")
 	fs.DurationVar(&c.timeout, "timeout", 10*time.Second, "timeout for each bus call")
 	return fs
 }
@@ -231,7 +232,7 @@ func cmdWatch(env *Env, args []string) int {
 	defer stop()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if _, can := be.(Approver); can && !*noAppr {
+	if _, can := be.(invoke.Approver); can && !*noAppr {
 		if stopA, err := startResponder(ctx, env, be, *yes); err != nil {
 			fmt.Fprintf(env.Err, "aurora: not answering approvals: %v\n", err)
 		} else {

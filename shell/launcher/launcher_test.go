@@ -181,7 +181,7 @@ func TestOpenInteractivePick(t *testing.T) {
 }
 
 func TestBuildArgsPrompting(t *testing.T) {
-	specs := ParseSchema(map[string]json.RawMessage{
+	specs := invoke.ParseSchema(map[string]json.RawMessage{
 		"format":  raw(`"string"`),
 		"quality": raw(`{"type":"int","default":90}`),
 		"strip":   raw(`"bool?"`),

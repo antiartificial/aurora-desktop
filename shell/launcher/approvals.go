@@ -3,7 +3,6 @@ package launcher
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -13,48 +12,6 @@ import (
 
 	"github.com/antiartificial/aurora/contracts/invoke"
 )
-
-// ApprovalRequest is an approval.requested payload from the controller: the
-// real verb, grants and arguments of an invoke that is blocked waiting.
-type ApprovalRequest struct {
-	RequestID string `json:"request_id"`
-	// GatewayCallID correlates the controller prompt with one agent call.
-	GatewayCallID  string `json:"gateway_call_id,omitempty"`
-	App            string `json:"app"`
-	Domain         string `json:"domain"`
-	DomainName     string `json:"domain_name"`
-	DomainAttested bool   `json:"domain_attested"`
-	// DomainSource is "bus" when Domain came from an approval.preflight event
-	// busd stamped from inside the domain, "claim" when it is only the
-	// controller's assertion. The controller publishes these three; dropping
-	// them would hide a mismatch from the person being asked to approve.
-	DomainSource   string          `json:"domain_source"`
-	DomainMismatch bool            `json:"domain_mismatch"`
-	DomainClaim    string          `json:"domain_claim"`
-	Verb           string          `json:"verb"`
-	Effect         string          `json:"effect"`
-	Grants         []ApprovalGrant `json:"grants"`
-	Args           json.RawMessage `json:"args"`
-	TimeoutSeconds int             `json:"timeout_seconds"`
-	ExpiresAt      string          `json:"expires_at"`
-}
-
-// ApprovalGrant is one filesystem grant the request asks for.
-type ApprovalGrant struct {
-	Path   string `json:"path"`
-	Mode   string `json:"mode"`
-	Source string `json:"source"`
-}
-
-// Approver is the optional half of a Backend that can see approval requests
-// and answer them. The bus backend implements it; plain fakes need not.
-type Approver interface {
-	// WatchApprovals subscribes (before returning) and delivers requests until
-	// ctx ends, then closes the channel.
-	WatchApprovals(ctx context.Context) (<-chan ApprovalRequest, error)
-	// Decide answers a request: "allow" or "deny".
-	Decide(ctx context.Context, id, decision string) error
-}
 
 // clean makes app-supplied text safe to print on a terminal: control
 // characters (including escape) become '?', so an app cannot repaint the
@@ -85,7 +42,7 @@ func invisibleFormat(r rune) bool {
 // approving can tell an attested identity from an app's own claim. Anything
 // other than an explicit bus attestation is reported as unverified: an
 // unrecognised or absent source is never shown as trusted.
-func domainTrust(r ApprovalRequest) string {
+func domainTrust(r invoke.ApprovalRequest) string {
 	switch {
 	case r.DomainAttested && r.DomainSource == "bus":
 		return "[attested by the bus]"
@@ -100,7 +57,7 @@ func domainTrust(r ApprovalRequest) string {
 
 // FormatApproval renders the request for a human: app, verb, effect class,
 // every grant with its source, and the arguments.
-func FormatApproval(r ApprovalRequest) string {
+func FormatApproval(r invoke.ApprovalRequest) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n=== APPROVAL REQUESTED (%s) ===\n", clean(r.RequestID))
 	fmt.Fprintf(&b, "  app:     %s\n", clean(r.App))
@@ -141,14 +98,14 @@ func parseAnswer(line string) string {
 // allow to everything without asking.
 type responder struct {
 	env *Env
-	be  Approver
+	be  invoke.Approver
 	yes bool
 	mu  sync.Mutex
 	tty *bufio.Reader
 	out io.Writer
 }
 
-func (r *responder) answer(ctx context.Context, req ApprovalRequest) {
+func (r *responder) answer(ctx context.Context, req invoke.ApprovalRequest) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if t, err := time.Parse(time.RFC3339, req.ExpiresAt); err == nil && time.Now().After(t) {
@@ -203,7 +160,7 @@ func OpenTTY() (io.ReadWriter, error) {
 // returned stop is called. It subscribes before returning, so a request
 // published right after cannot be missed.
 func startResponder(ctx context.Context, env *Env, be invoke.Backend, yes bool) (stop func(), err error) {
-	ap, ok := be.(Approver)
+	ap, ok := be.(invoke.Approver)
 	if !ok {
 		return func() {}, fmt.Errorf("this backend cannot answer approvals")
 	}
@@ -234,7 +191,7 @@ func cmdApprovals(env *Env, args []string) int {
 	}
 	be := env.Backend(c.socket, c.timeout)
 	defer be.Close()
-	ap, ok := be.(Approver)
+	ap, ok := be.(invoke.Approver)
 	if !ok {
 		return fail(env, fmt.Errorf("this backend cannot answer approvals"))
 	}

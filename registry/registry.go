@@ -1,4 +1,22 @@
-package launcher
+// Package registry is the client library for the registry protocol over the
+// bus: registry.apps@v1, registry.verbs@v1, registry.describe@v1,
+// registry.invoke@v1 and the approval.requested/approval.decide@v1 pair, as
+// one lazily-dialed Backend.
+//
+// It is the bus-backed implementation of contracts/invoke's Backend and
+// Approver ports, and it is where EVERY caller that wants the real system
+// gets one: the desktop shell and the agent gateway both dial here, so
+// neither has to reimplement the protocol and the gateway does not have to
+// import the shell to borrow it.
+//
+// The registry is an application protocol that happens to run on the bus, not
+// a part of the bus: bus/* is generic transport and knows nothing of verbs or
+// approvals. That is why this is its own module rather than bus/registry.
+//
+// Nothing here is presentation. A caller that wants more than the registry
+// from the same connection (the shell asks indexd, app a11y servers and the
+// bus log) embeds a Backend and adds its own methods on Client().
+package registry
 
 import (
 	"context"
@@ -29,20 +47,33 @@ func DefaultSocket() string {
 	return filepath.Join(rt, "aurora", "bus.sock")
 }
 
-type busBackend struct {
+type Backend struct {
 	socket  string
 	timeout time.Duration
 	mu      sync.Mutex
 	c       *client.Client
 }
 
-// DialBackend returns a Backend that talks to busd. It connects lazily, on
-// the first call, so `aurora -h` and argument errors never need a bus.
-func DialBackend(socket string, timeout time.Duration) invoke.Backend {
-	return &busBackend{socket: socket, timeout: timeout}
+// New returns a Backend that talks to busd. It connects lazily, on the first
+// call, so `aurora -h` and argument errors never need a bus.
+func New(socket string, timeout time.Duration) *Backend {
+	return &Backend{socket: socket, timeout: timeout}
 }
 
-func (b *busBackend) conn() (*client.Client, error) {
+// DialBackend is New as the invoke.Backend port, for a caller that wants
+// nothing but the four registry verbs.
+func DialBackend(socket string, timeout time.Duration) invoke.Backend {
+	return New(socket, timeout)
+}
+
+// Timeout is the per-call timeout this Backend was dialed with. A caller that
+// adds its own verbs on Client() bounds them with the same budget.
+func (b *Backend) Timeout() time.Duration { return b.timeout }
+
+// Client returns the bus connection, dialing it on first use. It is here for
+// a caller that speaks to OTHER services over the same connection; the
+// registry protocol itself is the methods below.
+func (b *Backend) Client() (*client.Client, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.c != nil {
@@ -56,15 +87,18 @@ func (b *busBackend) conn() (*client.Client, error) {
 	return c, nil
 }
 
-func (b *busBackend) Close() error {
+func (b *Backend) Close() error {
 	if b.c != nil {
 		return b.c.Close()
 	}
 	return nil
 }
 
-// call sends one request to the registry service and decodes the reply.
-func (b *busBackend) call(ctx context.Context, verb string, req, resp any) error {
+// Call sends one request to the registry service and decodes the reply. It is
+// exported for the registry verbs this package does not model as a method
+// (registry.plumb@v1, whose types live in contracts/plumb): they get the same
+// error mapping without this module depending on their contract.
+func (b *Backend) Call(ctx context.Context, verb string, req, resp any) error {
 	return b.callWithin(ctx, b.timeout, verb, req, resp)
 }
 
@@ -72,8 +106,8 @@ func (b *busBackend) call(ctx context.Context, verb string, req, resp any) error
 // approval (the controller's own default wait is 60s).
 const approvalGrace = 75 * time.Second
 
-func (b *busBackend) callWithin(ctx context.Context, timeout time.Duration, verb string, req, resp any) error {
-	c, err := b.conn()
+func (b *Backend) callWithin(ctx context.Context, timeout time.Duration, verb string, req, resp any) error {
+	c, err := b.Client()
 	if err != nil {
 		return err
 	}
@@ -111,15 +145,15 @@ func (b *busBackend) callWithin(ctx context.Context, timeout time.Duration, verb
 	return nil
 }
 
-func (b *busBackend) Apps(ctx context.Context) ([]invoke.App, error) {
+func (b *Backend) Apps(ctx context.Context) ([]invoke.App, error) {
 	var out struct {
 		Apps []invoke.App `json:"apps"`
 	}
-	err := b.call(ctx, "registry.apps@v1", struct{}{}, &out)
+	err := b.Call(ctx, "registry.apps@v1", struct{}{}, &out)
 	return out.Apps, err
 }
 
-func (b *busBackend) Verbs(ctx context.Context, accepts string) ([]invoke.Verb, error) {
+func (b *Backend) Verbs(ctx context.Context, accepts string) ([]invoke.Verb, error) {
 	req := map[string]string{}
 	if accepts != "" {
 		req["accepts"] = accepts
@@ -127,17 +161,17 @@ func (b *busBackend) Verbs(ctx context.Context, accepts string) ([]invoke.Verb, 
 	var out struct {
 		Verbs []invoke.Verb `json:"verbs"`
 	}
-	err := b.call(ctx, "registry.verbs@v1", req, &out)
+	err := b.Call(ctx, "registry.verbs@v1", req, &out)
 	return out.Verbs, err
 }
 
-func (b *busBackend) Describe(ctx context.Context, app, verb string) (invoke.Description, error) {
+func (b *Backend) Describe(ctx context.Context, app, verb string) (invoke.Description, error) {
 	var d invoke.Description
-	err := b.call(ctx, "registry.describe@v1", map[string]string{"app": app, "verb": verb}, &d)
+	err := b.Call(ctx, "registry.describe@v1", map[string]string{"app": app, "verb": verb}, &d)
 	return d, err
 }
 
-func (b *busBackend) Invoke(ctx context.Context, r invoke.Request) (invoke.Result, error) {
+func (b *Backend) Invoke(ctx context.Context, r invoke.Request) (invoke.Result, error) {
 	var out invoke.Result
 	timeout := b.timeout
 	if r.MayBlock {
@@ -147,8 +181,8 @@ func (b *busBackend) Invoke(ctx context.Context, r invoke.Request) (invoke.Resul
 	return out, err
 }
 
-func (b *busBackend) Watch(ctx context.Context, fn func(invoke.ProvEvent)) error {
-	c, err := b.conn()
+func (b *Backend) Watch(ctx context.Context, fn func(invoke.ProvEvent)) error {
+	c, err := b.Client()
 	if err != nil {
 		return err
 	}
@@ -215,9 +249,9 @@ func normTime(t string) string {
 	return t
 }
 
-func (b *busBackend) Decide(ctx context.Context, id, decision string) error {
+func (b *Backend) Decide(ctx context.Context, id, decision string) error {
 	var out json.RawMessage
-	return b.call(ctx, "approval.decide@v1", map[string]string{"request_id": id, "decision": decision}, &out)
+	return b.Call(ctx, "approval.decide@v1", map[string]string{"request_id": id, "decision": decision}, &out)
 }
 
 // WatchApprovals uses its own connection: the main one's event channel
@@ -225,7 +259,7 @@ func (b *busBackend) Decide(ctx context.Context, id, decision string) error {
 // published by a domain are ignored; only the controller (a session-socket
 // process) is a legitimate source. The bus does not stop a same-user process
 // from publishing the topic, so a prompt is only as trustworthy as that.
-func (b *busBackend) WatchApprovals(ctx context.Context) (<-chan ApprovalRequest, error) {
+func (b *Backend) WatchApprovals(ctx context.Context) (<-chan invoke.ApprovalRequest, error) {
 	c, err := client.Dial(b.socket)
 	if err != nil {
 		return nil, fmt.Errorf("%w (socket %s)", invoke.ErrBusDown, b.socket)
@@ -237,7 +271,7 @@ func (b *busBackend) WatchApprovals(ctx context.Context) (<-chan ApprovalRequest
 		c.Close()
 		return nil, fmt.Errorf("subscribe approval.requested: %w", err)
 	}
-	out := make(chan ApprovalRequest, 16)
+	out := make(chan invoke.ApprovalRequest, 16)
 	go func() {
 		defer close(out)
 		defer c.Close()
@@ -252,7 +286,7 @@ func (b *busBackend) WatchApprovals(ctx context.Context) (<-chan ApprovalRequest
 				if strings.HasPrefix(e.From, "domain:") {
 					continue
 				}
-				var r ApprovalRequest
+				var r invoke.ApprovalRequest
 				if json.Unmarshal(e.Payload, &r) == nil && r.RequestID != "" {
 					select {
 					case out <- r:

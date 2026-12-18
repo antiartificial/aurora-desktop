@@ -26,7 +26,7 @@ type Plumber interface {
 // Plumb asks registry.plumb@v1.
 func (b *busBackend) Plumb(ctx context.Context, req plumb.Request) (plumb.Reply, error) {
 	var rep plumb.Reply
-	err := b.call(ctx, "registry.plumb@v1", req, &rep)
+	err := b.Call(ctx, "registry.plumb@v1", req, &rep)
 	return rep, err
 }
 

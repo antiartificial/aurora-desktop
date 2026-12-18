@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/antiartificial/aurora/contracts/invoke"
-	"github.com/antiartificial/aurora/shell/launcher"
 )
 
 // ResultTool is the one tool that is not a verb: it reports on an earlier call
@@ -95,7 +94,7 @@ func buildTool(v invoke.Verb, d describeReply) Tool {
 		}
 		required = append(required, "output")
 	}
-	for _, s := range launcher.ParseSchema(d.Input) {
+	for _, s := range invoke.ParseSchema(d.Input) {
 		if s.Name == "input" || s.Name == "output" {
 			continue // would shadow the path fields; the manifest cannot rename them
 		}

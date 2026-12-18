@@ -80,7 +80,7 @@ func TestQueryWatchLongPollsFromTheSnapshotCursor(t *testing.T) {
 			}
 		}
 	}()
-	be := DialBackend(sock, 2*time.Second).(*busBackend)
+	be := Dial(sock, 2*time.Second).(*busBackend)
 	defer be.Close()
 	var got []string
 	wctx, wcancel := context.WithCancel(ctx)

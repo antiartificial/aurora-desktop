@@ -112,7 +112,7 @@ func pickOpen(ctx context.Context, env *Env, be invoke.Backend, verbName, app, o
 		return 1
 	}
 	_, err = runVerb(ctx, env, be, in.Path, chosen, runOpts{
-		pick:        func([]ArgSpec) (map[string]string, error) { return supplied, nil },
+		pick:        func([]invoke.ArgSpec) (map[string]string, error) { return supplied, nil },
 		interactive: len(supplied) == 0,
 		output:      output,
 		inTicket:    in.Ticket,

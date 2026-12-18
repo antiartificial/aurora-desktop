@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/antiartificial/aurora/contracts/invoke"
-	"github.com/antiartificial/aurora/shell/launcher"
 )
 
 // Audit topics. Both are published non-ephemeral, so they are in the bus log.
@@ -83,10 +82,10 @@ func (g *Gateway) cachedTools(ctx context.Context) ([]Tool, error) {
 
 type callState struct {
 	id, agent, tool, app, verb, effect, args string
-	approval                                 chan launcher.ApprovalRequest
+	approval                                 chan invoke.ApprovalRequest
 	done                                     chan struct{}
 	final                                    *CallResult
-	req                                      *launcher.ApprovalRequest
+	req                                      *invoke.ApprovalRequest
 }
 
 // CallResult is what a tool call returns. Strings that came from the agent or
@@ -157,7 +156,7 @@ func (g *Gateway) Start(ctx context.Context) error {
 // the controller. App, verb and canonical arguments are checked as guards
 // against mismatched controller events. The id is reporting metadata only; it
 // does not participate in authorization or the controller's approval decision.
-func (g *Gateway) offer(r launcher.ApprovalRequest) {
+func (g *Gateway) offer(r invoke.ApprovalRequest) {
 	if r.GatewayCallID == "" {
 		return
 	}
@@ -321,7 +320,7 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	}
 	argsCanon, _ := json.Marshal(args)
 	cs := &callState{id: id, agent: agent, tool: tool.Name, app: tool.app, verb: tool.verb, effect: tool.effect,
-		args: canonArgs(argsCanon), approval: make(chan launcher.ApprovalRequest, 1), done: make(chan struct{})}
+		args: canonArgs(argsCanon), approval: make(chan invoke.ApprovalRequest, 1), done: make(chan struct{})}
 	// Audit first and fail closed: a call that cannot be recorded is not made.
 	if err := g.audit(TopicCall, map[string]any{
 		"call_id": id, "agent": g.agentField(agent), "tool": tool.Name, "app": tool.app, "verb": tool.verb, "effect": tool.effect,
@@ -387,7 +386,7 @@ func (g *Gateway) callSurface(ctx context.Context, agent string, tool *Tool, id 
 	}
 	argsCanon, _ := json.Marshal(args)
 	cs := &callState{id: id, agent: agent, tool: tool.Name, app: tool.app, verb: tool.verb,
-		effect: tool.effect, args: canonArgs(argsCanon), approval: make(chan launcher.ApprovalRequest, 1), done: make(chan struct{})}
+		effect: tool.effect, args: canonArgs(argsCanon), approval: make(chan invoke.ApprovalRequest, 1), done: make(chan struct{})}
 	if err := g.audit(TopicCall, map[string]any{
 		"call_id": id, "agent": g.agentField(agent), "tool": tool.Name, "app": tool.app,
 		"action": tool.verb, "publisher": tool.publisher, "effect": tool.effect,
@@ -456,7 +455,7 @@ func (g *Gateway) callSystem(ctx context.Context, agent string, tool *Tool, id s
 		return g.refused(id, agent, tool, args, "", "", "controller does not support system queries")
 	}
 	cs := &callState{id: id, agent: agent, tool: tool.Name, verb: tool.verb, effect: tool.effect,
-		args: "{}", approval: make(chan launcher.ApprovalRequest, 1), done: make(chan struct{})}
+		args: "{}", approval: make(chan invoke.ApprovalRequest, 1), done: make(chan struct{})}
 	if err := g.audit(TopicCall, map[string]any{
 		"call_id": id, "agent": g.agentField(agent), "tool": tool.Name, "verb": tool.verb,
 		"effect": tool.effect, "system": true, "args": args, "gated": false,
@@ -480,7 +479,7 @@ func (g *Gateway) callSystem(ctx context.Context, agent string, tool *Tool, id s
 	return r
 }
 
-func awaitingResult(cs *callState, ar launcher.ApprovalRequest) CallResult {
+func awaitingResult(cs *callState, ar invoke.ApprovalRequest) CallResult {
 	ap, _ := json.Marshal(map[string]any{
 		"request_id": clean(ar.RequestID), "timeout_seconds": ar.TimeoutSeconds,
 		// Reported by the controller in its approval.requested event. Not the agent's.

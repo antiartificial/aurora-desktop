@@ -44,7 +44,7 @@ func (e *UIError) Error() string {
 }
 
 func (b *busBackend) UICall(ctx context.Context, service, verb string, req any) (json.RawMessage, string, error) {
-	c, err := b.conn()
+	c, err := b.Client()
 	if err != nil {
 		return nil, "", err
 	}
@@ -52,7 +52,7 @@ func (b *busBackend) UICall(ctx context.Context, service, verb string, req any) 
 	if err != nil {
 		return nil, "", err
 	}
-	ctx, cancel := context.WithTimeout(ctx, b.timeout)
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout())
 	defer cancel()
 	r, err := c.Call(ctx, proto.Envelope{To: service, Verb: verb, Payload: payload})
 	if err != nil {

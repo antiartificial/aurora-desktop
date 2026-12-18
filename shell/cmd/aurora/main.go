@@ -10,7 +10,7 @@ import (
 
 func main() {
 	env := &launcher.Env{
-		Backend: launcher.DialBackend,
+		Backend: launcher.Dial,
 		In:      bufio.NewReader(os.Stdin),
 		Out:     os.Stdout,
 		Err:     os.Stderr,

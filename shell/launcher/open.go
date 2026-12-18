@@ -124,7 +124,7 @@ func deriveOutput(input, verb string, args map[string]any) string {
 }
 
 type runOpts struct {
-	pick        func([]ArgSpec) (map[string]string, error) // which --arg values apply to this verb
+	pick        func([]invoke.ArgSpec) (map[string]string, error) // which --arg values apply to this verb
 	interactive bool
 	output      string // explicit output path, else derived
 	inTicket    string // powerbox ticket for the input, if it was picked
@@ -140,7 +140,7 @@ func runVerb(ctx context.Context, env *Env, be invoke.Backend, input string, v i
 	if err != nil {
 		return "", err
 	}
-	specs := ParseSchema(d.Input)
+	specs := invoke.ParseSchema(d.Input)
 	if len(specs) > 0 && o.interactive {
 		fmt.Fprintf(env.Out, "Arguments for %s:\n", v.Name)
 	}
@@ -282,7 +282,7 @@ func cmdOpen(env *Env, args []string) int {
 		return fail(env, err)
 	}
 	_, err = runVerb(ctx, env, be, file, chosen, runOpts{
-		pick:        func([]ArgSpec) (map[string]string, error) { return supplied, nil },
+		pick:        func([]invoke.ArgSpec) (map[string]string, error) { return supplied, nil },
 		interactive: len(supplied) == 0,
 		output:      *output,
 	})

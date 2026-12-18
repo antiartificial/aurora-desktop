@@ -11,7 +11,7 @@ import (
 	"github.com/antiartificial/aurora/bus/proto"
 	"github.com/antiartificial/aurora/contracts/invoke"
 	"github.com/antiartificial/aurora/contracts/surface"
-	"github.com/antiartificial/aurora/shell/launcher"
+	"github.com/antiartificial/aurora/registry"
 )
 
 // describeReply is registry.describe@v1 including the capability references
@@ -31,7 +31,7 @@ type Controller interface {
 	// Invoke is registry.invoke@v1. mayBlock allows it to wait on an approval.
 	Invoke(ctx context.Context, r invoke.Request) (invoke.Result, error)
 	// WatchApprovals delivers approval.requested events from the controller.
-	WatchApprovals(ctx context.Context) (<-chan launcher.ApprovalRequest, error)
+	WatchApprovals(ctx context.Context) (<-chan invoke.ApprovalRequest, error)
 }
 
 // SystemController is the optional read-only system query surface. Keeping it
@@ -63,26 +63,26 @@ type Auditor interface {
 }
 
 // BusConn is the production Controller and Auditor: busd over its socket,
-// reusing shell/launcher's backend for everything it already does.
+// reusing the registry client for everything it already does.
 type BusConn struct {
 	be      invoke.Backend
-	apr     launcher.Approver
+	apr     invoke.Approver
 	c       *client.Client
 	timeout time.Duration
 }
 
 // Dial connects to busd. timeout bounds each registry call except an invoke
-// that may block on an approval, which the launcher backend extends.
+// that may block on an approval, which the registry backend extends.
 func Dial(socket string, timeout time.Duration) (*BusConn, error) {
 	c, err := client.Dial(socket)
 	if err != nil {
 		return nil, fmt.Errorf("cannot reach busd at %s: %w", socket, err)
 	}
-	be := launcher.DialBackend(socket, timeout)
-	apr, ok := be.(launcher.Approver)
+	be := registry.DialBackend(socket, timeout)
+	apr, ok := be.(invoke.Approver)
 	if !ok {
 		c.Close()
-		return nil, errors.New("launcher backend cannot watch approvals")
+		return nil, errors.New("registry backend cannot watch approvals")
 	}
 	return &BusConn{be: be, apr: apr, c: c, timeout: timeout}, nil
 }
@@ -176,7 +176,7 @@ func (b *BusConn) Act(ctx context.Context, app, publisher, action, input, gatewa
 	return json.RawMessage(r.Payload), nil
 }
 
-func (b *BusConn) WatchApprovals(ctx context.Context) (<-chan launcher.ApprovalRequest, error) {
+func (b *BusConn) WatchApprovals(ctx context.Context) (<-chan invoke.ApprovalRequest, error) {
 	return b.apr.WatchApprovals(ctx)
 }
 

@@ -11,6 +11,7 @@ require (
 	github.com/antiartificial/aurora/contracts/invoke v0.0.0
 	github.com/antiartificial/aurora/contracts/plumb v0.0.0
 	github.com/antiartificial/aurora/controller v0.0.0
+	github.com/antiartificial/aurora/registry v0.0.0
 )
 
 require (
@@ -24,3 +25,5 @@ replace github.com/antiartificial/aurora/controller => ../controller
 replace github.com/antiartificial/aurora/contracts/object => ../contracts/object
 
 replace github.com/antiartificial/aurora/contracts/invoke => ../contracts/invoke
+
+replace github.com/antiartificial/aurora/registry => ../registry

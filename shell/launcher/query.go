@@ -163,13 +163,13 @@ type QueryBackend interface {
 }
 
 func (b *busBackend) callIndex(ctx context.Context, verb string, req, resp any) error {
-	_, err := b.callIndexFrom(ctx, b.timeout, verb, req, resp)
+	_, err := b.callIndexFrom(ctx, b.Timeout(), verb, req, resp)
 	return err
 }
 
 // callIndexFrom also returns the reply's From, which busd stamped.
 func (b *busBackend) callIndexFrom(ctx context.Context, timeout time.Duration, verb string, req, resp any) (string, error) {
-	c, err := b.conn()
+	c, err := b.Client()
 	if err != nil {
 		return "", err
 	}
@@ -223,7 +223,7 @@ func (b *busBackend) QueryWatch(ctx context.Context, name string, snap func(Quer
 	cursor := run.AsOfSeq // the next poll starts exactly after the snapshot: no gap, no repeat
 	for ctx.Err() == nil {
 		var n QueryNext
-		from, err := b.callIndexFrom(ctx, b.timeout+watchHold, "index.next@v1",
+		from, err := b.callIndexFrom(ctx, b.Timeout()+watchHold, "index.next@v1",
 			map[string]any{"name": name, "after": cursor, "wait_ms": watchHold.Milliseconds()}, &n)
 		if err != nil {
 			if ctx.Err() != nil {
