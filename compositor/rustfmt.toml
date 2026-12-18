@@ -4,13 +4,18 @@
 # accident, which has already happened once: a `cargo fmt` meant for four files
 # rewrote 98, mixing formatting noise into other people's uncommitted work.
 #
-# The values are measured, not chosen. Against the 67 files and 22,591 lines of
-# compositor/src at the time of writing:
+# The values are measured, not chosen. Against the 67 files and 23,038 lines of
+# compositor/src at the time of writing, counting changed lines on both sides of
+# the diff:
 #
-#   rustfmt defaults            1712 changed lines  (7.6%)
-#   max_width=100 + Max          875                (3.9%)
-#   max_width=120 + Max          620                (2.7%)
-#   max_width=140 + Max          351                (1.6%)   <- this file
+#   rustfmt defaults           12509 changed lines  (54%)
+#   max_width=100 + Max         8433                (37%)
+#   max_width=120 + Max         5128                (22%)
+#   max_width=140 + Max         3869                (17%)   <- this file
+#
+# Note what those numbers do NOT say: even the best config rewrites a sixth of
+# the crate. This file narrows the blast radius by about 3.2x; it does not make
+# `cargo fmt` safe to run here. Treat running it as damage either way.
 #
 # max_width tracks how the crate is actually written: the 99th percentile line
 # is 144 columns, the 95th is 105. Going wider than ~140 would start UNWRAPPING
@@ -19,8 +24,15 @@
 # use_small_heuristics = "Max" is the big one: the defaults break a function
 # call at 60 columns, and almost nothing here is written that narrow.
 #
-# Re-measure before changing these. The probe is six lines of shell: format the
-# HEAD version of every file with a candidate config and count changed lines.
+# Re-measure before changing these: check out the crate clean, format every file
+# with a candidate config, and count changed lines on both sides of the diff.
+#
+# Pass BOTH --edition 2024 and --style-edition 2024 when you do. --style-edition
+# picks the formatting rules; --edition is what lets rustfmt PARSE the crate, and
+# without it rustfmt dies on the c"..." literal in src/dnd/out.rs. It fails per
+# file and keeps going, so a probe that forgets --edition silently reports the
+# files it could not read as "already clean" -- which is how two passes over this
+# crate each missed src/main.rs and src/shell/mod.rs.
 max_width = 140
 use_small_heuristics = "Max"
 style_edition = "2024"
