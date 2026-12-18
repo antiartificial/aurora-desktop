@@ -38,11 +38,20 @@ pub struct Layout {
     pub panel: Rect,
     /// One pill per item that fits, in order; absolute output coordinates.
     pub items: Vec<Rect>,
+    /// Index of the first item represented by `items` when the dock is scrolled.
+    pub first_item: usize,
+    pub more_before: bool,
+    pub more_after: bool,
+    /// Small compositor-drawn cue reserved at the trailing edge when items overflow.
+    pub scroll_hint: Option<Rect>,
 }
 
 impl Layout {
     pub fn item_at(&self, px: f64, py: f64) -> Option<usize> {
-        self.items.iter().position(|r| r.contains(px, py))
+        self.items
+            .iter()
+            .position(|r| r.contains(px, py))
+            .map(|i| self.first_item + i)
     }
 }
 
@@ -62,32 +71,100 @@ pub fn compute(out_w: i32, out_h: i32, p: &Params, label_widths: &[i32]) -> Layo
     let horizontal = matches!(p.edge, DockEdge::Bottom | DockEdge::Top);
     let widths: Vec<i32> = label_widths.iter().map(|&l| pill_width(p.item_h, l)).collect();
     let n = widths.len() as i32;
-    let (panel, items) = if horizontal {
+    let (panel, items, scroll_hint) = if horizontal {
         let avail = (out_w - 2 * p.gap).max(0);
+        // Keep labels at their measured width and scroll overflow instead of
+        // squeezing every pill until its name becomes unreadable. A single
+        // unusually long item can still ellipsize to the available panel width.
+        let pad = p.pad;
+        let spacing = if widths.len() > 1 { p.spacing } else { 0 };
+        let natural_total: i32 = widths.iter().sum::<i32>() + spacing * (n - 1).max(0);
+        let hint_w = if natural_total + 2 * pad > avail {
+            48.min((avail - 2 * pad).max(0))
+        } else {
+            0
+        };
+        let hint_gap = if hint_w > 0 { spacing } else { 0 };
+        let item_cap = (avail - 2 * pad - hint_w - hint_gap).max(0);
+        let widths: Vec<i32> = widths.into_iter().map(|w| w.min(item_cap)).collect();
+        let item_avail = (avail - hint_w - hint_gap).max(0);
         let mut items = Vec::new();
         let mut x = 0;
         for w in &widths {
-            if 2 * p.pad + x + w > avail {
+            if 2 * pad + x + w > item_avail {
                 break;
             }
             items.push((x, *w));
-            x += w + p.spacing;
+            x += w + spacing;
         }
         let used = items.last().map_or(0, |(x, w)| x + w);
-        let pw = (2 * p.pad + used).min(avail);
-        let ph = p.item_h + 2 * p.pad;
-        let (px, py) = ((out_w - pw) / 2, if p.edge == DockEdge::Bottom { out_h - p.gap - ph } else { p.gap });
-        let rects = items.iter().map(|&(x, w)| Rect { x: px + p.pad + x, y: py + p.pad, w, h: p.item_h }).collect();
-        (Rect { x: px, y: py, w: pw, h: ph }, rects)
+        let pw = (2 * pad + used + hint_gap + hint_w).min(avail);
+        let ph = p.item_h + 2 * pad;
+        let (px, py) = (
+            (out_w - pw) / 2,
+            if p.edge == DockEdge::Bottom {
+                out_h - p.gap - ph
+            } else {
+                p.gap
+            },
+        );
+        let rects = items
+            .iter()
+            .map(|&(x, w)| Rect {
+                x: px + pad + x,
+                y: py + pad,
+                w,
+                h: p.item_h,
+            })
+            .collect();
+        let hint = (hint_w > 0).then_some(Rect {
+            x: px + pad + used + hint_gap,
+            y: py + pad,
+            w: hint_w,
+            h: p.item_h,
+        });
+        (
+            Rect {
+                x: px,
+                y: py,
+                w: pw,
+                h: ph,
+            },
+            rects,
+            hint,
+        )
     } else {
         let w = widths.iter().copied().max().unwrap_or(0);
         let avail = (out_h - 2 * p.gap).max(0);
         let fit = ((avail - 2 * p.pad + p.spacing) / (p.item_h + p.spacing).max(1)).clamp(0, n);
         let ph = (2 * p.pad + fit * p.item_h + (fit - 1).max(0) * p.spacing).min(avail);
         let pw = 2 * p.pad + w;
-        let (px, py) = (if p.edge == DockEdge::Left { p.gap } else { out_w - p.gap - pw }, (out_h - ph) / 2);
-        let rects = (0..fit).map(|i| Rect { x: px + p.pad, y: py + p.pad + i * (p.item_h + p.spacing), w, h: p.item_h }).collect();
-        (Rect { x: px, y: py, w: pw, h: ph }, rects)
+        let (px, py) = (
+            if p.edge == DockEdge::Left {
+                p.gap
+            } else {
+                out_w - p.gap - pw
+            },
+            (out_h - ph) / 2,
+        );
+        let rects = (0..fit)
+            .map(|i| Rect {
+                x: px + p.pad,
+                y: py + p.pad + i * (p.item_h + p.spacing),
+                w,
+                h: p.item_h,
+            })
+            .collect();
+        (
+            Rect {
+                x: px,
+                y: py,
+                w: pw,
+                h: ph,
+            },
+            rects,
+            None,
+        )
     };
     let reserved = match p.edge {
         DockEdge::Bottom => Rect { x: 0, y: out_h - (panel.h + 2 * p.gap), w: out_w, h: panel.h + 2 * p.gap },
@@ -95,7 +172,13 @@ pub fn compute(out_w: i32, out_h: i32, p: &Params, label_widths: &[i32]) -> Layo
         DockEdge::Left => Rect { x: 0, y: 0, w: panel.w + 2 * p.gap, h: out_h },
         DockEdge::Right => Rect { x: out_w - (panel.w + 2 * p.gap), y: 0, w: panel.w + 2 * p.gap, h: out_h },
     };
-    Layout { reserved, panel, items }
+    Layout {
+        reserved,
+        panel,
+        items,
+        scroll_hint,
+        ..Layout::default()
+    }
 }
 
 /// The part of the output windows may use: the output minus the reserved strip.

@@ -123,11 +123,23 @@ impl PointerGrab<Aurora> for ResizeSurfaceGrab {
             }
         };
 
-        let min_width = min_size.w.max(1);
-        let min_height = min_size.h.max(1);
-
-        let max_width = if max_size.w == 0 { i32::MAX } else { max_size.w };
-        let max_height = if max_size.h == 0 { i32::MAX } else { max_size.h };
+        // A client may advertise a one-pixel minimum (or no minimum at all). Keep
+        // compositor-managed windows large enough to grab and read, while still
+        // respecting a smaller client-declared maximum.
+        const SAFE_MIN_W: i32 = 320;
+        const SAFE_MIN_H: i32 = 220;
+        let max_width = if max_size.w == 0 {
+            i32::MAX
+        } else {
+            max_size.w.max(1)
+        };
+        let max_height = if max_size.h == 0 {
+            i32::MAX
+        } else {
+            max_size.h.max(1)
+        };
+        let min_width = min_size.w.max(SAFE_MIN_W).min(max_width);
+        let min_height = min_size.h.max(SAFE_MIN_H).min(max_height);
 
         self.last_window_size = Size::from((
             new_window_width.max(min_width).min(max_width),

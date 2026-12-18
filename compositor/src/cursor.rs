@@ -64,8 +64,8 @@ impl Shape {
         Shape::Resize(side)
     }
 
-    /// The winit icon for this shape. Only the nested backend uses this; on DRM the compositor
-    /// draws its own pointer and wants a bitmap instead, which is not built.
+    /// The winit icon for this shape. The DRM backend rasterizes the same semantic shape into its
+    /// hardware cursor plane instead of asking the host compositor to draw it.
     pub fn icon(self) -> CursorIcon {
         match self {
             Shape::Default => CursorIcon::Default,

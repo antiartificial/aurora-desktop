@@ -71,6 +71,7 @@ impl ImageCopyCaptureHandler for Aurora {
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
         self.pending_frames.push((session.clone(), frame));
+        self.request_winit_redraw();
     }
 
     fn frame_aborted(&mut self, frame: FrameRef) {
@@ -84,6 +85,10 @@ impl ImageCopyCaptureHandler for Aurora {
 }
 
 impl Aurora {
+    pub fn capture_pending(&self) -> bool {
+        !self.pending_frames.is_empty()
+    }
+
     /// Tell every live session the output size changed.
     pub fn update_capture_constraints(&mut self, output: &Output) {
         if let Some(c) = output_constraints(output) {

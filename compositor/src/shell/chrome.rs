@@ -10,6 +10,10 @@ use smithay::{
     },
     utils::{Buffer as BufferCoords, Physical, Size},
 };
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use super::{
     ChromeDraw, Press, Res, SettingsState, Shell,
@@ -40,10 +44,11 @@ fn d(v: f32, s: f64) -> i32 {
 /// ones the controller holds for approval. Anything unrecognised is shown as
 /// received (cleaned) and treated as dangerous: an unknown effect is not a safe one.
 fn effect_tag(effect: &str) -> (String, Tone) {
+    use crate::trusted::socket::effect as e;
     match effect {
-        "read" => ("read".into(), Tone::Plain),
-        "write" => ("write".into(), Tone::Caution),
-        "destructive" | "external" => (format!("!! {effect}"), Tone::Danger),
+        e::READ => (e::READ.into(), Tone::Plain),
+        e::WRITE => (e::WRITE.into(), Tone::Caution),
+        e::DESTRUCTIVE | e::EXTERNAL => (format!("!! {effect}"), Tone::Danger),
         "" => ("effect unknown".into(), Tone::Caution),
         other => (format!("!! {}", display_name(other)), Tone::Danger),
     }
@@ -132,6 +137,18 @@ impl Shell {
         e.push(Entry::item("Settings\u{2026}", Action::OpenSettings));
         e.push(if windows > 0 { Entry::item("Window Switcher", Action::WindowSwitcher).note("Alt+Tab") } else { Entry::item("Window Switcher", Action::WindowSwitcher).disabled("no windows") });
         e.push(self.desktop_entry(windows));
+        e.push(if windows > 0 {
+            Entry::item(
+                "Recover All Window Sizes",
+                Action::RecoverWindows(Vec::new()),
+            )
+        } else {
+            Entry::item(
+                "Recover All Window Sizes",
+                Action::RecoverWindows(Vec::new()),
+            )
+            .disabled("no windows")
+        });
         e.push(Entry::Separator);
         e.push(Entry::Header("Background".into()));
         for (m, key, label) in [(BgMode::Shader, "shader", "Shader"), (BgMode::Image, "image", "Image"), (BgMode::Gradient, "gradient", "Gradient"), (BgMode::Solid, "solid", "Solid colour")] {
@@ -156,6 +173,8 @@ impl Shell {
 
     /// Lay out and show a menu of `e` with its corner at `at` (logical). Every popup goes through here.
     fn open_entries(&mut self, e: Vec<Entry>, at: (f32, f32), out: Out) {
+        self.applications_menu_pending = None;
+        self.applications_menu_redraw_requested = false;
         let mut m = Menu::new(e);
         let s = self.scale as f32;
         let font = self.font.size;
@@ -164,6 +183,43 @@ impl Shell {
         tracing::info!("menu: open ({} entries); ease-out cubic, {} ms", m.entries.len(), super::motion::MENU_MS);
         self.menu = Some(m);
         self.menu_tex = None;
+    }
+
+    /// Show a scrollable chooser for video files under HOME. A supplied directory is
+    /// canonicalized and kept below that root, so symlinked folders cannot escape it.
+    pub fn open_wallpaper_video_picker(&mut self, requested: Option<PathBuf>, out: Out) {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|p| fs::canonicalize(p).ok())
+            .filter(|p| p.is_dir());
+        let Some(home) = home else {
+            let entries = vec![
+                Entry::Header("Video wallpaper".into()),
+                Entry::item("Home folder is unavailable", Action::ChooseWallpaperVideo)
+                    .disabled("Set HOME for this compositor session, then reopen Settings."),
+            ];
+            let at = self.wallpaper_picker_origin(out);
+            return self.open_entries(entries, at, out);
+        };
+
+        let initial = || {
+            [home.join("Downloads"), home.join("Videos"), home.clone()]
+                .into_iter()
+                .find(|p| p.is_dir())
+                .unwrap_or_else(|| home.clone())
+        };
+        let dir = requested
+            .and_then(|p| fs::canonicalize(p).ok())
+            .filter(|p| p.starts_with(&home) && p.is_dir())
+            .unwrap_or_else(initial);
+        let entries = wallpaper_video_entries(&home, &dir);
+        let at = self.wallpaper_picker_origin(out);
+        self.open_entries(entries, at, out);
+    }
+
+    fn wallpaper_picker_origin(&self, out: Out) -> (f32, f32) {
+        let s = self.scale.max(0.01) as f32;
+        (out.0 as f32 / s * 0.5, out.1 as f32 / s * 0.5)
     }
 
     /// Show Desktop, or what undoes it. Named for what the next click does, so the two states never read alike.
@@ -181,8 +237,19 @@ impl Shell {
     /// (one window, or all of an app's), the count in the label so a confirm shows what it will act on.
     pub fn window_entries(&self, ids: &[String]) -> Vec<Entry> {
         let n = ids.len();
-        let close = if n == 1 { "Close".to_string() } else { format!("Close All ({n})") };
-        vec![Entry::item("Bring to Front", Action::RaiseWindows(ids.to_vec())), Entry::item(&close, Action::CloseWindows(ids.to_vec()))]
+        let close = if n == 1 {
+            "Close".to_string()
+        } else {
+            format!("Close All ({n})")
+        };
+        vec![
+            Entry::item("Bring to Front", Action::RaiseWindows(ids.to_vec())),
+            Entry::item(
+                "Restore Size & Position",
+                Action::RecoverWindows(ids.to_vec()),
+            ),
+            Entry::item(&close, Action::CloseWindows(ids.to_vec())),
+        ]
     }
 
     /// A menu on one window or one app of the Deskbar: a header naming it, then its window rows, then Show Desktop.
@@ -194,9 +261,249 @@ impl Shell {
         self.open_entries(e, at, out);
     }
 
+    /// Operator actions for one host observed through a sandbox's network proxy.
+    pub fn open_network_host_menu(
+        &mut self,
+        domain: &str,
+        host: &str,
+        blocked: bool,
+        at: (f32, f32),
+        out: Out,
+    ) {
+        let action = !blocked;
+        let label = if blocked {
+            "Unblock for this app"
+        } else {
+            "Block for this app"
+        };
+        let mut entries = vec![Entry::Header(display_name(host))];
+        entries.push(
+            Entry::item(
+                label,
+                Action::SetNetworkHost {
+                    domain: domain.to_string(),
+                    host: host.to_string(),
+                    blocked: action,
+                },
+            )
+            .note("all windows"),
+        );
+        self.open_entries(entries, at, out);
+    }
+
+    /// The Deskbar's Applications menu. It lists only manifest-backed windowed
+    /// apps, which the controller can launch in their own domains. File actions
+    /// remain in the full launcher, where the person can choose an input file.
+    pub fn open_applications_menu(&mut self, at: (f32, f32), out: Out) {
+        let mut entries = vec![Entry::Header("Applications".into())];
+        let refresh_note = self.app_refresh_summary.as_deref().unwrap_or(
+            "Safe updates/removals apply with no live windows; grant-widening changes need consent",
+        );
+        entries
+            .push(Entry::item("Refresh Aurora apps", Action::RefreshAuroraApps).note(refresh_note));
+        entries.push(Entry::Separator);
+        let terminal_available = resolve_terminal(&self.dock.terminal).is_some();
+        let apps = self.registry.apps.clone();
+        let mut shown = std::collections::HashSet::new();
+
+        let categories = self.registry.categories.clone();
+        for category in categories {
+            let members: Vec<_> = apps
+                .iter()
+                .filter(|app| app.windowed && app.category.as_deref() == Some(category.as_str()))
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            entries.push(Entry::Section(category_label(&category)));
+            for app in members {
+                shown.insert(app.id.clone());
+                entries.push(application_entry(app));
+            }
+        }
+
+        let uncategorized: Vec<_> = apps
+            .iter()
+            .filter(|app| app.windowed && app.category.is_none())
+            .collect();
+        if !uncategorized.is_empty() {
+            if !entries
+                .iter()
+                .all(|entry| matches!(entry, Entry::Header(_)))
+            {
+                entries.push(Entry::Separator);
+            }
+            for app in uncategorized {
+                shown.insert(app.id.clone());
+                entries.push(application_entry(app));
+            }
+        }
+
+        // The XDG desktop-entry catalog belongs to the host session. Keep it visually and
+        // semantically separate from manifest apps above: these commands run with the user's
+        // normal host permissions and are not wrapped in an Aurora domain.
+        let host_apps = super::host_apps::snapshot();
+        let (have_host_apps, host_apps_loading) = match host_apps {
+            super::host_apps::Catalog::Ready(host_apps) => {
+                let have = !host_apps.is_empty();
+                if have {
+                    entries.push(Entry::Separator);
+                    entries.push(Entry::Header(
+                        "Host applications · normal session access".into(),
+                    ));
+                    let mut by_category = std::collections::BTreeMap::<String, Vec<_>>::new();
+                    for app in host_apps {
+                        by_category
+                            .entry(app.category.clone())
+                            .or_default()
+                            .push(app);
+                    }
+                    for (category, members) in by_category {
+                        entries.push(Entry::Section(category));
+                        for app in members {
+                            let mut entry = Entry::item(
+                                &display_text(&app.name, 120),
+                                Action::LaunchHostApp {
+                                    argv: app.argv,
+                                    working_dir: app.working_dir,
+                                    run_in_terminal: app.terminal,
+                                },
+                            );
+                            if app.terminal && !terminal_available {
+                                entry = entry.disabled("no terminal found");
+                            } else if app.terminal {
+                                entry = entry.note("host · terminal");
+                            } else {
+                                entry = entry.note("host");
+                            }
+                            entries.push(entry);
+                        }
+                    }
+                }
+                if !have {
+                    entries.push(Entry::Separator);
+                    entries.push(Entry::Header("Host applications".into()));
+                }
+                entries.push(
+                    Entry::item("Refresh host applications", Action::RefreshHostApps)
+                        .note("rescan"),
+                );
+                (have, false)
+            }
+            super::host_apps::Catalog::Loading => {
+                entries.push(Entry::Separator);
+                entries.push(Entry::Header("Host applications".into()));
+                entries.push(
+                    Entry::item("Scanning installed applications…", Action::CloseSettings)
+                        .disabled("the list will appear when scanning finishes"),
+                );
+                (false, true)
+            }
+            super::host_apps::Catalog::Failed => {
+                entries.push(Entry::Separator);
+                entries.push(Entry::Header("Host applications".into()));
+                entries.push(
+                    Entry::item("Application list unavailable", Action::CloseSettings)
+                        .disabled("catalog scan could not start"),
+                );
+                entries.push(
+                    Entry::item("Retry host application scan", Action::RefreshHostApps)
+                        .note("rescan"),
+                );
+                (false, false)
+            }
+        };
+
+        if shown.is_empty() && !have_host_apps && !host_apps_loading {
+            let note = match self.registry.status {
+                Status::NoBus => "bus unavailable",
+                Status::Pending => "loading app catalog",
+                Status::Failed(_) => "registry unavailable",
+                Status::Ok => "no windowed apps registered",
+            };
+            entries.push(
+                Entry::item("No applications available", Action::OpenLauncher).disabled(note),
+            );
+        }
+
+        entries.push(Entry::Separator);
+        entries.push(Entry::item(
+            "Full application catalog…",
+            Action::OpenLauncher,
+        ));
+        self.open_entries(entries, at, out);
+        if host_apps_loading {
+            self.applications_menu_pending = Some((at, out));
+            self.applications_menu_redraw_requested = false;
+        }
+    }
+
+    /// The host pump calls this while idle; it requests only one redraw when
+    /// the asynchronous catalog result arrives.
+    pub(crate) fn take_host_app_menu_refresh_request(&mut self) -> bool {
+        if self.applications_menu_pending.is_some()
+            && !self.applications_menu_redraw_requested
+            && super::host_apps::discovery_finished()
+        {
+            self.applications_menu_redraw_requested = true;
+            return true;
+        }
+        false
+    }
+
+    /// Replace the loading row when host desktop-entry discovery finishes. The
+    /// compositor frame loop polls this without waiting on filesystem work.
+    pub(crate) fn poll_host_app_menu(&mut self) -> bool {
+        let Some((at, out)) = self.applications_menu_pending else {
+            return false;
+        };
+        if self.menu.is_none() {
+            self.applications_menu_pending = None;
+            self.applications_menu_redraw_requested = false;
+            return false;
+        }
+        if !super::host_apps::discovery_finished() {
+            return false;
+        }
+        self.open_applications_menu(at, out);
+        true
+    }
+
     /// The Deskbar's menu away from any application: Show Desktop alone.
     pub fn open_desktop_menu(&mut self, windows: usize, at: (f32, f32), out: Out) {
         self.open_entries(vec![self.desktop_entry(windows)], at, out);
+    }
+
+    /// Scroll the open popup when the pointer is over it. Coordinates and deltas are logical.
+    pub fn chrome_scroll_menu(&mut self, x: f32, y: f32, delta: f32, accelerate: bool) -> bool {
+        let Some(menu) = self.menu.as_mut() else {
+            return false;
+        };
+        if x < menu.origin.0
+            || x >= menu.origin.0 + menu.size.0
+            || y < menu.origin.1
+            || y >= menu.origin.1 + menu.size.1
+        {
+            return false;
+        }
+        let delta = menu.wheel_delta(delta, accelerate);
+        if menu.scroll_by(delta) {
+            self.menu_tex = None;
+        }
+        true
+    }
+
+    /// Track the pointer for continuous scrolling near the menu's top or bottom edge.
+    pub fn chrome_edge_scroll_menu(&mut self, x: f32, y: f32) -> bool {
+        let Some(menu) = self.menu.as_mut() else {
+            return false;
+        };
+        let inside = x >= menu.origin.0
+            && x < menu.origin.0 + menu.size.0
+            && y >= menu.origin.1
+            && y < menu.origin.1 + menu.size.1;
+        menu.track_edge_scroll(inside.then_some((x - menu.origin.0, y - menu.origin.1)));
+        inside
     }
 
     /// A dock click: the verbs of the app in item `i`, as a menu beside the dock
@@ -406,9 +713,13 @@ impl Shell {
     pub fn chrome_press(&mut self, dp: (f64, f64), out: Out) -> Press {
         let s = self.scale;
         if let Some(r) = self.menu_rect() {
-            let m = self.menu.as_ref().unwrap();
             if r.contains(dp.0, dp.1) {
                 let (x, y) = Self::local(r, dp, s);
+                if self.menu.as_mut().unwrap().toggle_section(x, y) {
+                    self.menu_tex = None;
+                    return Press::Swallow;
+                }
+                let m = self.menu.as_ref().unwrap();
                 return match m.hit(x, y).and_then(|i| m.action_at(i)) {
                     Some(a) => {
                         self.menu = None;
@@ -431,6 +742,10 @@ impl Shell {
                     Some((HotKind::Do(e), row)) => {
                         st.sel = row;
                         Press::Act(Action::Edit(e))
+                    }
+                    Some((HotKind::ChooseWallpaperVideo, row)) => {
+                        st.sel = row;
+                        Press::Act(Action::ChooseWallpaperVideo)
                     }
                     Some((HotKind::Tab(i), _)) => {
                         st.page = i;
@@ -508,7 +823,17 @@ impl Shell {
                 st.sel = None;
             }
             k::KEY_Down if rows > 0 => st.sel = Some(st.sel.map_or(0, |i| (i + 1) % rows)),
-            k::KEY_Up if rows > 0 => st.sel = Some(st.sel.map_or(rows - 1, |i| (i + rows - 1) % rows)),
+            k::KEY_Up if rows > 0 => {
+                st.sel = Some(st.sel.map_or(rows - 1, |i| (i + rows - 1) % rows))
+            }
+            k::KEY_Return | k::KEY_KP_Enter | k::KEY_space => {
+                let row = st.sel.and_then(|i| st.pages.get(st.page)?.rows.get(i));
+                if row.is_some_and(|r| {
+                    matches!(&r.ctl, settings::Control::ChooseWallpaperVideo { .. })
+                }) {
+                    return Some(Action::ChooseWallpaperVideo);
+                }
+            }
             k::KEY_Left | k::KEY_Right => {
                 let row = st.sel.and_then(|i| st.pages.get(st.page)?.rows.get(i));
                 let e = row.and_then(|r| if sym == k::KEY_Left { r.left.clone() } else { r.right.clone() });
@@ -649,6 +974,155 @@ impl Shell {
     }
 }
 
+fn wallpaper_video_entries(home: &Path, dir: &Path) -> Vec<Entry> {
+    const MAX_ENTRIES: usize = 2048;
+    const VIDEO_EXTENSIONS: &[&str] = &[
+        "avi", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "ogv", "ts", "webm", "wmv",
+    ];
+
+    let mut entries = vec![Entry::Header("Choose video wallpaper".into())];
+    let location = dir
+        .strip_prefix(home)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("Home / {p}"))
+        .unwrap_or_else(|| "Home".into());
+    entries.push(Entry::Section(location));
+    if dir != home {
+        if let Some(parent) = dir.parent().filter(|p| p.starts_with(home)) {
+            entries.push(
+                Entry::item(
+                    "← Parent folder",
+                    Action::BrowseWallpaperVideo(parent.into()),
+                )
+                .note("Go up one folder"),
+            );
+        }
+    }
+
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(err) => {
+            entries.push(
+                Entry::item("Cannot read this folder", Action::ChooseWallpaperVideo)
+                    .disabled(&err.to_string()),
+            );
+            return entries;
+        }
+    };
+    let mut folders = Vec::<(String, PathBuf)>::new();
+    let mut videos = Vec::<(String, PathBuf)>::new();
+    let mut truncated = false;
+    for (index, result) in read.enumerate() {
+        if index >= MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let Ok(entry) = result else { continue };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        // Skip symlinks, including symlinked directories and files. The chooser intentionally
+        // stays within the user's home tree and never follows an alias outside it.
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if kind.is_dir() {
+            // `dir` was canonicalized and `file_type` did not follow symlinks, so this direct
+            // child stays under HOME without another filesystem round-trip for every row.
+            if path.to_str().is_some() {
+                folders.push((name, path));
+            }
+        } else if kind.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        {
+            if path.to_str().is_some() {
+                videos.push((name, path));
+            }
+        }
+    }
+    let sort = |items: &mut Vec<(String, PathBuf)>| {
+        items.sort_by(|a, b| {
+            a.0.to_lowercase()
+                .cmp(&b.0.to_lowercase())
+                .then(a.0.cmp(&b.0))
+        });
+    };
+    sort(&mut folders);
+    sort(&mut videos);
+
+    let have_folders = !folders.is_empty();
+    for (name, path) in folders {
+        entries.push(
+            Entry::item(&format!("{name}  ›"), Action::BrowseWallpaperVideo(path)).note("Folder"),
+        );
+    }
+    if !videos.is_empty() {
+        entries.push(Entry::Separator);
+        for (name, path) in videos {
+            entries.push(Entry::item(&name, Action::UseWallpaperVideo(path)).note("Video"));
+        }
+    } else {
+        if have_folders {
+            entries.push(Entry::Separator);
+        }
+        entries.push(
+            Entry::item(
+                "No supported video files in this folder",
+                Action::ChooseWallpaperVideo,
+            )
+            .disabled("Try another folder. Supported formats depend on ffmpeg."),
+        );
+    }
+    if truncated {
+        entries.push(Entry::Separator);
+        entries.push(
+            Entry::item("Folder list shortened", Action::ChooseWallpaperVideo)
+                .disabled("Showing the first 2,048 directory entries."),
+        );
+    }
+    entries
+}
+
+fn application_entry(app: &super::apps::AppEntry) -> Entry {
+    if !app.launchable {
+        return Entry::item(&app.name, Action::NewWindow(app.id.clone())).disabled(
+            if app.problem.is_empty() {
+                "cannot launch"
+            } else {
+                &app.problem
+            },
+        );
+    }
+    Entry::item(&app.name, Action::NewWindow(app.id.clone())).note("Open app")
+}
+
+fn category_label(category: &str) -> String {
+    category
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,6 +1144,57 @@ mod tests {
     }
 
     #[test]
+    fn deskbar_host_menu_offers_the_matching_app_wide_policy_action() {
+        let mut s = Shell::new();
+        s.open_network_host_menu(
+            "win-atlas",
+            "tracker.example",
+            false,
+            (10.0, 10.0),
+            (800, 600),
+        );
+        let Entry::Item {
+            label,
+            action,
+            note,
+            ..
+        } = &s.menu.as_ref().unwrap().entries[1]
+        else {
+            panic!("missing block action")
+        };
+        assert_eq!(label, "Block for this app");
+        assert_eq!(note.as_deref(), Some("all windows"));
+        assert_eq!(
+            action,
+            &Action::SetNetworkHost {
+                domain: "win-atlas".into(),
+                host: "tracker.example".into(),
+                blocked: true
+            }
+        );
+
+        s.open_network_host_menu(
+            "win-atlas",
+            "tracker.example",
+            true,
+            (10.0, 10.0),
+            (800, 600),
+        );
+        let Entry::Item { label, action, .. } = &s.menu.as_ref().unwrap().entries[1] else {
+            panic!("missing unblock action")
+        };
+        assert_eq!(label, "Unblock for this app");
+        assert_eq!(
+            action,
+            &Action::SetNetworkHost {
+                domain: "win-atlas".into(),
+                host: "tracker.example".into(),
+                blocked: false
+            }
+        );
+    }
+
+    #[test]
     fn an_app_without_verbs_gets_one_disabled_row_with_the_reason_from_the_registry_status() {
         for (st, why) in [(Status::Ok, "this app declares no verbs"), (Status::Pending, "asking the registry..."), (Status::NoBus, "no registry (no --bus-socket)"), (Status::Failed("x".into()), "registry unreachable")] {
             let r = rows(&shell(st, vec![], None).verb_entries("a.b", "Ab"));
@@ -679,10 +1204,19 @@ mod tests {
 
     #[test]
     fn each_effect_class_is_tagged_and_unknown_or_missing_ones_are_never_plain() {
-        assert_eq!(effect_tag("read"), ("read".into(), Tone::Plain));
-        assert_eq!(effect_tag("write"), ("write".into(), Tone::Caution));
-        assert_eq!(effect_tag("destructive"), ("!! destructive".into(), Tone::Danger));
-        assert_eq!(effect_tag("external"), ("!! external".into(), Tone::Danger));
+        use crate::trusted::socket::effect as e;
+        assert_eq!(effect_tag(e::READ), ("read".into(), Tone::Plain));
+        assert_eq!(effect_tag(e::WRITE), ("write".into(), Tone::Caution));
+        assert_eq!(
+            effect_tag(e::DESTRUCTIVE),
+            ("!! destructive".into(), Tone::Danger)
+        );
+        assert_eq!(
+            effect_tag(e::EXTERNAL),
+            ("!! external".into(), Tone::Danger)
+        );
+        assert!(!e::gated(e::READ) && !e::gated(e::WRITE));
+        assert!(e::gated(e::DESTRUCTIVE) && e::gated(e::EXTERNAL) && e::gated(""));
         assert_eq!(effect_tag("").1, Tone::Caution);
         assert_eq!(effect_tag("nuke\u{1b}").1, Tone::Danger);
         let d = |n: &str, e: &str| VerbEntry { app: "a.b".into(), name: n.into(), effect: e.into(), summary: "S".into() };

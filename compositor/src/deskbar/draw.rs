@@ -39,24 +39,34 @@ const TILE: f32 = 26.0;
 /// Hosts listed under an open application before "+N more". The row of refusals sorts first.
 const MAX_NET_ROWS: usize = 4;
 
-/// What a row is, for hit-testing and for hover. `Win` and `App` are the clickable ones.
+/// What a row is, for hit-testing and for hover. The header opens Applications; `Win` and `App`
+/// operate on running windows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Header,
     App(String),
     Win(String),
+    NetHost {
+        domain: String,
+        host: String,
+        blocked: bool,
+    },
     Info,
 }
 
 impl Kind {
     pub fn clickable(&self) -> bool {
-        matches!(self, Kind::App(_) | Kind::Win(_))
+        matches!(
+            self,
+            Kind::Header | Kind::App(_) | Kind::Win(_) | Kind::NetHost { .. }
+        )
     }
     fn tag(&self) -> &'static str {
         match self {
             Kind::Header => "header",
             Kind::App(_) => "app",
             Kind::Win(_) => "win",
+            Kind::NetHost { .. } => "net-host",
             Kind::Info => "info",
         }
     }
@@ -149,7 +159,20 @@ fn rows(v: &View, st: &Style) -> Vec<Row> {
                 let mut hs: Vec<_> = n.hosts.iter().collect();
                 hs.sort_by_key(|h| (h.verdict != Verdict::Refused, Reverse(h.count), h.host.clone()));
                 for h in hs.iter().take(MAX_NET_ROWS) {
-                    out.push(Row { kind: Kind::Info, h: SUB_H, e, body: Body::Net { host: safe(&h.host), verdict: h.verdict, count: h.count } });
+                    out.push(Row {
+                        kind: Kind::NetHost {
+                            domain: name.to_string(),
+                            host: h.host.clone(),
+                            blocked: h.profile_blocked,
+                        },
+                        h: SUB_H,
+                        e,
+                        body: Body::Net {
+                            host: safe(&h.host),
+                            verdict: h.verdict,
+                            count: h.count,
+                        },
+                    });
                 }
                 if hs.len() > MAX_NET_ROWS {
                     out.push(Row { kind: Kind::Info, h: SUB_H, e, body: Body::Note { text: format!("+{} more hosts", hs.len() - MAX_NET_ROWS), tone: Tone::Dim } });
@@ -253,8 +276,6 @@ pub fn build(v: &View, st: &Style, t: &mut TextSystem) -> Raster {
     let pad_x = 12.0;
     let mut placed: Vec<Placed> = vec![];
     let mut y = PAD;
-    let apps = v.groups.len();
-    let wins: usize = v.groups.iter().map(|g| g.wins.len()).sum();
     for r in &list {
         let h = r.h * r.e;
         let (top, bot) = (d(y), d(y + h));
@@ -268,13 +289,9 @@ pub fn build(v: &View, st: &Style, t: &mut TextSystem) -> Raster {
         let mut meta_text = String::new();
         match &r.body {
             Body::Header => {
-                // With nothing running, say so in words. "0 apps - 0 windows" is accurate and reads
-                // like a failed lookup; the box is answering a question, so it should answer it.
-                label = if apps == 0 {
-                    "No windows open".to_string()
-                } else {
-                    format!("{} \u{b7} {}", model::plural(apps, "app", "apps"), model::plural(wins, "window", "windows"))
-                };
+                // The fixed header is also the Applications menu button. Running apps and windows
+                // remain visible as rows below; the right-hand figures retain system status.
+                label = "Applications ▾".to_string();
                 t.draw(&mut c, pad_x, mid(y, h, &mb), &label, &bold, text, st.scale);
                 let sys = if st.cfg.system { model::system_text(&v.sys).join(" \u{b7} ") } else { String::new() };
                 if !sys.is_empty() {
@@ -575,16 +592,42 @@ mod tests {
         let mut t = TextSystem::new("", "");
         let dom = Dom::In { name: "d1".into() };
         let g = vec![grp("b", "Boxed", dom, &[("2", "w", false)])];
-        let mut net = Net { up: true, ..Default::default() };
-        net.domains.insert("d1".into(), model::DomainNet { hosts: vec![
-            model::NetHost { host: "busy.example".into(), verdict: Verdict::Allowed, count: 500 },
-            model::NetHost { host: "evil.example".into(), verdict: Verdict::Refused, count: 0 },
-        ] });
+        let mut net = Net {
+            up: true,
+            ..Default::default()
+        };
+        net.domains.insert(
+            "d1".into(),
+            model::DomainNet {
+                hosts: vec![
+                    model::NetHost {
+                        host: "busy.example".into(),
+                        verdict: Verdict::Allowed,
+                        count: 500,
+                        profile_blocked: false,
+                    },
+                    model::NetHost {
+                        host: "evil.example".into(),
+                        verdict: Verdict::Refused,
+                        count: 0,
+                        profile_blocked: false,
+                    },
+                ],
+            },
+        );
         let figs = HashMap::new();
         let v = View { groups: &g, expand: &[1.0], figures: &figs, net: &net, net_watching: true, sys: SysFigures::default(), hover: None };
         let r = build(&v, &st(&cfg, 900.0), &mut t);
-        let nets: Vec<(&str, &str)> = r.rows.iter().filter(|r| r.kind.tag() == "info" && !r.meta.is_empty()).map(|r| (r.text.as_str(), r.meta.as_str())).collect();
-        assert_eq!(nets, [("evil.example", "refused"), ("busy.example", "allowed 500")]);
+        let nets: Vec<(&str, &str)> = r
+            .rows
+            .iter()
+            .filter(|r| matches!(&r.kind, Kind::NetHost { .. }))
+            .map(|r| (r.text.as_str(), r.meta.as_str()))
+            .collect();
+        assert_eq!(
+            nets,
+            [("evil.example", "refused"), ("busy.example", "allowed 500")]
+        );
         let app = r.rows.iter().find(|r| r.kind.tag() == "app").unwrap();
         assert_eq!(app.meta, "in a domain / net 2 hosts \u{b7} 1 refused");
     }
@@ -662,7 +705,10 @@ mod header_fit_tests {
         let v = View { groups: &g, expand: &[0.0], figures: &figs, net: &net, net_watching: false, sys, hover: None };
         let meta = build(&v, &st(&cfg, 900.0), &mut t).rows[0].meta.clone();
 
-        let label = "4 apps \u{b7} 8 windows";
+        // Measure the label the header actually draws. The old app-count label made this
+        // assertion reserve more space than the Applications menu button and reported a false
+        // overlap even though the clipped figures fit beside the visible label.
+        let label = "Applications \u{25be}";
         let bold = FontSpec::new(14.0).bold();
         let small = FontSpec::new(14.0 - 2.0);
         let lw = t.string_width(label, &bold, 1.0);

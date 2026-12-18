@@ -1,4 +1,8 @@
-use std::{ffi::OsString, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    sync::Arc,
+};
 
 use smithay::{
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
@@ -7,7 +11,7 @@ use smithay::{
         calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, generic::Generic},
         wayland_server::{
             Display, DisplayHandle,
-            backend::{ClientData, ClientId, DisconnectReason},
+            backend::{ClientData, ClientId, DisconnectReason, GlobalId, ObjectId},
             protocol::wl_surface::WlSurface,
         },
     },
@@ -94,6 +98,20 @@ pub struct Aurora {
     /// The Deskbar (decision 0021).
     pub deskbar: crate::deskbar::Deskbar,
     pub fx: crate::fx::Fx,
+    /// Client-declared panel effect data, keyed by its owning toplevel surface.
+    pub atlas_panel_effects: HashMap<ObjectId, crate::atlas_panel_fx::PanelEffectState>,
+    /// Surfaces that already own an effect resource, including before first state submission.
+    pub atlas_panel_effect_owners: HashSet<ObjectId>,
+    /// Bound Atlas effect resources and the last policy sent to each client object.
+    pub atlas_panel_effect_resources: HashMap<
+        ObjectId,
+        (
+            crate::atlas_panel_fx::AuroraAtlasPanelV1,
+            crate::atlas_panel_fx::PolicyMessage,
+        ),
+    >,
+    /// The Atlas panel effect protocol global.
+    pub atlas_panel_effect_global: GlobalId,
     pub shell: crate::shell::Shell,
     /// Title-bar input and window placement state (see `windeco`).
     pub deco: crate::windeco::DecoInput,
@@ -109,6 +127,9 @@ pub struct Aurora {
     pub stats: Option<crate::stats::Stats>,
     /// Frames rendered so far (the headless timer and the winit redraw both count).
     pub frame: u64,
+    /// The nested winit backend consumes this on its host-pump timer. State changes from Wayland
+    /// commits, input, bus feeds and captures request a frame without forcing idle rendering.
+    pub redraw_requested: bool,
     /// `--test-input frame N` callers: their reply is held until frame `.1` has been rendered.
     pub frame_waiters: Vec<(std::os::unix::net::UnixStream, u64)>,
     /// `--state-file PATH`: window placement memory (see `persist`).
@@ -144,6 +165,7 @@ impl Aurora {
         let image_capture_source_state = ImageCaptureSourceState::new();
         let output_capture_source_state = OutputCaptureSourceState::new::<Self>(&dh);
         let image_copy_capture_state = ImageCopyCaptureState::new::<Self>(&dh);
+        let atlas_panel_effect_global = crate::atlas_panel_fx::create_global(&dh);
 
         // Data device is responsible for clipboard and drag-and-drop
         let data_device_state = DataDeviceState::new::<Self>(&dh);
@@ -227,6 +249,10 @@ impl Aurora {
             indicator: Default::default(),
             deskbar: Default::default(),
             fx: crate::fx::Fx::new(None),
+            atlas_panel_effects: HashMap::new(),
+            atlas_panel_effect_owners: HashSet::new(),
+            atlas_panel_effect_resources: HashMap::new(),
+            atlas_panel_effect_global,
             shell: crate::shell::Shell::new(),
             deco: Default::default(),
             applied_input: None,
@@ -235,12 +261,24 @@ impl Aurora {
             chrome_keys: Default::default(),
             stats: None,
             frame: 0,
+            redraw_requested: true,
             frame_waiters: vec![],
             persist: None,
         }
     }
 
-    fn init_wayland_listener(display: Display<Aurora>, event_loop: &mut EventLoop<Self>) -> OsString {
+    pub fn request_winit_redraw(&mut self) {
+        self.redraw_requested = true;
+    }
+
+    pub fn take_winit_redraw_request(&mut self) -> bool {
+        std::mem::take(&mut self.redraw_requested)
+    }
+
+    fn init_wayland_listener(
+        display: Display<Aurora>,
+        event_loop: &mut EventLoop<Self>,
+    ) -> OsString {
         // Creates a new listening socket, automatically choosing the next available `wayland` socket name.
         let listening_socket = ListeningSocketSource::new_auto().unwrap();
 
@@ -279,8 +317,9 @@ impl Aurora {
                 Generic::new(display, Interest::READ, Mode::Level),
                 |_, display, state| {
                     // Safety: we don't drop the display
-                    unsafe {
-                        display.get_mut().dispatch_clients(state).unwrap();
+                    let dispatched = unsafe { display.get_mut().dispatch_clients(state).unwrap() };
+                    if dispatched > 0 {
+                        state.request_winit_redraw();
                     }
                     Ok(PostAction::Continue)
                 },

@@ -82,6 +82,22 @@ pub struct Glint {
     pub radius: f32,
     pub speed: f32,
 }
+/// Policy for opt-in, client-requested panel effects. This does not enable an effect by itself:
+/// the client must provide an effect region, and the compositor clips that request to the owner
+/// window before any GPU work is scheduled.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct AtlasPanelFx {
+    /// Disabled by default; old themes and opaque clients keep the existing path.
+    pub enabled: bool,
+    /// Maximum width and height of one effect region, as a fraction of its owner window.
+    pub max_region_fraction: f32,
+    /// A budget for future client-driven animation frames. The compositor does not create a
+    /// timer from this value; the client remains responsible for requesting frames.
+    pub max_fps: u8,
+    /// Maximum shader contribution, reserved for the Atlas panel material.
+    pub strength: f32,
+}
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Layout { Grid, Flip }
@@ -95,7 +111,13 @@ pub struct SwitcherParams {
 }
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum BgMode { Shader, Image, Gradient, Solid }
+pub enum BgMode {
+    Shader,
+    Image,
+    Gradient,
+    Solid,
+    Video,
+}
 /// The desktop surface behind every window. `shader`: the `background` shader
 /// (time-animated); `image`: `image` file, scaled to cover and centred;
 /// `gradient`: vertical Oklab gradient top to bottom; `solid`: `top` only.
@@ -105,6 +127,10 @@ pub enum BgMode { Shader, Image, Gradient, Solid }
 pub struct Background {
     pub mode: BgMode,
     pub image: String,
+    /// Optional video wallpaper path, used only by `mode = "video"`.
+    pub video: String,
+    /// Playback speed for video wallpapers (0.1–1x).
+    pub video_speed: f32,
     pub top: [f32; 3],
     pub bottom: [f32; 3],
     pub accent: [f32; 3],
@@ -167,6 +193,8 @@ pub struct Input {
     /// libinput's pointer acceleration, -1 (slowest) to 1 (fastest). 0 is the device default.
     pub pointer_speed: f64,
     pub left_handed: bool,
+    /// Accelerate long, rapid wheel bursts when scrolling compositor menus.
+    pub menu_scroll_acceleration: bool,
 }
 /// The output. `scale` overrides the host's scale factor (nested) or the
 /// backend's default; 0 means "follow the host". Written by the settings panel.
@@ -304,6 +332,7 @@ pub struct Theme {
     pub output: OutputCfg,
     pub motion: Motion,
     pub glint: Glint,
+    pub atlas_panel_fx: AtlasPanelFx,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -323,7 +352,16 @@ pub struct Motion {
 
 impl Default for Background {
     fn default() -> Self {
-        Background { mode: BgMode::Shader, image: String::new(), top: [0.27, -0.015, -0.085], bottom: [0.15, 0.025, -0.045], accent: [0.62, 0.11, -0.10], speed: 1.0 }
+        Background {
+            mode: BgMode::Shader,
+            image: String::new(),
+            video: String::new(),
+            video_speed: 0.25,
+            top: [0.27, -0.015, -0.085],
+            bottom: [0.15, 0.025, -0.045],
+            accent: [0.62, 0.11, -0.10],
+            speed: 1.0,
+        }
     }
 }
 impl Default for Desktop { fn default() -> Self { Desktop { clock: true, hostname: true, clock_oklab: [0.97, 0.0, 0.0] } } }
@@ -349,6 +387,7 @@ impl Default for Input {
             natural_scroll: false,
             pointer_speed: 0.0,
             left_handed: false,
+            menu_scroll_acceleration: true,
         }
     }
 }
@@ -366,6 +405,16 @@ impl Default for Glass {
 impl Default for Glint {
     fn default() -> Self {
         Glint { enabled: true, colour: [0.68, 0.12, -0.12], strength: 0.12, radius: 104.0, speed: 1.2 }
+    }
+}
+impl Default for AtlasPanelFx {
+    fn default() -> Self {
+        AtlasPanelFx {
+            enabled: false,
+            max_region_fraction: 0.40,
+            max_fps: 24,
+            strength: 0.08,
+        }
     }
 }
 
@@ -388,14 +437,50 @@ impl Theme {
     pub fn parse(text: &str) -> Result<Theme, String> {
         let mut t: Theme = toml::from_str(text).map_err(|e| e.to_string())?;
         let g = &mut t.glass;
-        for v in [g.blur_radius, g.corner_radius, g.tint.strength, g.edge.width, g.edge.strength, t.switcher.backdrop_dim, t.switcher.flip_angle_deg, g.chrome.tint.strength, g.chrome.luminance_max, g.chrome.blur_radius, t.glint.strength, t.glint.radius, t.glint.speed]
-            .into_iter().chain(g.tint.oklab).chain(g.edge.oklab).chain(t.switcher.accent).chain(g.chrome.tint.oklab)
+        for v in [
+            g.blur_radius,
+            g.corner_radius,
+            g.tint.strength,
+            g.edge.width,
+            g.edge.strength,
+            t.switcher.backdrop_dim,
+            t.switcher.flip_angle_deg,
+            g.chrome.tint.strength,
+            g.chrome.luminance_max,
+            g.chrome.blur_radius,
+            t.glint.strength,
+            t.glint.radius,
+            t.glint.speed,
+            t.atlas_panel_fx.max_region_fraction,
+            t.atlas_panel_fx.strength,
+        ]
+        .into_iter()
+        .chain(g.tint.oklab)
+        .chain(g.edge.oklab)
+        .chain(t.switcher.accent)
+        .chain(g.chrome.tint.oklab)
         {
             if !v.is_finite() { return Err("non-finite number in theme".into()); }
         }
         let (b, d, f) = (&mut t.background, &mut t.dock, &mut t.font);
-        for v in [b.speed, d.item_height, d.gap, d.padding, d.spacing, d.hover_strength, f.size]
-            .into_iter().chain(b.top).chain(b.bottom).chain(b.accent).chain(d.hover_oklab).chain(d.text_oklab).chain(t.desktop.clock_oklab).chain(t.glint.colour)
+        for v in [
+            b.speed,
+            b.video_speed,
+            d.item_height,
+            d.gap,
+            d.padding,
+            d.spacing,
+            d.hover_strength,
+            f.size,
+        ]
+        .into_iter()
+        .chain(b.top)
+        .chain(b.bottom)
+        .chain(b.accent)
+        .chain(d.hover_oklab)
+        .chain(d.text_oklab)
+        .chain(t.desktop.clock_oklab)
+        .chain(t.glint.colour)
         {
             if !v.is_finite() { return Err("non-finite number in theme".into()); }
         }
@@ -426,6 +511,7 @@ impl Theme {
         if !t.output.scale.is_finite() { return Err("non-finite output scale".into()); }
         t.output.scale = if t.output.scale <= 0.0 { 0.0 } else { t.output.scale.clamp(0.5, 8.0) };
         b.speed = b.speed.clamp(0.0, 20.0);
+        b.video_speed = b.video_speed.clamp(0.1, 1.0);
         d.item_height = d.item_height.clamp(16.0, 128.0);
         d.gap = d.gap.clamp(0.0, 64.0);
         d.padding = d.padding.clamp(0.0, 32.0);
@@ -435,6 +521,10 @@ impl Theme {
         t.glint.strength = t.glint.strength.clamp(0.0, 0.24);
         t.glint.radius = t.glint.radius.clamp(24.0, 256.0);
         t.glint.speed = t.glint.speed.clamp(0.0, 4.0);
+        t.atlas_panel_fx.max_region_fraction =
+            t.atlas_panel_fx.max_region_fraction.clamp(0.05, 0.45);
+        t.atlas_panel_fx.max_fps = t.atlas_panel_fx.max_fps.clamp(1, 30);
+        t.atlas_panel_fx.strength = t.atlas_panel_fx.strength.clamp(0.0, 0.12);
         t.input.repeat_delay = t.input.repeat_delay.clamp(1, 5000);
         t.input.repeat_rate = t.input.repeat_rate.clamp(0, 200);
         let g = &mut t.glass;

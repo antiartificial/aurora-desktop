@@ -31,6 +31,8 @@ use crate::Aurora;
 /// display text (it comes from an app's verb, args and paths).
 #[derive(Debug, Clone)]
 pub struct Request {
+    /// `approval` is an app invoke; the other kinds are trusted catalog reviews.
+    pub kind: String,
     pub request_id: String,
     pub app: String,
     /// The requester's CLAIM of the domain's display name. Not verified.
@@ -42,6 +44,13 @@ pub struct Request {
     pub verb: String,
     pub effect: String,
     pub grants: Vec<String>,
+    /// Exact permission changes; shown only for catalog reviews.
+    pub changes: Vec<String>,
+    pub change_labels: Vec<String>,
+    pub change_page: usize,
+    pub change_pages: usize,
+    /// Exact SHA-256 of the candidate manifest shown for catalog review.
+    pub manifest_digest: String,
     pub args: String,
     /// SHA-256 of the EXACT request line, hex. Signed into the reply so a verified answer says
     /// which request it answered, not merely which id. The controller recomputes this from the
@@ -170,6 +179,7 @@ impl Aurora {
             ptr.motion(self, None, &smithay::input::pointer::MotionEvent { location: loc, serial: SERIAL_COUNTER.next_serial(), time: InputTime::now() });
             ptr.frame(self);
         }
+        self.request_winit_redraw();
         id
     }
 
@@ -182,6 +192,7 @@ impl Aurora {
             let saved = self.trusted.saved_focus.take().filter(|s| s.is_alive());
             self.seat.get_keyboard().unwrap().set_focus(self, saved, SERIAL_COUNTER.next_serial());
         }
+        self.request_winit_redraw();
     }
 
     /// The requester hung up: drop its overlay without a reply.
@@ -192,16 +203,25 @@ impl Aurora {
                 let saved = self.trusted.saved_focus.take().filter(|s| s.is_alive());
                 self.seat.get_keyboard().unwrap().set_focus(self, saved, SERIAL_COUNTER.next_serial());
             }
+            self.request_winit_redraw();
         }
     }
 
     /// Per-frame housekeeping: undecided requests past their deadline are denied.
-    pub fn trusted_tick(&mut self) {
+    pub fn trusted_tick(&mut self) -> bool {
         let now = Instant::now();
-        let expired: Vec<u64> = self.trusted.queue.iter().filter(|p| p.deadline <= now).map(|p| p.id).collect();
+        let expired: Vec<u64> = self
+            .trusted
+            .queue
+            .iter()
+            .filter(|p| p.deadline <= now)
+            .map(|p| p.id)
+            .collect();
+        let changed = !expired.is_empty();
         for id in expired {
             self.trusted_finish(id, false, "", "timeout");
         }
+        changed
     }
 
     /// The one entry point for keyboard events, real or injected. With an

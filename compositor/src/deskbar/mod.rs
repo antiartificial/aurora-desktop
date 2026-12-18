@@ -23,6 +23,8 @@ pub mod sample;
 
 use std::{
     collections::{HashMap, HashSet},
+    process::{Command, Stdio},
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
     time::{Duration, Instant},
 };
 
@@ -71,6 +73,15 @@ pub struct Deskbar {
     /// The rows of the last raster, relative to the box.
     placed: Vec<Placed>,
     key: String,
+    net_action_tx: Option<Sender<NetActionResult>>,
+    net_action_rx: Option<Receiver<NetActionResult>>,
+}
+
+struct NetActionResult {
+    domain: String,
+    host: String,
+    blocked: bool,
+    ok: bool,
 }
 
 /// A window as the Deskbar sees it, before grouping.
@@ -84,6 +95,101 @@ struct Seen {
 }
 
 impl Aurora {
+    pub fn set_network_host_block(&mut self, domain: String, host: String, blocked: bool) {
+        if self.deskbar.net_action_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.deskbar.net_action_tx = Some(tx);
+            self.deskbar.net_action_rx = Some(rx);
+        }
+        let tx = self.deskbar.net_action_tx.as_ref().unwrap().clone();
+        let failed_tx = tx.clone();
+        let failed_notice = (domain.clone(), host.clone(), blocked);
+        let (d, h, action) = (
+            domain.clone(),
+            host.clone(),
+            if blocked { "block" } else { "unblock" },
+        );
+        let bin = std::env::var_os("AURORA_DOMAIN_BIN").unwrap_or_else(|| "domain".into());
+        let worker = std::thread::Builder::new()
+            .name("deskbar-net-policy".into())
+            .spawn(move || {
+                let result = Command::new(bin)
+                    .args(["net-profile", &d, action, &h])
+                    .stdin(Stdio::null())
+                    .output();
+                let ok = match result {
+                    Ok(out) if out.status.success() => {
+                        tracing::info!(
+                            "deskbar network policy: {}",
+                            String::from_utf8_lossy(&out.stdout).trim()
+                        );
+                        true
+                    }
+                    Ok(out) => {
+                        tracing::warn!(
+                            "deskbar network policy failed: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                        false
+                    }
+                    Err(e) => {
+                        tracing::error!("deskbar network policy helper unavailable: {e}");
+                        false
+                    }
+                };
+                let _ = tx.send(NetActionResult {
+                    domain,
+                    host,
+                    blocked,
+                    ok,
+                });
+            });
+        if let Err(e) = worker {
+            tracing::error!("deskbar network policy helper could not start: {e}");
+            let (domain, host, blocked) = failed_notice;
+            let _ = failed_tx.send(NetActionResult {
+                domain,
+                host,
+                blocked,
+                ok: false,
+            });
+        }
+    }
+
+    fn take_network_action_notices(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let Some(rx) = self.deskbar.net_action_rx.as_ref() else {
+            return notes;
+        };
+        loop {
+            let result = match rx.try_recv() {
+                Ok(r) => r,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            };
+            if result.ok {
+                if let Some(domain) = self.deskbar.net.domains.get_mut(&result.domain) {
+                    for host in &mut domain.hosts {
+                        if host.host == result.host {
+                            host.profile_blocked = result.blocked;
+                        }
+                    }
+                }
+                notes.push(format!(
+                    "{} {} for this app",
+                    if result.blocked {
+                        "Blocked"
+                    } else {
+                        "Unblocked"
+                    },
+                    result.host
+                ));
+            } else {
+                notes.push("Network profile change failed; see compositor log for details".into());
+            }
+        }
+        notes
+    }
+
     fn deskbar_seen(&mut self) -> (Vec<Seen>, bool) {
         self.shell.hidden.retain(|(w, _)| w.alive());
         let hidden: Vec<Window> = self.shell.hidden.iter().map(|(w, _)| w.clone()).collect();
@@ -137,6 +243,9 @@ impl Aurora {
     /// Per frame, before the scene is composed: decide whether the box is shown and, if what it would
     /// say changed, rasterise it. The upload and the placement are `Shell::prepare_deskbar`'s.
     pub fn deskbar_frame(&mut self) {
+        for note in self.take_network_action_notices() {
+            self.shell.set_status(note);
+        }
         let cfg = self.fx.theme.deskbar.clone();
         let on = cfg.enabled && !self.shell.legacy_scene;
         let (seen, fullscreen) = if on { self.deskbar_seen() } else { (vec![], false) };
@@ -258,13 +367,17 @@ impl Aurora {
     }
 
     /// After a frame: read the cgroup and /proc figures once a second, while the box is shown.
-    pub fn deskbar_tick(&mut self) {
+    pub fn deskbar_tick(&mut self) -> bool {
         if !self.deskbar.shown {
             self.deskbar.last_sample = None;
-            return;
+            return false;
         }
-        if self.deskbar.last_sample.is_some_and(|t| t.elapsed() < SAMPLE_EVERY) {
-            return;
+        if self
+            .deskbar
+            .last_sample
+            .is_some_and(|t| t.elapsed() < SAMPLE_EVERY)
+        {
+            return false;
         }
         let now = Instant::now();
         self.deskbar.last_sample = Some(now);
@@ -282,6 +395,7 @@ impl Aurora {
         // Volume does not come from the machine's files; it comes from whatever the registry's
         // poll last heard back from system.audio@v1.
         self.deskbar.sys.audio = self.shell.registry.audio;
+        true
     }
 
     fn deskbar_row_at(&self, dp: (f64, f64)) -> Option<(Rect, Option<Kind>)> {
@@ -309,6 +423,12 @@ impl Aurora {
             return true;
         }
         match hit {
+            Some(Kind::Header) => {
+                let s = self.shell.scale;
+                let at = ((dp.0 / s) as f32, (dp.1 / s) as f32);
+                let p = self.output_physical();
+                self.shell.open_applications_menu(at, (p.w, p.h));
+            }
             Some(Kind::App(key)) => {
                 let open = !self.deskbar.expanded.remove(&key);
                 if open {
@@ -338,6 +458,14 @@ impl Aurora {
             Some(Kind::App(key)) => {
                 let Some((label, ids)) = self.deskbar.members.get(&key).cloned() else { return };
                 self.shell.open_window_menu(&label, ids, at, out);
+            }
+            Some(Kind::NetHost {
+                domain,
+                host,
+                blocked,
+            }) => {
+                self.shell
+                    .open_network_host_menu(&domain, &host, blocked, at, out);
             }
             _ => {
                 let n = self.space.elements().count() + self.shell.hidden.len();
@@ -381,6 +509,10 @@ impl Aurora {
             if let Some(i) = self.shell.hidden.iter().position(|(h, _)| *h == w) {
                 let (w, at) = self.shell.hidden.remove(i);
                 self.space.map_element(w.clone(), at, false);
+                // A user can restore one app directly from the Deskbar while
+                // the rest stay hidden. It must become visible immediately.
+                self.fx.desktop_hidden = false;
+                self.fx.desktop_transition = None;
             }
             self.space.raise_element(&w, true);
             last = Some(w);

@@ -215,42 +215,231 @@ pub fn panel(p: &Pending, queued: usize, secs_left: u64, out_w: usize, t: &mut T
     let r = &p.req;
     // label, value, colour, elide, bold
     let mut rows: Vec<(String, String, [u8; 4], Elide, bool)> = Vec::new();
-    rows.push(("App".into(), r.app.clone(), TEXT, Elide::Head, false));
+    let catalog_update = r.kind == "manifest_update";
+    let app_install = r.kind == "app_install";
+    let catalog_review = catalog_update || app_install;
     let v = &r.verification;
     let verified = v.verdict == Verdict::Verified;
-    if v.bus_attested {
-        rows.push(("Domain".into(), r.domain.clone(), TEXT, Elide::Head, false));
-        rows.push(("".into(), "BUS-ATTESTED: this request came from inside it.".into(), ATTESTED, Elide::Head, true));
-        rows.push(("".into(), "busd stamped the sender; verb and grants text are the controller's.".into(), DIM, Elide::Head, false));
-        if let Some(m) = &v.mismatch {
-            rows.push(("Claimed".into(), format!("{m} by the controller (REJECTED)"), WARN, Elide::Head, false));
+    if catalog_review {
+        rows.push(("App".into(), r.app.clone(), TEXT, Elide::Head, false));
+        rows.push((
+            "Scope".into(),
+            if r.change_pages > 1 {
+                let action = if app_install {
+                    "installing the app"
+                } else {
+                    "applying the update"
+                };
+                format!(
+                    "Review part {} of {} before {action}",
+                    r.change_page, r.change_pages
+                )
+            } else {
+                if app_install {
+                    "Review the app and its declared permissions before installation".into()
+                } else {
+                    "Apply these declared app permission changes".into()
+                }
+            },
+            WARN,
+            Elide::Head,
+            true,
+        ));
+        for (line_no, line) in wrap(t, &r.manifest_digest, &body, scale, value_w, 8)
+            .into_iter()
+            .enumerate()
+        {
+            rows.push((
+                if line_no == 0 {
+                    "Manifest SHA-256".into()
+                } else {
+                    String::new()
+                },
+                line,
+                DIM,
+                Elide::Head,
+                false,
+            ));
         }
-    } else if verified {
-        rows.push(("Domain".into(), r.domain.clone(), TEXT, Elide::Head, false));
-        rows.push(("".into(), format!("VERIFIED: {}", v.detail), VERIFIED, Elide::Head, true));
-        rows.push(("".into(), "CONTROLLER'S CLAIM: nothing from inside it confirms this request.".into(), CLAIM, Elide::Head, true));
+        for (i, change) in r.changes.iter().enumerate() {
+            let label = r
+                .change_labels
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("Change {}", i + 1));
+            for (line_no, line) in wrap(t, change, &body, scale, value_w, 8)
+                .into_iter()
+                .enumerate()
+            {
+                rows.push((
+                    if line_no == 0 {
+                        label.clone()
+                    } else {
+                        String::new()
+                    },
+                    line,
+                    TEXT,
+                    Elide::Head,
+                    false,
+                ));
+            }
+        }
+        rows.push((
+            "Applies".into(),
+            if app_install {
+                "Adds this app to the session catalog; does not launch it".into()
+            } else {
+                "Only to this update; does not launch the app".into()
+            },
+            DIM,
+            Elide::Head,
+            false,
+        ));
     } else {
-        rows.push(("Domain".into(), format!("CLAIMED \"{}\" (NOT VERIFIED)", r.domain), WARN, Elide::Head, false));
-        rows.push(("".into(), format!("busd: {}", v.detail), WARN, Elide::Head, false));
+        rows.push(("App".into(), r.app.clone(), TEXT, Elide::Head, false));
+        // Drop requests are powerbox grants: spell out the scope and lifetime in
+        // the trusted compositor UI so the operator can decide without decoding
+        // the controller's internal `drop` verb. Derive this only from the grant
+        // records that the controller will mount, never from app supplied args.
+        let drop_grants = r.verb == "drop"
+            && !r.grants.is_empty()
+            && r.grants.iter().all(|g| g.contains("(powerbox)"));
+        if drop_grants {
+            let writable = r.grants.iter().any(|g| g.starts_with("rw "));
+            let scope = if writable {
+                "read and write"
+            } else {
+                "read only"
+            };
+            rows.push((
+                "Access".into(),
+                format!("Temporarily grants {scope} access to the listed host path(s)."),
+                WARN,
+                Elide::Head,
+                true,
+            ));
+            rows.push((
+                "Lifetime".into(),
+                "Mounted for this window; release in Atlas or it ends when the window closes."
+                    .into(),
+                DIM,
+                Elide::Head,
+                false,
+            ));
+        }
+        if v.bus_attested {
+            rows.push(("Domain".into(), r.domain.clone(), TEXT, Elide::Head, false));
+            rows.push((
+                "".into(),
+                "BUS-ATTESTED: this request came from inside it.".into(),
+                ATTESTED,
+                Elide::Head,
+                true,
+            ));
+            rows.push((
+                "".into(),
+                "busd stamped the sender; verb and grants text are the controller's.".into(),
+                DIM,
+                Elide::Head,
+                false,
+            ));
+            if let Some(m) = &v.mismatch {
+                rows.push((
+                    "Claimed".into(),
+                    format!("{m} by the controller (REJECTED)"),
+                    WARN,
+                    Elide::Head,
+                    false,
+                ));
+            }
+        } else if verified {
+            rows.push(("Domain".into(), r.domain.clone(), TEXT, Elide::Head, false));
+            rows.push((
+                "".into(),
+                format!("VERIFIED: {}", v.detail),
+                VERIFIED,
+                Elide::Head,
+                true,
+            ));
+            rows.push((
+                "".into(),
+                "CONTROLLER'S CLAIM: nothing from inside it confirms this request.".into(),
+                CLAIM,
+                Elide::Head,
+                true,
+            ));
+        } else {
+            rows.push((
+                "Domain".into(),
+                format!("CLAIMED \"{}\" (NOT VERIFIED)", r.domain),
+                WARN,
+                Elide::Head,
+                false,
+            ));
+            rows.push((
+                "".into(),
+                format!("busd: {}", v.detail),
+                WARN,
+                Elide::Head,
+                false,
+            ));
+        }
+        if !r.domain_identity.is_empty() {
+            rows.push((
+                "Ident".into(),
+                r.domain_identity.clone(),
+                DIM,
+                Elide::Tail,
+                false,
+            ));
+        }
+        rows.push(("Verb".into(), r.verb.clone(), TEXT, Elide::Head, false));
+        rows.push((
+            "Effect".into(),
+            r.effect.to_uppercase(),
+            WARN,
+            Elide::Head,
+            false,
+        ));
+        if r.grants.is_empty() {
+            rows.push(("Grants".into(), "(none)".into(), DIM, Elide::Head, false));
+        }
+        for (i, g) in r.grants.iter().take(4).enumerate() {
+            rows.push((
+                if i == 0 { "Grants" } else { "" }.into(),
+                g.clone(),
+                TEXT,
+                Elide::Middle,
+                false,
+            ));
+        }
+        if r.grants.len() > 4 {
+            rows.push((
+                String::new(),
+                format!("(+{} more grants not shown)", r.grants.len() - 4),
+                WARN,
+                Elide::Head,
+                false,
+            ));
+        }
+        for (i, l) in wrap(t, &r.args, &body, scale, value_w, 3)
+            .into_iter()
+            .enumerate()
+        {
+            rows.push((
+                if i == 0 { "Args" } else { "" }.into(),
+                l,
+                TEXT,
+                Elide::Head,
+                false,
+            ));
+        }
     }
-    if !r.domain_identity.is_empty() {
-        rows.push(("Ident".into(), r.domain_identity.clone(), DIM, Elide::Tail, false));
-    }
-    rows.push(("Verb".into(), r.verb.clone(), TEXT, Elide::Head, false));
-    rows.push(("Effect".into(), r.effect.to_uppercase(), WARN, Elide::Head, false));
-    if r.grants.is_empty() {
-        rows.push(("Grants".into(), "(none)".into(), DIM, Elide::Head, false));
-    }
-    for (i, g) in r.grants.iter().take(4).enumerate() {
-        rows.push((if i == 0 { "Grants" } else { "" }.into(), g.clone(), TEXT, Elide::Middle, false));
-    }
-    if r.grants.len() > 4 {
-        rows.push((String::new(), format!("(+{} more grants not shown)", r.grants.len() - 4), WARN, Elide::Head, false));
-    }
-    for (i, l) in wrap(t, &r.args, &body, scale, value_w, 3).into_iter().enumerate() {
-        rows.push((if i == 0 { "Args" } else { "" }.into(), l, TEXT, Elide::Head, false));
-    }
-    let banner = if verified && v.mismatch.is_none() { 0 } else { BANNER_H + 8 };
+    let banner = if catalog_review || (verified && v.mismatch.is_none()) {
+        0
+    } else {
+        BANNER_H + 8
+    };
     let h = banner + 32 + 8 + 16 + 14 + rows.len() * ROW_H + 14 + 32 + 10 + 16 + 30;
     let mut c = Canvas::new(d(w), d(h), PANEL);
     let (b, ew, eh) = (d(6), d(w), d(h));
@@ -259,12 +448,39 @@ pub fn panel(p: &Pending, queued: usize, secs_left: u64, out_w: usize, t: &mut T
     c.rect(0, 0, b, eh, BORDER);
     c.rect(ew - b, 0, b, eh, BORDER);
     let mut y = 16;
-    t.draw(&mut c, 20.0, y as f32, "APPROVAL REQUIRED", &head, BORDER, scale);
+    t.draw(
+        &mut c,
+        20.0,
+        y as f32,
+        if app_install {
+            "INSTALL APP"
+        } else if catalog_update {
+            "REVIEW APP UPDATE"
+        } else {
+            "APPROVAL REQUIRED"
+        },
+        &head,
+        BORDER,
+        scale,
+    );
     y += 32 + 6;
-    let note = fit(t, "Drawn by the compositor itself, not by an app.", &body, scale, text_w, Elide::Head);
+    let note = fit(
+        t,
+        if app_install {
+            "Trusted first-install review of this app's requested access."
+        } else if catalog_update {
+            "Trusted review of the session's app catalog."
+        } else {
+            "Drawn by the compositor itself, not by an app."
+        },
+        &body,
+        scale,
+        text_w,
+        Elide::Head,
+    );
     t.draw(&mut c, 20.0, y as f32, &note, &body, DIM, scale);
     y += ROW_H + 14 - 2;
-    if !verified || v.mismatch.is_some() {
+    if !catalog_review && (!verified || v.mismatch.is_some()) {
         let (band, msg) = match (&v.mismatch, v.verdict) {
             (Some(_), _) => (MISMATCH, "DOMAIN MISMATCH: the controller named another domain. Showing the bus's.".to_string()),
             (_, Verdict::Unknown) => (BANNER, "UNVERIFIED DOMAIN: busd could not be asked. The name is a claim.".to_string()),
@@ -283,8 +499,23 @@ pub fn panel(p: &Pending, queued: usize, secs_left: u64, out_w: usize, t: &mut T
         y += ROW_H;
     }
     y += 14;
-    let x = t.draw(&mut c, 20.0, y as f32, "[A] Allow", &button, OK, scale);
-    t.draw(&mut c, x + 40.0, y as f32, "[D] / [Esc] Deny", &button, WARN, scale);
+    let allow_label = if app_install {
+        "[A] Install app"
+    } else if catalog_update {
+        "[A] Apply update"
+    } else {
+        "[A] Allow"
+    };
+    let x = t.draw(&mut c, 20.0, y as f32, allow_label, &button, OK, scale);
+    t.draw(
+        &mut c,
+        x + 40.0,
+        y as f32,
+        "[D] / [Esc] Deny",
+        &button,
+        WARN,
+        scale,
+    );
     y += 32 + 10;
     let more = if queued > 1 { format!("  ({} more waiting)", queued - 1) } else { String::new() };
     t.draw(&mut c, 20.0, y as f32, &format!("Denies in {secs_left}s if nobody decides.{more}"), &body, DIM, scale);
@@ -336,6 +567,11 @@ pub fn draw_overlay(
 mod elide_tests {
     use super::*;
     use crate::text::TextSystem;
+    use crate::trusted::Request;
+    use std::{
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
 
     /// The widest a grant's value ever gets: `panel` clamps `w` to 800 and gives the
     /// value column `w - 104`.
@@ -343,6 +579,52 @@ mod elide_tests {
 
     fn grant(mode: &str, path: &str) -> String {
         format!("{mode} {path} (powerbox)")
+    }
+
+    fn powerbox_panel(grants: Vec<String>) -> Canvas {
+        let mut text = TextSystem::new("", "");
+        let request = Request {
+            kind: "approval".into(),
+            request_id: "test".into(),
+            app: "Atlas".into(),
+            domain: "win-atlas-test".into(),
+            domain_identity: "domain:win-atlas-test:test".into(),
+            verification: crate::trusted::verify::Verification::unchecked(),
+            verb: "drop".into(),
+            effect: crate::trusted::socket::effect::EXTERNAL.into(),
+            grants,
+            changes: vec![],
+            change_labels: vec![],
+            change_page: 0,
+            change_pages: 0,
+            manifest_digest: String::new(),
+            args: "{}".into(),
+            request_sha256: String::new(),
+        };
+        let pending = Pending {
+            id: 1,
+            req: request,
+            deadline: Instant::now() + Duration::from_secs(30),
+            armed: Instant::now(),
+            out: UnixStream::pair().unwrap().0,
+        };
+        panel(&pending, 1, 30, 1280, &mut text, 1.0)
+    }
+
+    #[test]
+    fn powerbox_prompt_explains_scope_and_lifetime_from_mounted_grants() {
+        let ro = powerbox_panel(vec![grant("ro", "/home/user/Documents")]);
+        assert!(ro.h > 250);
+        let rw = powerbox_panel(vec![grant("rw", "/home/user/notes.txt")]);
+        assert_eq!(rw.w, ro.w);
+        assert!(rw.h > ro.h - 1);
+    }
+
+    #[test]
+    fn non_powerbox_approval_does_not_claim_drop_lifetime() {
+        let ordinary = powerbox_panel(vec!["rw /home/user/notes.txt (manifest)".into()]);
+        let powerbox = powerbox_panel(vec![grant("rw", "/home/user/notes.txt")]);
+        assert!(powerbox.h > ordinary.h);
     }
 
     #[test]

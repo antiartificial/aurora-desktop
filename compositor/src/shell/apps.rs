@@ -155,11 +155,15 @@ impl Registry {
     }
 
     /// Collect a finished ask and start the next one when due. Cheap; call per frame.
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
         if let Some(rx) = &self.rx {
             if let Some(arx) = &self.audio_rx {
                 if let Ok(a) = arx.try_recv() {
-                    self.audio = a;
+                    if self.audio != a {
+                        self.audio = a;
+                        changed = true;
+                    }
                     self.audio_rx = None;
                 }
             }
@@ -177,15 +181,32 @@ impl Registry {
                         self.verbs = verbs;
                         self.status = status;
                         self.generation += 1;
+                        changed = true;
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => self.rx = None,
+                Err(mpsc::TryRecvError::Empty) => return changed,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.rx = None;
+                    // A worker that disappears without a result must not leave the dock in its
+                    // initial loading state forever. The normal poll interval will retry, while
+                    // the user gets an honest unavailable status in the meantime.
+                    let reason = "app catalog discovery stopped before replying".to_string();
+                    if self.status != Status::Failed(reason.clone()) {
+                        tracing::warn!("dock: {reason}");
+                        self.status = Status::Failed(reason);
+                        self.generation += 1;
+                        changed = true;
+                    }
+                }
             }
         }
-        let Some(sock) = self.sock.clone() else { return };
-        if self.last.is_some_and(|t| t.elapsed() < REFRESH) && !self.refresh_now.swap(false, Ordering::Relaxed) {
-            return;
+        let Some(sock) = self.sock.clone() else {
+            return changed;
+        };
+        if self.last.is_some_and(|t| t.elapsed() < REFRESH)
+            && !self.refresh_now.swap(false, Ordering::Relaxed)
+        {
+            return changed;
         }
         self.last = Some(Instant::now());
         let (tx, rx) = mpsc::channel();
@@ -197,17 +218,30 @@ impl Registry {
             // one. It is a figure that changes when a person moves a slider, so five seconds
             // late is visible -- but a thread of its own, dialling the bus on its own clock,
             // would be a second moving part for a number in a status line.
-            let audio = call_to(&sock, "registry", "system.audio@v1", Some(json!({}))).ok().and_then(|v| parse_audio(&v));
-            let r = call_to(&sock, "registry", "registry.apps@v1", Some(json!({}))).and_then(|v| Ok((parse(&v)?, parse_categories(&v)))).map(|(apps, categories)| {
-                let verbs = call_to(&sock, "registry", "registry.verbs@v1", Some(json!({}))).and_then(|v| parse_verbs(&v));
-                if let Err(e) = &verbs {
-                    tracing::warn!("dock: registry.verbs@v1 failed ({e}); verb effects are unknown");
-                }
-                (apps, categories, verbs.ok())
-            });
+            let audio = call_to(&sock, "registry", "system.audio@v1", Some(json!({})))
+                .ok()
+                .and_then(|v| parse_audio(&v));
+            let r = call_to(&sock, "registry", "registry.apps@v1", Some(json!({})))
+                .and_then(|v| Ok((parse(&v)?, parse_categories(&v))))
+                .map(|(apps, categories)| {
+                    let verbs = call_to(&sock, "registry", "registry.verbs@v1", Some(json!({})))
+                        .and_then(|v| parse_verbs(&v));
+                    if let Err(e) = &verbs {
+                        tracing::warn!(
+                            "dock: registry.verbs@v1 failed ({e}); verb effects are unknown"
+                        );
+                    }
+                    (apps, categories, verbs.ok())
+                });
+            if let Err(e) = &r {
+                tracing::warn!("dock: registry.apps@v1 poll failed: {e}");
+            } else if let Ok((apps, _, _)) = &r {
+                tracing::debug!("dock: registry poll completed with {} apps", apps.len());
+            }
             let _ = atx.send(audio);
             let _ = tx.send(r);
         });
+        changed
     }
 }
 

@@ -30,6 +30,7 @@ impl CompositorHandler for Aurora {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.request_winit_redraw();
         on_commit_buffer_handler::<Self>(surface);
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();

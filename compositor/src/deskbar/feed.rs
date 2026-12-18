@@ -36,6 +36,7 @@ pub fn spawn(handle: &LoopHandle<'static, Aurora>, sock: PathBuf) {
         if let channel::Event::Msg(n) = ev {
             tracing::info!("deskbar: bus snapshot up={} domains={}", n.up, n.domains.len());
             state.deskbar.net = n;
+            state.request_winit_redraw();
         }
     });
     let _ = std::thread::Builder::new().name("deskbar-bus".into()).spawn(move || run(sock, tx));

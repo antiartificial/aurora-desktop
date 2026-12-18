@@ -2,6 +2,7 @@
 
 mod handlers;
 
+mod atlas_panel_fx;
 mod capture;
 mod cursor;
 mod clipboard;
@@ -35,6 +36,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // parse_args before anything opens a socket: the DRM checks below must be
     // able to fail without having started a wayland display.
     let args = parse_args();
+    // This private marker tells host-app children whether DISPLAY belongs to Aurora or
+    // to the outer desktop. Never trust a value inherited from the parent session.
+    unsafe { std::env::remove_var("AURORA_NESTED_X11_DISPLAY") };
     // The probe reads connectors and exits. It takes no seat and opens no socket, which is the
     // point: it can run from inside a desktop session, where --drm cannot.
     if let Some(card) = &args.probe_drm {
@@ -210,14 +214,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // than the host compositor
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
 
-    println!("aurora-compositor: socket {}", state.socket_name.to_string_lossy());
-
-    // Publish the socket name where the controller looks for it, so a domain granted
-    // device:wayland gets the real socket bind-mounted in.
+    // Publish the socket path where the controller looks for it, so a domain granted
+    // device:wayland gets the real socket bind-mounted in. THIS FILE IS THE ANSWER to
+    // "where is Aurora's Wayland socket": the compositor is its only writer, and
+    // everything that needs the socket -- the controller, the demos, the test harness --
+    // waits for this file and reads it. Nothing parses a log line for it.
     //
     // The controller reads AURORA_WAYLAND, else $XDG_RUNTIME_DIR/aurora/display
-    // (adapter/linux/internal/dom.WaylandSocket). Until now only `aurora-up` wrote that
-    // file, so anything that started the compositor another way -- `make desktop` does,
+    // (adapter/linux/internal/dom.WaylandSocket). `aurora-up` used to write that file as
+    // well, so anything that started the compositor another way -- `make desktop` does,
     // because winit needs the HOST's XDG_RUNTIME_DIR to open a window -- left it absent.
     // Every dock launch then succeeded, the app ran, found no socket, mapped no window,
     // and the only symptom was a window that never appeared.
@@ -225,15 +230,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The socket name is chosen here, at runtime, by new_auto(). So this is the one place
     // that can state it without a launcher having to remember to, which is what made the
     // same mistake twice: the approval keys had it too (see the Makefile's comment).
-    if let Some(p) = &args.display_file {
+    // `--display-file` is therefore NOT optional: it defaults to
+    // $XDG_RUNTIME_DIR/aurora/display, so there is no way to start a compositor that
+    // publishes nothing. Forgetting the flag can now only put the file in the wrong
+    // runtime dir, which is a visible failure, not a silent one.
+    {
         // The ABSOLUTE path, not the bare socket name. The first version of this wrote the
-        // name, which is what `aurora-up` writes -- and that only works because aurora-up's
-        // compositor and controller share one XDG_RUNTIME_DIR. Here they deliberately do
-        // not: the compositor needs the HOST's so winit can open a window, while the
-        // controller runs under $RUN/xdg. The controller resolved "wayland-1" against its
-        // own runtime dir, looked for $RUN/xdg/wayland-1, and found nothing -- the same
-        // silent no-window failure, one layer in. A bare socket name means nothing between
-        // two processes that disagree about where runtime files live.
+        // name, which is what `aurora-up` used to write -- and that only works because
+        // aurora-up's compositor and controller share one XDG_RUNTIME_DIR. Under `make
+        // desktop` they deliberately do not: the compositor needs the HOST's so winit can
+        // open a window, while the controller runs under $RUN/xdg. The controller resolved
+        // "wayland-1" against its own runtime dir, looked for $RUN/xdg/wayland-1, and found
+        // nothing -- the same silent no-window failure, one layer in. A bare socket name
+        // means nothing between two processes that disagree about where runtime files live.
+        let p = &args.display_file;
         let abs = std::env::var_os("XDG_RUNTIME_DIR")
             .map(|d| std::path::PathBuf::from(d).join(&state.socket_name))
             .unwrap_or_else(|| std::path::PathBuf::from(&state.socket_name));
@@ -246,10 +256,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Kept for a human reading a log, and for that only: nothing parses this line any
+    // more. The display file above is the machine-readable answer.
+    println!(
+        "aurora-compositor: socket {}",
+        state.socket_name.to_string_lossy()
+    );
+
     if args.xwayland {
         match state.start_xwayland(event_loop.handle()) {
-            Ok(n) => println!("aurora-compositor: xwayland DISPLAY=:{n}"),
-            Err(e) => eprintln!("aurora-compositor: WARNING: --xwayland: cannot start Xwayland ({e}); X11 clients will not run"),
+            Ok(n) => {
+                unsafe { std::env::set_var("AURORA_NESTED_X11_DISPLAY", format!(":{n}")) };
+                println!("aurora-compositor: xwayland DISPLAY=:{n}");
+            }
+            Err(e) => eprintln!(
+                "aurora-compositor: WARNING: --xwayland: cannot start Xwayland ({e}); X11 clients will not run"
+            ),
         }
     }
 
@@ -257,6 +279,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn a test client, that will run under Aurora
     spawn_client();
 
+    // The nested backend polls host events on its own calloop timer. Let the
+    // loop sleep until a real source is ready instead of adding a second 60 Hz
+    // wakeup on top of that timer.
     event_loop.run(None, &mut state, move |state| {
         // Replies must not wait for a redraw: with the host window hidden or
         // occluded no Redraw arrives, and a client would block in its first
@@ -358,7 +383,10 @@ struct Args {
     xwayland: bool,
     /// `--state-file PATH`: remember where windows were and put them back after a restart.
     state_file: Option<std::path::PathBuf>,
-    display_file: Option<std::path::PathBuf>,
+    /// `--display-file PATH`: where to publish the compositor's Wayland socket.
+    /// Never optional -- it defaults to `default_display_file()`, because every
+    /// launcher that could forget it has already forgotten it once.
+    display_file: std::path::PathBuf,
     /// `--no-host-clipboard`: do not bridge copy/paste to the host.
     no_host_clipboard: bool,
     /// `--host-clipboard-display NAME`: bridge to this host socket instead of `WAYLAND_DISPLAY` (test affordance: a second Aurora can stand in for the host).
@@ -383,6 +411,20 @@ fn default_trusted_socket() -> std::path::PathBuf {
     dir.join("aurora-trusted.sock")
 }
 
+/// Where the socket path is published when `--display-file` is not given.
+///
+/// There is no "not given" case any more, which is the point: see the long note
+/// at the write site. A launcher that forgets the flag now publishes to the
+/// runtime dir the controller looks in by default, which is right whenever the
+/// two share one XDG_RUNTIME_DIR -- and when they deliberately do not (`make
+/// desktop`), the flag says so.
+fn default_display_file() -> std::path::PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/tmp".into());
+    dir.join("aurora").join("display")
+}
+
 fn default_drop_socket() -> Option<std::path::PathBuf> {
     if let Some(s) = std::env::var_os("AURORA_DROP_SOCK").filter(|v| !v.is_empty()) {
         return Some(s.into());
@@ -395,9 +437,36 @@ fn parse_args() -> Args {
     let mut args = Args {
         probe_drm: None,
         extra_outputs: vec![],
-        headless: None, drm: None, quit_after: None, dump_frame: None, command: None, trusted_socket: None, trusted_uids: None, bus_socket: std::env::var_os("AURORA_BUS_SOCK").filter(|v| !v.is_empty()).map(Into::into),
-        deny_cgroups: vec![], test_input: None, dump_overlay: None, surface_header: vec![], theme: None,
-        legacy_scene: false, freeze_time: false, scale: None, aurora_bin: None, atlas_bin: None, inventory_bin: None, frame_stats: None, xwayland: false, state_file: None, display_file: None, no_host_clipboard: false, host_clipboard_display: None, no_host_dnd: false, host_dnd_display: None, drop_socket: None,
+        headless: None,
+        drm: None,
+        quit_after: None,
+        dump_frame: None,
+        command: None,
+        trusted_socket: None,
+        trusted_uids: None,
+        bus_socket: std::env::var_os("AURORA_BUS_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(Into::into),
+        deny_cgroups: vec![],
+        test_input: None,
+        dump_overlay: None,
+        surface_header: vec![],
+        theme: None,
+        legacy_scene: false,
+        freeze_time: false,
+        scale: None,
+        aurora_bin: None,
+        atlas_bin: None,
+        inventory_bin: None,
+        frame_stats: None,
+        xwayland: false,
+        state_file: None,
+        display_file: default_display_file(),
+        no_host_clipboard: false,
+        host_clipboard_display: None,
+        no_host_dnd: false,
+        host_dnd_display: None,
+        drop_socket: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -430,7 +499,12 @@ fn parse_args() -> Args {
             "--atlas" => args.atlas_bin = it.next(),
             "--launcher-app" => args.inventory_bin = it.next(),
             "--state-file" => args.state_file = it.next().map(Into::into),
-            "--display-file" => args.display_file = it.next().map(Into::into),
+            "--display-file" => {
+                args.display_file = it
+                    .next()
+                    .map(Into::into)
+                    .expect("--display-file wants a path");
+            }
             "--frame-stats" => args.frame_stats = it.next().map(Into::into),
             "--drm" => args.drm = Some(None),
             s if s.starts_with("--drm=") => args.drm = Some(Some(s["--drm=".len()..].into())),

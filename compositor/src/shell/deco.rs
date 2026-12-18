@@ -268,8 +268,12 @@ impl Shell {
     }
 
     /// The windows to decorate this frame, in `Space` order (`None` for one that is not).
-    pub fn set_decos(&mut self, specs: Vec<Option<DecoSpec>>) {
-        let ms = self.deco.ease_ms;
+    pub fn set_decos(&mut self, specs: Vec<Option<DecoSpec>>, mode: crate::fx::theme::MotionMode) {
+        let ms = if mode == crate::fx::theme::MotionMode::Off {
+            0
+        } else {
+            self.deco.ease_ms
+        };
         let mut live: Vec<String> = vec![];
         let mut states = Vec::with_capacity(specs.len());
         for s in specs {
@@ -295,7 +299,9 @@ impl Shell {
 
     /// Whether any bar is mid-transition (the frame needs redrawing even if nothing else changed).
     pub fn deco_animating(&self) -> bool {
-        self.decos.states.iter().flatten().any(|s| s.focus.fract() != 0.0 || s.hover.fract() != 0.0)
+        self.decos.anim.values().any(|(focus, hover)| {
+            focus.running(self.deco.ease_ms) || hover.running(self.deco.ease_ms)
+        })
     }
 
     /// Rasterise every bar whose look changed.

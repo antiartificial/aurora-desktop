@@ -62,7 +62,14 @@ pub enum Control {
     Segments(Vec<Seg>),
     Cycle(Part),
     Stepper(Part),
-    Toggle { on: bool, flip: Vec<Edit> },
+    Toggle {
+        on: bool,
+        flip: Vec<Edit>,
+    },
+    /// A clickable setting that opens the compositor's video file chooser.
+    ChooseWallpaperVideo {
+        value: String,
+    },
     /// A colour token: swatch and three steppers (L, a, b).
     Oklab { swatch: [u8; 3], comps: Vec<Part> },
     /// Not settable here. `value` is what is true now; the row's note says why.
@@ -105,7 +112,7 @@ fn row(label: &str, ctl: Control) -> Row {
         Control::Cycle(p) | Control::Stepper(p) => (p.dec.clone(), p.inc.clone()),
         Control::Toggle { on, flip } => (on.then(|| flip.clone()), (!on).then(|| flip.clone())),
         Control::Oklab { comps, .. } => (comps[0].dec.clone(), comps[0].inc.clone()),
-        Control::Fixed { .. } => (None, None),
+        Control::Fixed { .. } | Control::ChooseWallpaperVideo { .. } => (None, None),
     };
     Row { label: label.into(), ctl, note: None, left, right }
 }
@@ -170,11 +177,63 @@ pub fn pages(c: &Ctx) -> Vec<Page> {
     };
     // Desktop
     let b = &t.background;
-    let modes = [(BgMode::Shader, "shader", "Shader"), (BgMode::Image, "image", "Image"), (BgMode::Gradient, "gradient", "Gradient"), (BgMode::Solid, "solid", "Solid")];
-    let mut mode_row = row("Background", Control::Segments(modes.iter().map(|&(m, k, l)| Seg { label: l.into(), edits: vec![Edit::s("background", "mode", k)], on: b.mode == m }).collect()));
-    if b.image.is_empty() {
-        mode_row = noted(mode_row, "Image needs a path: set [background] image in the theme file.");
+    let modes = [
+        (BgMode::Shader, "shader", "Shader"),
+        (BgMode::Image, "image", "Image"),
+        (BgMode::Gradient, "gradient", "Gradient"),
+        (BgMode::Solid, "solid", "Solid"),
+        (BgMode::Video, "video", "Video"),
+    ];
+    let mut mode_row = row(
+        "Background",
+        Control::Segments(
+            modes
+                .iter()
+                .map(|&(m, k, l)| Seg {
+                    label: l.into(),
+                    edits: vec![Edit::s("background", "mode", k)],
+                    on: b.mode == m,
+                })
+                .collect(),
+        ),
+    );
+    if b.mode == BgMode::Image && b.image.is_empty() {
+        mode_row = noted(
+            mode_row,
+            "Image needs a path: set [background] image in the theme file.",
+        );
+    } else if b.mode == BgMode::Video {
+        mode_row = noted(
+            mode_row,
+            if b.video.is_empty() {
+                "Video is opt-in. Set [background] video to a file path in the theme before selecting Video. Requires ffmpeg and ffprobe."
+            } else {
+                "Playing the configured video wallpaper. Change its path with [background] video in the theme file."
+            },
+        );
     }
+    let video_speed = row(
+        "Video speed",
+        Control::Stepper(stepper(
+            b.video_speed as f64,
+            (0.1, 1.0, 0.05),
+            |v| format!("{v:.2}×"),
+            |v| vec![Edit::n("background", "video_speed", v)],
+        )),
+    );
+    let video_path = noted(
+        row(
+            "Video file",
+            Control::ChooseWallpaperVideo {
+                value: if b.video.is_empty() {
+                    "Choose a video…".into()
+                } else {
+                    b.video.clone()
+                },
+            },
+        ),
+        "Browse your home folder. Playback requires ffmpeg and ffprobe.",
+    );
     // Network. Read-only on purpose: changing an interface's state is NetworkManager's job and
     // decision 0015's, not a compositor's. What the page is for is answering "am I actually on
     // the network, and by what", which until now only existed as one word in the deskbar.
@@ -208,7 +267,17 @@ pub fn pages(c: &Ctx) -> Vec<Page> {
         },
     };
 
-    let desktop = Page { title: "Desktop", rows: vec![mode_row, oklab("Top", "top", b.top), oklab("Bottom", "bottom", b.bottom), oklab("Accent", "accent", b.accent)] };
+    let desktop = Page {
+        title: "Desktop",
+        rows: vec![
+            mode_row,
+            video_path,
+            video_speed,
+            oklab("Top", "top", b.top),
+            oklab("Bottom", "bottom", b.bottom),
+            oklab("Accent", "accent", b.accent),
+        ],
+    };
     let motion_mode = t.motion.mode;
     let motion = Page {
         title: "Motion",
@@ -221,6 +290,47 @@ pub fn pages(c: &Ctx) -> Vec<Page> {
             edits: vec![Edit::s("motion", "mode", key)],
             on: motion_mode == mode,
         }).collect()))],
+    };
+    let panel_fx = t.atlas_panel_fx;
+    let effects = Page {
+        title: "Effects",
+        rows: vec![
+            noted(
+                row(
+                    "Atlas panel bloom",
+                    Control::Toggle {
+                        on: panel_fx.enabled,
+                        flip: vec![Edit::new(
+                            "atlas_panel_fx",
+                            "enabled",
+                            Val::Bool(!panel_fx.enabled),
+                        )],
+                    },
+                ),
+                "Adds a selection-centered compositor bloom to Atlas's active content panel. Motion Off disables it.",
+            ),
+            row(
+                "Bloom strength",
+                Control::Stepper(stepper(
+                    panel_fx.strength as f64,
+                    (0.0, 0.12, 0.01),
+                    |v| format!("{v:.2}"),
+                    |v| vec![Edit::n("atlas_panel_fx", "strength", v)],
+                )),
+            ),
+            noted(
+                row(
+                    "Panel region",
+                    Control::Stepper(stepper(
+                        panel_fx.max_region_fraction as f64,
+                        (0.05, 0.45, 0.05),
+                        |v| format!("{:.0}%", v * 100.0),
+                        |v| vec![Edit::n("atlas_panel_fx", "max_region_fraction", v)],
+                    )),
+                ),
+                "Maximum width and height of the shader region, relative to the Atlas window.",
+            ),
+        ],
     };
     // Dock and text
     let d = &t.dock;
@@ -285,7 +395,26 @@ pub fn pages(c: &Ctx) -> Vec<Page> {
             ),
         ],
     };
-    vec![display, network, desktop, motion, dock, keyboard, pointer]
+    let scrolling = Page {
+        title: "Scrolling",
+        rows: vec![noted(
+            row(
+                "Wheel acceleration",
+                Control::Toggle {
+                    on: i.menu_scroll_acceleration,
+                    flip: vec![Edit::new(
+                        "input",
+                        "menu_scroll_acceleration",
+                        Val::Bool(!i.menu_scroll_acceleration),
+                    )],
+                },
+            ),
+            "Rapid wheel bursts speed up menu scrolling; steady, deliberate notches stay precise.",
+        )],
+    };
+    vec![
+        display, network, desktop, motion, effects, dock, keyboard, pointer, scrolling,
+    ]
 }
 
 // ---- layout ----------------------------------------------------------------
@@ -300,6 +429,7 @@ pub enum Prim {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HotKind {
     Do(Vec<Edit>),
+    ChooseWallpaperVideo,
     Tab(usize),
     Close,
 }
@@ -364,15 +494,33 @@ pub fn build(pages: &[Page], page: usize, status: &str, font: f32, scale: f64, m
     let mut x = M;
     let tab_spec = FontSpec::new(font * 0.9);
     let tab_metrics = t.metrics(&tab_spec);
+    let tab_gap = 4.0;
+    let tab_count = pages.len().max(1) as f32;
+    let tab_w = ((WIDTH - 2.0 * M - tab_gap * (tab_count - 1.0)) / tab_count).max(0.0);
     for (i, p) in pages.iter().enumerate() {
-        let w = (t.string_width(p.title, &tab_spec, scale) + 16.0).ceil();
+        // Equal-width targets keep every page reachable when their natural
+        // translated widths exceed the panel. Clip labels within each target.
+        let w = tab_w;
         let r = Rt { x, y: ty, w, h: ih };
         if i == page {
             b.prims.push(Prim::Pill { r, rad: 7.0, col: [255, 255, 255, 52] });
         }
-        text(&mut b, x + 8.0, line(&tab_metrics, ty, ih), p.title, font * 0.9, i == page, if i == page { 255 } else { 170 }, false);
-        b.hots.push(Hot { r, kind: HotKind::Tab(i), row: None });
-        x += w + 4.0;
+        text(
+            &mut b,
+            x + 8.0,
+            line(&tab_metrics, ty, ih),
+            &clip(t, p.title, &tab_spec, (w - 16.0).max(0.0), scale),
+            font * 0.9,
+            i == page,
+            if i == page { 255 } else { 170 },
+            false,
+        );
+        b.hots.push(Hot {
+            r,
+            kind: HotKind::Tab(i),
+            row: None,
+        });
+        x += w + tab_gap;
     }
 
     // rows
@@ -431,6 +579,52 @@ pub fn build(pages: &[Page], page: usize, status: &str, font: f32, scale: f64, m
                 text(&mut b, X0 + tw + 12.0, line(&m, cy, ih), if *on { "On" } else { "Off" }, font, false, 255, false);
                 b.hots.push(Hot { r: Rt { x: X0, y: cy, w: tw + 60.0, h: ih }, kind: HotKind::Do(flip.clone()), row: Some(ri) });
             }
+            Control::ChooseWallpaperVideo { value } => {
+                let br = Rt {
+                    x: X0,
+                    y: cy,
+                    w: 112.0,
+                    h: ih,
+                };
+                b.prims.push(Prim::Pill {
+                    r: br,
+                    rad: 6.0,
+                    col: faint,
+                });
+                let label = "Choose video…";
+                let lw = t.string_width(label, &spec, scale);
+                text(
+                    &mut b,
+                    br.x + (br.w - lw) / 2.0,
+                    line(&m, cy, ih),
+                    label,
+                    font,
+                    false,
+                    255,
+                    false,
+                );
+                b.hots.push(Hot {
+                    r: br,
+                    kind: HotKind::ChooseWallpaperVideo,
+                    row: Some(ri),
+                });
+                let shown = if value == "Choose a video…" {
+                    "No video selected"
+                } else {
+                    value
+                };
+                let shown = clip(t, shown, &small, (cw - 126.0).max(0.0), scale);
+                text(
+                    &mut b,
+                    X0 + 126.0,
+                    line(&sm, cy, ih),
+                    &shown,
+                    font * 0.85,
+                    false,
+                    165,
+                    false,
+                );
+            }
             Control::Oklab { swatch, comps } => {
                 b.prims.push(Prim::Swatch { r: Rt { x: X0, y: cy, w: 32.0, h: ih }, col: *swatch });
                 let mut cx = X0 + 42.0;
@@ -464,7 +658,16 @@ pub fn build(pages: &[Page], page: usize, status: &str, font: f32, scale: f64, m
     let st = clip(t, status, &small, WIDTH - 2.0 * M, scale);
     text(&mut b, M, y, &st, font * 0.85, false, 170, false);
     y += (sm.ascent + sm.descent).ceil() + 3.0;
-    text(&mut b, M, y, "Esc closes   Tab next page   Up/Down row   Left/Right change", font * 0.85, false, 110, false);
+    text(
+        &mut b,
+        M,
+        y,
+        "Esc closes   Tab next page   Up/Down row   Enter activate   Left/Right change",
+        font * 0.85,
+        false,
+        110,
+        false,
+    );
     y += (sm.ascent + sm.descent).ceil() + 14.0;
     b.size = (WIDTH, y.max(min_h));
     b
@@ -656,8 +859,25 @@ mod tests {
             let b = build(&p, pg, "ready", 14.0, 1.45, 0.0, &mut ts);
             assert_eq!(a.size, b.size);
             assert!(!a.hots.is_empty());
+            assert_eq!(
+                a.hots
+                    .iter()
+                    .filter(|h| matches!(&h.kind, HotKind::Tab(_)))
+                    .count(),
+                p.len(),
+                "page {pg}: every settings tab must remain reachable"
+            );
             for h in &a.hots {
-                assert!(h.r.x >= 0.0 && h.r.y >= 0.0 && h.r.x + h.r.w <= a.size.0 + 0.5 && h.r.y + h.r.h <= a.size.1, "page {pg}: {:?} outside {:?}", h.r, a.size);
+                assert!(
+                    h.r.x >= 0.0
+                        && h.r.y >= 0.0
+                        && h.r.w > 0.0
+                        && h.r.x + h.r.w <= a.size.0 + 0.5
+                        && h.r.y + h.r.h <= a.size.1,
+                    "page {pg}: {:?} outside {:?}",
+                    h.r,
+                    a.size
+                );
             }
         }
     }

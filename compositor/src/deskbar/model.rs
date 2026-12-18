@@ -100,6 +100,8 @@ pub struct NetHost {
     /// Connections counted by `net.summary` events. 0 means "seen (a `net.conn`), count not yet reported":
     /// the proxy sends a summary every 30 s, so a count can trail the host by that long.
     pub count: u64,
+    /// True when the latest proxy event says the operator app profile blocked this host.
+    pub profile_blocked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -148,7 +150,12 @@ impl NetModel {
             Some(i) => i,
             None if d.hosts.len() >= MAX_HOSTS => return None,
             None => {
-                d.hosts.push(NetHost { host: host.to_string(), verdict: v, count: 0 });
+                d.hosts.push(NetHost {
+                    host: host.to_string(),
+                    verdict: v,
+                    count: 0,
+                    profile_blocked: false,
+                });
                 d.hosts.len() - 1
             }
         };
@@ -176,10 +183,24 @@ impl NetModel {
         let Some(domain) = p["domain"].as_str().filter(|d| !d.is_empty()) else { return false };
         let mut changed = false;
         if topic == NET_CONN {
-            let (Some(host), Some(v)) = (p["host"].as_str(), p["verdict"].as_str().and_then(Verdict::parse)) else { return false };
-            let before = self.domains.get(domain).map_or(0, |d| d.hosts.len());
-            self.entry(domain, host, v);
-            changed = self.domains.get(domain).map_or(0, |d| d.hosts.len()) != before;
+            let (Some(host), Some(v)) = (
+                p["host"].as_str(),
+                p["verdict"].as_str().and_then(Verdict::parse),
+            ) else {
+                return false;
+            };
+            let profile_blocked = p["reason"].as_str() == Some("blocked by operator app profile");
+            if let Some(h) = self.entry(domain, host, v) {
+                h.profile_blocked = profile_blocked;
+            }
+            if let Some(d) = self.domains.get_mut(domain) {
+                for h in &mut d.hosts {
+                    if h.host == host {
+                        h.profile_blocked = profile_blocked;
+                    }
+                }
+            }
+            changed = true;
         } else {
             for e in p["entries"].as_array().into_iter().flatten() {
                 let (Some(host), Some(v)) = (e["host"].as_str(), e["verdict"].as_str().and_then(Verdict::parse)) else { continue };
@@ -403,6 +424,17 @@ mod tests {
     }
 
     #[test]
+    fn operator_profile_refusals_mark_the_observed_host_blocked() {
+        let mut m = NetModel::default();
+        m.apply(&conn("1", "d", "tracker.example", "allowed"));
+        let mut blocked = conn("2", "d", "tracker.example", "refused");
+        blocked["payload"]["reason"] = json!("blocked by operator app profile");
+        assert!(m.apply(&blocked));
+        let hosts = &m.domains()["d"].hosts;
+        assert!(hosts.iter().all(|h| h.profile_blocked));
+    }
+
+    #[test]
     fn the_tables_are_bounded() {
         let mut m = NetModel::default();
         for i in 0..200 {
@@ -415,7 +447,22 @@ mod tests {
 
     #[test]
     fn net_in_the_meta_line_counts_hosts_and_marks_refusals_in_the_warn_tone() {
-        let n = DomainNet { hosts: vec![NetHost { host: "a".into(), verdict: Verdict::Allowed, count: 4 }, NetHost { host: "b".into(), verdict: Verdict::Refused, count: 0 }] };
+        let n = DomainNet {
+            hosts: vec![
+                NetHost {
+                    host: "a".into(),
+                    verdict: Verdict::Allowed,
+                    count: 4,
+                    profile_blocked: false,
+                },
+                NetHost {
+                    host: "b".into(),
+                    verdict: Verdict::Refused,
+                    count: 0,
+                    profile_blocked: false,
+                },
+            ],
+        };
         let m = meta(&grp(in_dom()), None, Some(&n));
         assert_eq!(text(&m), "in a domain / net 2 hosts | 1 refused");
         assert_eq!(m.last().unwrap().last().unwrap().1, Tone::Warn);

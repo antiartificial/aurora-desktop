@@ -140,6 +140,10 @@ impl Ease {
         self.from + (self.to - self.from) * k
     }
 
+    pub fn running(&self, ms: u64) -> bool {
+        ms > 0 && self.from != self.to && self.start.elapsed().as_millis() < ms as u128
+    }
+
     /// Head for `to`. Calling it every frame with the same target is a no-op.
     pub fn set(&mut self, to: f32, ms: u64) {
         if self.to != to {

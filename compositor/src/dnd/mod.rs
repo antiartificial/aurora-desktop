@@ -246,18 +246,24 @@ fn open_standin(name: &std::ffi::OsStr) -> Result<(Connection, Option<standin::S
     Ok((Connection::from_backend(backend), Some(standin), surface))
 }
 
-/// Frame tick from the winit backend: winit's own reads can move our events into our queue
-/// without waking our fd, so look at the queue once per frame.
-pub fn tick(state: &mut Aurora) {
-    let Some(hd) = state.host_dnd.as_mut() else { return };
+/// Pump host drag-and-drop independently of rendering: winit's own reads can move events into our
+/// queue without waking its fd. Return true when queued events changed the visible scene.
+pub fn tick(state: &mut Aurora) -> bool {
+    let Some(hd) = state.host_dnd.as_mut() else {
+        return false;
+    };
     if hd.feeder.dispatch_queued().is_ok() {
-        pump(state);
+        return pump(state);
     }
+    false
 }
 
-fn pump(state: &mut Aurora) {
-    let Some(mut hd) = state.host_dnd.take() else { return };
+fn pump(state: &mut Aurora) -> bool {
+    let Some(mut hd) = state.host_dnd.take() else {
+        return false;
+    };
     let events = std::mem::take(&mut hd.feeder.client.events);
+    let changed = !events.is_empty();
     for ev in events {
         match ev {
             DragEvent::Enter { offer, serial, pos } => enter(state, &mut hd, offer, serial, pos),
@@ -275,6 +281,7 @@ fn pump(state: &mut Aurora) {
     out::check(state, &mut hd);
     let _ = hd.feeder.conn.flush();
     state.host_dnd = Some(hd);
+    changed
 }
 
 fn enter(state: &mut Aurora, hd: &mut HostDnd, offer: WlDataOffer, serial: u32, pos: (f64, f64)) {

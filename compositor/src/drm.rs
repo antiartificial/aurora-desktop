@@ -77,7 +77,11 @@ use smithay::{
     utils::{DeviceFd, Logical, Physical, Point, Size, Transform},
 };
 
-use crate::{Aurora, render};
+use crate::{
+    Aurora,
+    cursor::{Shape, Side},
+    render,
+};
 
 type Surface = GbmBufferedSurface<GbmAllocator<DrmDeviceFd>, ()>;
 
@@ -110,7 +114,7 @@ pub fn prepare(card: Option<&Path>) -> Result<Prepared, String> {
              Aurora needs a seat manager (logind or seatd) to become DRM master and to read the keyboard and mouse.\n\
              - Run it from a text login on a real VT (Ctrl-Alt-F3), not from inside a graphical session or over ssh:\n\
                a graphical session already holds the seat, and only one process can.\n\
-             - If you have no logind, start seatd and join its group (`sudo systemctl enable --now seatd; sudo usermod -aG seat $USER`, then log in again).\n\
+             - If no logind session is available, start seatd with the host distribution's service manager, add your user to the `seat` group if required, then log in again.\n\
              - To force a backend: LIBSEAT_BACKEND=logind or LIBSEAT_BACKEND=seatd."
         )
     })?;
@@ -149,7 +153,8 @@ struct Surf {
 struct Gpu {
     surfaces: Vec<(crtc::Handle, Surf)>,
     renderer: GlesRenderer,
-    cursor: Option<DumbBuffer>,
+    cursors: Vec<(Shape, DumbBuffer)>,
+    cursor_shape: Shape,
     allocator: GbmAllocator<DrmDeviceFd>,
     _gbm: GbmDevice<DrmDeviceFd>,
     fd: DrmDeviceFd,
@@ -349,11 +354,22 @@ fn add_gpu(shared: &Shared, state: &mut Aurora, path: &Path) -> Result<(), Box<d
             let ok = {
                 let mut b = sh.borrow_mut();
                 b.gpu.as_mut().and_then(|g| {
-                    let Gpu { surfaces, cursor, fd, .. } = g;
+                    let Gpu {
+                        surfaces,
+                        cursors,
+                        cursor_shape,
+                        fd,
+                        ..
+                    } = g;
                     surfaces.iter_mut().find(|(c, _)| *c == crtc).map(|(_, s)| {
                         s.queued = false;
                         if !s.cursor_set {
-                            s.cursor_set = cursor.as_ref().is_some_and(|cb| fd.set_cursor(crtc, Some(cb)).is_ok());
+                            s.cursor_set = cursors
+                                .iter()
+                                .find(|(shape, _)| shape == cursor_shape)
+                                .is_some_and(|(_, buffer)| {
+                                    fd.set_cursor(crtc, Some(buffer)).is_ok()
+                                });
                         }
                         s.surface.frame_submitted()
                     })
@@ -371,7 +387,18 @@ fn add_gpu(shared: &Shared, state: &mut Aurora, path: &Path) -> Result<(), Box<d
         DrmEvent::Error(e) => tracing::error!("drm: device error: {e}"),
     })?;
 
-    shared.borrow_mut().gpu = Some(Gpu { surfaces: Vec::new(), renderer, cursor: None, allocator, _gbm: gbm, fd, drm, node, vblank });
+    shared.borrow_mut().gpu = Some(Gpu {
+        surfaces: Vec::new(),
+        renderer,
+        cursors: Vec::new(),
+        cursor_shape: Shape::Default,
+        allocator,
+        _gbm: gbm,
+        fd,
+        drm,
+        node,
+        vblank,
+    });
     rescan(shared, state);
     Ok(())
 }
@@ -486,8 +513,9 @@ fn add_output(gpu: &mut Gpu, state: &mut Aurora, info: &connector::Info, crtc: c
         size.w, size.h, dmode.vrefresh(), if scale_arg.is_some() { " (--scale)" } else { "" }
     );
 
-    if gpu.cursor.is_none() {
-        gpu.cursor = make_cursor(&gpu.fd, scale);
+    if gpu.cursors.is_empty() {
+        gpu.cursors = make_cursors(&gpu.fd, scale);
+        gpu.cursor_shape = state.cursor;
     }
     let drm_surface = gpu.drm.create_surface(crtc, dmode, &[info.handle()])?;
     let formats = gpu.renderer.egl_context().dmabuf_render_formats().iter().copied();
@@ -704,9 +732,30 @@ impl Backend {
         if !self.active {
             return;
         }
-        let Some(g) = self.gpu.as_ref() else { return };
-        let p: Point<f64, Logical> = state.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
+        let Some(g) = self.gpu.as_mut() else { return };
+        let p: Point<f64, Logical> = state
+            .seat
+            .get_pointer()
+            .map(|p| p.current_location())
+            .unwrap_or_default();
         let ph = state.to_physical_point(p);
+        let desired = state.cursor;
+        if desired != g.cursor_shape {
+            g.cursor_shape = desired;
+            let Gpu {
+                surfaces,
+                cursors,
+                fd,
+                ..
+            } = g;
+            let buffer = cursors
+                .iter()
+                .find(|(shape, _)| *shape == desired)
+                .map(|(_, b)| b);
+            for (c, s) in surfaces {
+                s.cursor_set = buffer.is_some_and(|b| fd.set_cursor(*c, Some(b)).is_ok());
+            }
+        }
         for (c, _) in &g.surfaces {
             let _ = g.fd.move_cursor(*c, (ph.x.round() as i32, ph.y.round() as i32));
         }
@@ -715,14 +764,169 @@ impl Backend {
 
 /// An arrow on a 64x64 ARGB dumb buffer for the legacy cursor ioctl, which
 /// every driver implements (atomic drivers emulate it). The tip is at (0,0).
-fn make_cursor(fd: &DrmDeviceFd, scale: f64) -> Option<DumbBuffer> {
-    let mut db = fd.create_dumb_buffer((CURSOR, CURSOR), DrmFourcc::Argb8888, 32).ok()?;
+const CURSOR_SHAPES: [Shape; 11] = [
+    Shape::Default,
+    Shape::Pointer,
+    Shape::Move,
+    Shape::Resize(Side::N),
+    Shape::Resize(Side::S),
+    Shape::Resize(Side::E),
+    Shape::Resize(Side::W),
+    Shape::Resize(Side::NE),
+    Shape::Resize(Side::NW),
+    Shape::Resize(Side::SE),
+    Shape::Resize(Side::SW),
+];
+
+fn make_cursors(fd: &DrmDeviceFd, scale: f64) -> Vec<(Shape, DumbBuffer)> {
+    CURSOR_SHAPES
+        .iter()
+        .copied()
+        .filter_map(|shape| make_cursor(fd, scale, shape).map(|buffer| (shape, buffer)))
+        .collect()
+}
+
+fn make_cursor(fd: &DrmDeviceFd, scale: f64, shape: Shape) -> Option<DumbBuffer> {
+    let mut db = fd
+        .create_dumb_buffer((CURSOR, CURSOR), DrmFourcc::Argb8888, 32)
+        .ok()?;
     {
         let mut map = fd.map_dumb_buffer(&mut db).ok()?;
-        let px = arrow(CURSOR as usize, scale.clamp(1.0, 3.0));
+        let px = cursor_pixels(CURSOR as usize, scale.clamp(1.0, 3.0), shape);
         map.as_mut()[..px.len()].copy_from_slice(&px);
     }
     Some(db)
+}
+
+fn cursor_pixels(n: usize, scale: f64, shape: Shape) -> Vec<u8> {
+    if shape == Shape::Default {
+        return arrow(n, scale);
+    }
+    let poly = match shape {
+        Shape::Pointer => vec![
+            (28.0, 5.0),
+            (37.0, 5.0),
+            (37.0, 28.0),
+            (41.0, 23.0),
+            (48.0, 25.0),
+            (49.0, 31.0),
+            (55.0, 33.0),
+            (56.0, 40.0),
+            (52.0, 51.0),
+            (46.0, 57.0),
+            (31.0, 57.0),
+            (22.0, 52.0),
+            (16.0, 44.0),
+            (16.0, 38.0),
+            (21.0, 34.0),
+            (28.0, 38.0),
+        ],
+        Shape::Move => vec![
+            (32.0, 3.0),
+            (43.0, 16.0),
+            (37.0, 16.0),
+            (37.0, 27.0),
+            (48.0, 27.0),
+            (48.0, 21.0),
+            (61.0, 32.0),
+            (48.0, 43.0),
+            (48.0, 37.0),
+            (37.0, 37.0),
+            (37.0, 48.0),
+            (43.0, 48.0),
+            (32.0, 61.0),
+            (21.0, 48.0),
+            (27.0, 48.0),
+            (27.0, 37.0),
+            (16.0, 37.0),
+            (16.0, 43.0),
+            (3.0, 32.0),
+            (16.0, 21.0),
+            (16.0, 27.0),
+            (27.0, 27.0),
+            (27.0, 16.0),
+            (21.0, 16.0),
+        ],
+        Shape::Resize(side) => {
+            let angle = match side {
+                Side::N | Side::S => std::f64::consts::FRAC_PI_2,
+                Side::E | Side::W => 0.0,
+                Side::NE | Side::SW => -std::f64::consts::FRAC_PI_4,
+                Side::NW | Side::SE => std::f64::consts::FRAC_PI_4,
+            };
+            let (sin, cos) = angle.sin_cos();
+            [
+                (-24.0, 0.0),
+                (-10.0, -8.0),
+                (-10.0, -3.0),
+                (10.0, -3.0),
+                (10.0, -8.0),
+                (24.0, 0.0),
+                (10.0, 8.0),
+                (10.0, 3.0),
+                (-10.0, 3.0),
+                (-10.0, 8.0),
+            ]
+            .iter()
+            .map(|&(x, y)| (32.0 + x * cos - y * sin, 32.0 + x * sin + y * cos))
+            .collect()
+        }
+        Shape::Default => unreachable!(),
+    };
+    outlined_polygon(n, &poly, scale)
+}
+
+fn outlined_polygon(n: usize, polygon: &[(f64, f64)], scale: f64) -> Vec<u8> {
+    let n_i = n as i32;
+    let center = n as f64 * 0.5;
+    let points: Vec<(f64, f64)> = polygon
+        .iter()
+        .map(|&(x, y)| (center + (x - 32.0) * scale, center + (y - 32.0) * scale))
+        .collect();
+    let inside = |x: f64, y: f64| {
+        let (mut hit, mut j) = (false, points.len() - 1);
+        for i in 0..points.len() {
+            let (xi, yi) = points[i];
+            let (xj, yj) = points[j];
+            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+                hit = !hit;
+            }
+            j = i;
+        }
+        hit
+    };
+    let mut mask = vec![false; n * n];
+    for y in 0..n_i {
+        for x in 0..n_i {
+            mask[y as usize * n + x as usize] = inside(x as f64 + 0.5, y as f64 + 0.5);
+        }
+    }
+    let mut out = vec![0u8; n * n * 4];
+    let radius = (1.25 * scale).ceil() as i32;
+    for y in 0..n_i {
+        for x in 0..n_i {
+            let index = y as usize * n + x as usize;
+            let color = if mask[index] {
+                [255, 255, 255, 255]
+            } else if (-radius..=radius).any(|dy| {
+                (-radius..=radius).any(|dx| {
+                    let (xx, yy) = (x + dx, y + dy);
+                    xx >= 0
+                        && yy >= 0
+                        && xx < n_i
+                        && yy < n_i
+                        && mask[yy as usize * n + xx as usize]
+                })
+            }) {
+                [0, 0, 0, 255]
+            } else {
+                [0, 0, 0, 0]
+            };
+            let offset = index * 4;
+            out[offset..offset + 4].copy_from_slice(&color);
+        }
+    }
+    out
 }
 
 /// BGRA bytes (Argb8888, little endian) of a white arrow with a black outline.

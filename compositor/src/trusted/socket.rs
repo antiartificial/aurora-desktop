@@ -33,10 +33,37 @@ use smithay::reexports::calloop::{
 use super::{Request, attest, draw::clean};
 use crate::Aurora;
 
+/// The verb effect vocabulary, as the compositor reads it off this socket and
+/// off the bus. It is the Rust spelling of `contracts/invoke`'s Effect
+/// constants (Go) and of `contracts/manifest`'s `Effect` (the manifest's own);
+/// `contracts/invoke`'s `TestRustMirrorAgrees` fails if the four spellings
+/// here stop matching the Go ones.
+///
+/// It is NOT the surface action vocabulary (`read`/`write`/`nominal`, in
+/// `contracts/surface`), which says what acting on a running window's
+/// published control does. The two sets share two names and mean different
+/// axes; `surface.Validate` rejects `destructive` on purpose.
+pub mod effect {
+    pub const READ: &str = "read";
+    pub const WRITE: &str = "write";
+    pub const DESTRUCTIVE: &str = "destructive";
+    pub const EXTERNAL: &str = "external";
+
+    /// Whether the controller holds this class for a person's approval.
+    /// An unrecognised class is gated: an unknown effect is not a safe one.
+    pub fn gated(effect: &str) -> bool {
+        !matches!(effect, READ | WRITE)
+    }
+}
+
 const MAX_LINE: usize = 64 * 1024;
 const FIRST_LINE_WITHIN: Duration = Duration::from_secs(5);
 const MAX_FIELD: usize = 2048;
 const MAX_GRANTS: usize = 64;
+const MAX_CHANGES: usize = 6;
+const MAX_CHANGE_CHARS: usize = 96;
+const MAX_CHANGE_LABEL_CHARS: usize = 24;
+const MAX_CHANGE_PAGES: usize = 12;
 
 /// Which peers may request an overlay.
 #[derive(Debug, Clone)]
@@ -125,6 +152,16 @@ struct Wire {
     #[serde(default)]
     grants: Vec<WireGrant>,
     #[serde(default)]
+    changes: Vec<String>,
+    #[serde(default)]
+    change_labels: Vec<String>,
+    #[serde(default)]
+    change_page: usize,
+    #[serde(default)]
+    change_pages: usize,
+    #[serde(default)]
+    manifest_digest: String,
+    #[serde(default)]
     args: serde_json::Value,
     timeout_ms: Option<u64>,
 }
@@ -136,14 +173,63 @@ fn field(s: &str) -> Result<String, String> {
     Ok(clean(s))
 }
 
+fn valid_manifest_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn parse(line: &[u8]) -> Result<(Request, Duration), String> {
     let w: Wire = serde_json::from_slice(line).map_err(|e| format!("bad request: {e}"))?;
     // Over the bytes as they arrived, before any field is cleaned or truncated, so the digest
     // is of the request the sender actually wrote.
     let digest = crate::trusted::sign::hex(&crate::trusted::sign::sha256(line));
-    if w.op != "approve" {
-        return Err(format!("unknown op {:?}, want \"approve\"", clean(&w.op)));
-    }
+    let kind = match w.op.as_str() {
+        "approve"
+            if w.changes.is_empty()
+                && w.change_labels.is_empty()
+                && w.change_page == 0
+                && w.change_pages == 0
+                && w.manifest_digest.is_empty() =>
+        {
+            "approval"
+        }
+        "manifest_update"
+            if !w.app.is_empty()
+                && w.grants.is_empty()
+                && !w.changes.is_empty()
+                && w.changes.len() <= MAX_CHANGES
+                && w.change_labels.len() == w.changes.len()
+                && w.change_page >= 1
+                && w.change_pages >= w.change_page
+                && w.change_pages <= MAX_CHANGE_PAGES
+                && valid_manifest_digest(&w.manifest_digest) =>
+        {
+            "manifest_update"
+        }
+        "manifest_update" => return Err("manifest update has invalid page data or grants".into()),
+        "app_install"
+            if !w.app.is_empty()
+                && w.grants.is_empty()
+                && !w.changes.is_empty()
+                && w.changes.len() <= MAX_CHANGES
+                && w.change_labels.len() == w.changes.len()
+                && w.change_page >= 1
+                && w.change_pages >= w.change_page
+                && w.change_pages <= MAX_CHANGE_PAGES
+                && valid_manifest_digest(&w.manifest_digest) =>
+        {
+            "app_install"
+        }
+        "app_install" => return Err("app installation has invalid page data or grants".into()),
+        _ => {
+            return Err(format!(
+                "unknown or inconsistent trusted request {:?}",
+                clean(&w.op)
+            ));
+        }
+    };
     if w.grants.len() > MAX_GRANTS {
         return Err("too many grants".into());
     }
@@ -152,12 +238,32 @@ fn parse(line: &[u8]) -> Result<(Request, Duration), String> {
         .iter()
         .map(|g| field(&format!("{} {} ({})", g.mode, g.path, g.source)))
         .collect::<Result<Vec<_>, _>>()?;
+    let changes = w
+        .changes
+        .iter()
+        .map(|c| field(c))
+        .collect::<Result<Vec<_>, _>>()?;
+    if changes.iter().any(|c| c.chars().count() > MAX_CHANGE_CHARS) {
+        return Err("a manifest change description is too long to show in full".into());
+    }
+    let change_labels = w
+        .change_labels
+        .iter()
+        .map(|label| field(label))
+        .collect::<Result<Vec<_>, _>>()?;
+    if change_labels
+        .iter()
+        .any(|label| label.chars().count() > MAX_CHANGE_LABEL_CHARS)
+    {
+        return Err("a manifest change label is too long".into());
+    }
     let args = match &w.args {
         serde_json::Value::Null => String::new(),
         serde_json::Value::String(s) => s.clone(),
         v => v.to_string(),
     };
     let req = Request {
+        kind: kind.into(),
         request_id: field(&w.request_id)?,
         app: field(&w.app)?,
         domain: field(&w.domain)?,
@@ -166,6 +272,11 @@ fn parse(line: &[u8]) -> Result<(Request, Duration), String> {
         verb: field(&w.verb)?,
         effect: field(&w.effect)?,
         grants,
+        changes,
+        change_labels,
+        change_page: w.change_page,
+        change_pages: w.change_pages,
+        manifest_digest: w.manifest_digest,
         args: field(&args)?,
         request_sha256: digest,
     };
@@ -329,8 +440,15 @@ mod tests {
         // same are what let two different paths read alike. The accented letter is
         // ordinary text and is kept: see draw::clean.
         assert_eq!(r.app, "a<U+001B>[2Jb<U+000A>\u{e9}");
-        assert!(!r.app.contains('\u{1b}'), "a raw escape reached the drawn string");
-        assert!(!r.app.contains('\n'), "a raw newline reached the drawn string");
+        assert_eq!(r.effect, effect::DESTRUCTIVE);
+        assert!(
+            !r.app.contains('\u{1b}'),
+            "a raw escape reached the drawn string"
+        );
+        assert!(
+            !r.app.contains('\n'),
+            "a raw newline reached the drawn string"
+        );
         assert_eq!(r.args, r#"{"x":1}"#);
     }
 }

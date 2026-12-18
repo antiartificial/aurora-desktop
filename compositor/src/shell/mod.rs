@@ -13,6 +13,7 @@ pub mod apps;
 mod chrome;
 pub mod deco;
 pub mod header;
+pub(crate) mod host_apps;
 pub mod layout;
 pub mod menu;
 pub mod motion;
@@ -42,6 +43,7 @@ use crate::{
 use layout::{Layout, Params, Rect};
 use menu::{Action, Menu};
 use settings::{Built, Page};
+mod video;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -130,6 +132,16 @@ pub struct Shell {
     pub hidden: Vec<(smithay::desktop::Window, smithay::utils::Point<i32, smithay::utils::Logical>)>,
     pub scale: f64,
     start: Instant,
+    /// The animated wallpaper is paused while an opaque fullscreen window
+    /// covers the output. Keep its clock in active time so it resumes smoothly.
+    background_occluded: bool,
+    /// Shader time advances in active time, so reducing motion or covering the
+    /// desktop never jumps the wallpaper when it resumes.
+    background_shader_time: f32,
+    background_shader_last_tick: Instant,
+    /// Time spent behind an opaque fullscreen surface does not consume the
+    /// desktop's first reveal; resume it where it was when the surface leaves.
+    background_occluded_since: Option<Instant>,
     /// Starts on the first shader-background frame, after renderer startup, so
     /// slow GPU initialization does not consume the visible reveal duration.
     desktop_reveal_start: Option<Instant>,
@@ -137,6 +149,8 @@ pub struct Shell {
     desktop: Desktop,
     font: FontCfg,
     bg: Background,
+    bg_video: Option<video::Player>,
+    bg_video_tex: Option<GlesTexture>,
     glass_on: bool,
     glass_radius: f32,
     /// `--legacy-scene`: flat (25,25,25) background, no clock: the pre-shell look.
@@ -157,14 +171,23 @@ pub struct Shell {
     /// Dock items that are still arriving, keyed by item id. A dock that pops a new app into
     /// existence at full size is the single most noticeable place a desktop feels cheap.
     item_appear: std::collections::HashMap<String, motion::Appear>,
+    item_appear_delay: std::collections::HashMap<String, std::time::Duration>,
     /// Items the registry no longer lists, kept in `items` until they have shrunk away.
     item_leaving: std::collections::HashMap<String, motion::Appear>,
     /// What `items` held after the previous rebuild, including anything already leaving.
     items_prev: Vec<Item>,
     decos: deco::DecoStore,
     pub registry: apps::Registry,
+    /// Latest operator-facing result of the Aurora app catalog refresh.
+    app_refresh_summary: Option<String>,
+    /// Worker results are handed back to the compositor thread through this single-slot mailbox.
+    app_refresh_result: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     items: Vec<Item>,
     widths: Vec<i32>,
+    dock_offset: std::cell::Cell<usize>,
+    dock_page_size: std::cell::Cell<usize>,
+    dock_appear: Instant,
+    dock_refresh: Option<Instant>,
     seen: (u64, u64),
     rev: u64,
     /// Item ids the dock has shown before, so a rebuild does not re-announce them all.
@@ -183,6 +206,9 @@ pub struct Shell {
     /// The theme as last synced, kept only while the settings panel is open.
     snap: Theme,
     pub menu: Option<Menu>,
+    /// Anchor and output size retained while the host app catalog is loading.
+    applications_menu_pending: Option<((f32, f32), (i32, i32))>,
+    applications_menu_redraw_requested: bool,
     menu_seq: u64,
     /// The surface headers, one per app descriptor from `--surface-header`
     /// (src/shell/header.rs). Each is bound to the window whose `app_id` its
@@ -216,9 +242,17 @@ pub struct Shell {
 }
 
 impl Shell {
+    fn dock_pop(&self) -> (f32, f32) {
+        const MS: f32 = 190.0;
+        let progress = (self.dock_appear.elapsed().as_secs_f32() * 1000.0 / MS).clamp(0.0, 1.0);
+        let eased = motion::ease_out_cubic(progress);
+        (eased, 0.78 + 0.22 * eased)
+    }
+
     pub fn new() -> Self {
         let font = FontCfg::default();
         let text = TextSystem::new(&font.family, &font.file);
+        host_apps::start_discovery();
         Shell {
             text,
             deskbar: DeskbarSlot::default(),
@@ -226,11 +260,17 @@ impl Shell {
             hidden: vec![],
             scale: 1.0,
             start: Instant::now(),
+            background_occluded: false,
+            background_shader_time: 0.0,
+            background_shader_last_tick: Instant::now(),
+            background_occluded_since: None,
             desktop_reveal_start: None,
             dock: Dock::default(),
             desktop: Desktop::default(),
             font,
             bg: Background::default(),
+            bg_video: None,
+            bg_video_tex: None,
             glass_on: true,
             glass_radius: 12.0,
             legacy_scene: false,
@@ -241,12 +281,19 @@ impl Shell {
             deco: Decoration::default(),
             appearing: Default::default(),
             item_appear: Default::default(),
+            item_appear_delay: Default::default(),
             item_leaving: Default::default(),
             items_prev: Vec::new(),
             decos: Default::default(),
             registry: apps::Registry::new(None),
+            app_refresh_summary: None,
+            app_refresh_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             items: vec![],
             widths: vec![],
+            dock_offset: std::cell::Cell::new(0),
+            dock_page_size: std::cell::Cell::new(1),
+            dock_appear: Instant::now(),
+            dock_refresh: None,
             seen: (u64::MAX, 0),
             rev: 0,
             known: Default::default(),
@@ -257,6 +304,8 @@ impl Shell {
             outputs: 1,
             snap: Theme::default(),
             menu: None,
+            applications_menu_pending: None,
+            applications_menu_redraw_requested: false,
             menu_seq: 0,
             surface_headers: vec![],
             surface_live: vec![],
@@ -287,7 +336,25 @@ impl Shell {
     /// Take over the theme (cheap when nothing changed) and recompute text-dependent state.
     pub fn sync(&mut self, theme: &Theme) {
         let mut changed = false;
-        if self.dock != theme.dock || self.desktop != theme.desktop || self.bg != theme.background || self.glass_on != theme.glass.enabled || self.glass_radius != theme.glass.corner_radius {
+        let refresh_result = self
+            .app_refresh_result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(summary) = refresh_result {
+            self.app_refresh_summary = Some(summary.clone());
+            if let Some(settings) = &mut self.settings {
+                settings.status = summary;
+                self.settings_tex = None;
+            }
+            changed = true;
+        }
+        if self.dock != theme.dock
+            || self.desktop != theme.desktop
+            || self.bg != theme.background
+            || self.glass_on != theme.glass.enabled
+            || self.glass_radius != theme.glass.corner_radius
+        {
             self.dock = theme.dock.clone();
             self.desktop = theme.desktop.clone();
             self.bg = theme.background.clone();
@@ -330,28 +397,87 @@ impl Shell {
         // than one that shows it greyed with the reason. Kitchen Sink (binary
         // never built) and Haiku Ledger (verbs served on the bus, no run script)
         // are both this case today.
-        self.items = self
+        let mut fresh: Vec<Item> = self
             .registry
             .apps
             .iter()
-            .map(|a| Item { id: a.id.clone(), label: a.name.clone(), clickable: true, problem: a.problem.clone() })
+            .filter(|a| a.windowed && a.launchable)
+            .map(|a| Item {
+                id: a.id.clone(),
+                // The Haiku prefix is repeated across the whole family and
+                // wastes enough dock width to hide the built-in switcher.
+                label: a.name.strip_prefix("Haiku ").unwrap_or(&a.name).to_string(),
+                clickable: true,
+                problem: a.problem.clone(),
+            })
             .collect();
+        let previous_ids: std::collections::HashSet<String> = self
+            .items_prev
+            .iter()
+            .filter(|i| !i.id.is_empty())
+            .map(|i| i.id.clone())
+            .collect();
+        let mut target_ids: std::collections::HashSet<String> =
+            fresh.iter().map(|i| i.id.clone()).collect();
+        target_ids.insert("aurora.window-switcher".into());
+        let had_registry_apps = previous_ids.iter().any(|id| id != "aurora.window-switcher");
+        let added = target_ids.iter().any(|id| !previous_ids.contains(id));
+        if !previous_ids.is_empty() && previous_ids != target_ids && self.dock_refresh.is_none() {
+            self.dock_refresh = Some(Instant::now());
+            // Retire the currently visible set as one quick, coordinated beat.
+            // New entries stay at zero width until this beat finishes.
+            for old in &self.items_prev {
+                if !old.id.is_empty() {
+                    self.item_leaving.insert(
+                        old.id.clone(),
+                        motion::Appear::new(motion::DOCK_ITEM_OUT_MS),
+                    );
+                }
+            }
+        }
+        // Retain the order already visible in the dock and append newly
+        // discovered apps at its right edge. Rebuilding from the registry's
+        // enumeration order otherwise makes unrelated updates reshuffle it.
+        let mut ordered = Vec::with_capacity(fresh.len() + 1);
+        for old in &self.items_prev {
+            if let Some(pos) = fresh.iter().position(|item| item.id == old.id) {
+                ordered.push(fresh.remove(pos));
+            }
+        }
+        ordered.append(&mut fresh);
+        self.items = ordered;
         // Keep a built-in switcher control in the dock, even when no app registry is
         // connected. This is also the reliable pointer-accessible switcher in nested
         // compositors where the host reserves Alt+Tab.
-        self.items.push(Item { id: "aurora.window-switcher".into(), label: "Window Switcher".into(), clickable: true, problem: String::new() });
+        self.items.insert(
+            0,
+            Item {
+                id: "aurora.window-switcher".into(),
+                label: "Window Switcher".into(),
+                clickable: true,
+                problem: String::new(),
+            },
+        );
         // What the dock showed a moment ago, so anything the registry has dropped can be put
         // back for as long as it takes to shrink away. `prev` already contains items that were
         // leaving when this ran, which is how a departure survives several rebuilds.
         let prev: Vec<Item> = std::mem::take(&mut self.items_prev);
-        if self.registry.apps.is_empty() {
+        if self.items.len() == 1 {
             let msg = match &self.registry.status {
-                Status::NoBus => "no registry (no --bus-socket)",
-                Status::Pending => "asking the registry...",
-                Status::Failed(_) => "registry unreachable",
-                Status::Ok => "no apps installed",
+                Status::NoBus => "app catalog unavailable",
+                Status::Pending => "loading applications...",
+                Status::Failed(_) => "app catalog unreachable",
+                Status::Ok => "no launchable apps",
             };
-            self.items.insert(0, Item { id: String::new(), label: msg.into(), clickable: false, problem: String::new() });
+            self.items.insert(
+                1,
+                Item {
+                    id: String::new(),
+                    label: msg.into(),
+                    clickable: false,
+                    problem: String::new(),
+                },
+            );
         }
         // `known` is what the REGISTRY says, taken before anything leaving is spliced back in,
         // so an app that goes and returns arrives again rather than being treated as present
@@ -388,9 +514,12 @@ impl Shell {
         // leaving, and comes back ARRIVES rather than being remembered as half-gone.
         let shown: std::collections::HashSet<String> = self.items.iter().map(|i| i.id.clone()).collect();
         self.item_leaving.retain(|k, _| shown.contains(k));
-        // A placeholder ("no apps installed") and a leaving item must not both be shown: the
-        // dock is either empty or it is not.
-        if self.items.iter().any(|i| !i.id.is_empty()) {
+        // Keep status visible beside the built-in switcher, but never alongside actual app items.
+        if self
+            .items
+            .iter()
+            .any(|i| !i.id.is_empty() && i.id != "aurora.window-switcher")
+        {
             self.items.retain(|i| !i.id.is_empty());
         }
 
@@ -402,6 +531,8 @@ impl Shell {
         // no longer exists.
         let live: std::collections::HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
         self.item_appear.retain(|k, _| live.contains(k.as_str()));
+        self.item_appear_delay
+            .retain(|k, _| live.contains(k.as_str()));
         // Everything new to the dock arrives, INCLUDING the first set the app registry answers
         // with. That is not an oversight: the registry is asked over the bus and replies a
         // moment after the compositor is up, so the dock genuinely does fill in, and watching it
@@ -409,11 +540,29 @@ impl Shell {
         // before any reply and has nothing in it, which is why the guard is on rev rather than
         // on the item list being empty.
         if self.rev > 0 {
+            let mut stagger = 0u64;
             for it in &self.items {
                 if !self.item_appear.contains_key(&it.id) && !self.known.contains(&it.id) {
-                    self.item_appear.insert(it.id.clone(), motion::Appear::new(motion::DOCK_ITEM_MS));
+                    self.item_appear
+                        .insert(it.id.clone(), motion::Appear::new(motion::DOCK_ITEM_MS));
+                    let delay = stagger * 16
+                        + if self.dock_refresh.is_some() {
+                            motion::DOCK_ITEM_OUT_MS
+                        } else {
+                            0
+                        };
+                    self.item_appear_delay
+                        .insert(it.id.clone(), std::time::Duration::from_millis(delay));
+                    stagger = (stagger + 1).min(8);
                 }
             }
+        }
+        // The first registry snapshot is initial population, not an item opening.
+        // Keep the switcher and earliest apps visible; only follow the right edge
+        // when an already-populated dock gains a new app.
+        if added && had_registry_apps {
+            let page = self.dock_page_size.get().max(1);
+            self.dock_offset.set(self.items.len().saturating_sub(page));
         }
         self.items_prev = self.items.clone();
         self.hover = None;
@@ -428,8 +577,8 @@ impl Shell {
             edge: self.dock.edge,
             item_h: self.dev(self.dock.item_height),
             gap: self.dev(self.dock.gap),
-            pad: self.dev(self.dock.padding),
-            spacing: self.dev(self.dock.spacing),
+            pad: self.dev(self.dock.padding.max(7.0)),
+            spacing: self.dev(self.dock.spacing.max(9.0)),
         }
     }
 
@@ -438,7 +587,48 @@ impl Shell {
         if !self.dock.enabled {
             return Layout::default();
         }
-        layout::compute(w, h, &self.params(), &self.anim_widths())
+        let widths = self.anim_widths();
+        if widths.is_empty() {
+            self.dock_page_size.set(1);
+            return layout::compute(w, h, &self.params(), &[]);
+        }
+        let mut first = self.dock_offset.get().min(widths.len() - 1);
+        let mut result = layout::compute(w, h, &self.params(), &widths[first..]);
+        let page = result.items.len().max(1);
+        let clamped = first.min(widths.len().saturating_sub(page));
+        if clamped != first {
+            first = clamped;
+            result = layout::compute(w, h, &self.params(), &widths[first..]);
+        }
+        self.dock_offset.set(first);
+        self.dock_page_size.set(result.items.len().max(1));
+        result.first_item = first;
+        result.more_before = first > 0;
+        result.more_after = first + result.items.len() < widths.len();
+        result
+    }
+
+    /// Scroll the visible dock window. Positive moves toward newer/right-hand
+    /// entries; negative moves back toward the switcher and earlier items.
+    /// Returns true when the visible range changed.
+    pub fn scroll_dock(&mut self, delta: i32) -> bool {
+        if delta == 0 || self.items.is_empty() {
+            return false;
+        }
+        let page = self.dock_page_size.get().max(1);
+        let max = self.items.len().saturating_sub(page);
+        let current = self.dock_offset.get();
+        let next = if delta > 0 {
+            current.saturating_add(delta as usize).min(max)
+        } else {
+            current.saturating_sub(delta.unsigned_abs() as usize)
+        };
+        if next == current {
+            return false;
+        }
+        self.dock_offset.set(next);
+        self.dock_tex = None;
+        true
     }
 
     /// Label widths with arriving items narrowed, so a new item's pill GROWS and the ones beside
@@ -483,7 +673,16 @@ impl Shell {
 
     pub fn item_arrival(&self, id: &str) -> Option<f32> {
         let a = self.item_appear.get(id)?;
-        let e = a.elapsed_ms();
+        let delay = self
+            .item_appear_delay
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+            .as_millis() as f32;
+        let e = a.elapsed_ms() - delay;
+        if e < 0.0 {
+            return Some(0.0);
+        }
         if e >= motion::DOCK_ITEM_MS as f32 {
             return None;
         }
@@ -496,6 +695,31 @@ impl Shell {
             return Rect { x: 0, y: 0, w, h };
         }
         layout::usable(w, h, self.dock.edge, self.layout(w, h).reserved)
+    }
+
+    /// The window work area also reserves the Deskbar's vertical edge strip.
+    /// Chrome placement continues to use `usable`, so the Deskbar never shifts
+    /// itself or the clock while defining the space windows must avoid.
+    pub fn window_usable(&self, w: i32, h: i32) -> Rect {
+        let mut area = self.usable(w, h);
+        let Some(bar) = self.deskbar.rect.filter(|_| self.deskbar.show) else {
+            return area;
+        };
+        match self.deskbar.edge {
+            crate::fx::theme::DeskbarEdge::Left => {
+                let edge = bar
+                    .x
+                    .saturating_add(bar.w)
+                    .clamp(area.x, area.x.saturating_add(area.w));
+                area.w = area.x.saturating_add(area.w).saturating_sub(edge);
+                area.x = edge;
+            }
+            crate::fx::theme::DeskbarEdge::Right => {
+                let edge = bar.x.clamp(area.x, area.x.saturating_add(area.w));
+                area.w = edge.saturating_sub(area.x);
+            }
+        }
+        area
     }
 
     pub fn item(&self, i: usize) -> Option<&Item> {
@@ -524,33 +748,151 @@ impl Shell {
         self.appearing.remove(key);
     }
 
-
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+        if self
+            .menu
+            .as_mut()
+            .is_some_and(|menu| menu.tick_edge_scroll())
+        {
+            self.menu_tex = None;
+            changed = true;
+        }
+        if self
+            .dock_refresh
+            .is_some_and(|t| t.elapsed().as_millis() >= motion::DOCK_ITEM_OUT_MS as u128)
+        {
+            // The outgoing beat is finished. Reconcile the final registry snapshot
+            // now, then bring the complete set back with a short stagger.
+            self.rebuild_items();
+            self.dock_refresh = None;
+            self.item_leaving.clear();
+            self.item_appear.clear();
+            self.item_appear_delay.clear();
+            let arrivals: Vec<String> = self
+                .items
+                .iter()
+                .filter(|i| !i.id.is_empty())
+                .map(|i| i.id.clone())
+                .collect();
+            for (rank, id) in arrivals.into_iter().enumerate() {
+                self.item_appear
+                    .insert(id.clone(), motion::Appear::new(motion::DOCK_ITEM_MS));
+                self.item_appear_delay.insert(
+                    id,
+                    std::time::Duration::from_millis(rank.min(8) as u64 * 16),
+                );
+            }
+            self.dock_tex = None;
+            changed = true;
+        }
         // Retire finished dock arrivals here, once per frame, rather than on read: item_arrival
         // is consulted several times within a frame and must answer the same way each time.
         if !self.item_appear.is_empty() {
-            let ms = motion::DOCK_ITEM_MS as f32;
-            self.item_appear.retain(|_, a| a.elapsed_ms() < ms);
+            changed = true;
+            self.item_appear.retain(|id, a| {
+                let delay = self
+                    .item_appear_delay
+                    .get(id)
+                    .copied()
+                    .unwrap_or_default()
+                    .as_millis() as f32;
+                a.elapsed_ms() < delay + motion::DOCK_ITEM_MS as f32
+            });
+            self.item_appear_delay
+                .retain(|id, _| self.item_appear.contains_key(id));
         }
         // A finished departure has to reach `rebuild`, or the item stays spliced into `items`
         // at zero width forever: nothing else would ask, because the registry has not changed.
         if self.item_leaving.values().any(|a| a.elapsed_ms() >= motion::DOCK_ITEM_OUT_MS as f32) {
             self.rebuild_items();
+            changed = true;
         }
-        self.registry.tick();
+        let registry_generation = self.registry.generation;
+        changed |= self.registry.tick();
+        if self.registry.generation != registry_generation {
+            // Registry responses arrive on the discovery worker, outside theme reloads. Rebuild
+            // the dock as soon as its catalog generation changes so the initial placeholder and
+            // later app additions/removals cannot remain stale until a theme edit.
+            self.seen = (self.registry.generation, self.scale.to_bits());
+            self.rebuild_items();
+            changed = true;
+        }
+        changed |= self.poll_host_app_menu();
         // The live surface relay: start an ask when one is due, and take a
         // finished one. Both are non-blocking, so this is safe in the frame
         // loop; the round trip itself is on the relay's own thread.
         self.surface_relay.tick(self.registry.sock.clone());
         if let Some(r) = self.surface_relay.take() {
             self.apply_surface_snapshot(r);
+            changed = true;
         }
         // A window that mapped or closed since the last turn needs a band to
         // appear or go without waiting for the next poll.
         self.reconcile_surface_headers();
         // Finished band answers, and receipts old enough to no longer be
         // evidence about anything. Both are non-blocking.
-        self.poll_header_acts();
+        changed |= self.poll_header_acts();
+        changed
+    }
+
+    /// Whether the next compositor frame is needed to advance a visible shell animation. Static
+    /// chrome is deliberately absent: its event handlers request a frame when its state changes.
+    pub fn needs_animation_frame(&self, mode: crate::fx::theme::MotionMode) -> bool {
+        use crate::fx::theme::MotionMode;
+        if mode == MotionMode::Off {
+            return false;
+        }
+        const DOCK_POP_MS: f32 = 190.0;
+        if self.dock_appear.elapsed().as_secs_f32() * 1000.0 < DOCK_POP_MS {
+            return true;
+        }
+        if self.appearing.values().any(|a| !a.done()) {
+            return true;
+        }
+        if self.item_appear.iter().any(|(id, a)| {
+            let delay = self.item_appear_delay.get(id).copied().unwrap_or_default();
+            a.elapsed_ms() < delay.as_millis() as f32 + motion::DOCK_ITEM_MS as f32
+        }) || self
+            .item_leaving
+            .values()
+            .any(|a| a.elapsed_ms() < motion::DOCK_ITEM_OUT_MS as f32)
+        {
+            return true;
+        }
+        if self.dock_refresh.is_some() {
+            return true;
+        }
+        if self.deco_animating() {
+            return true;
+        }
+        if self.menu.as_ref().is_some_and(|m| !m.appear.done())
+            || self.settings.as_ref().is_some_and(|s| !s.appear.done())
+        {
+            return true;
+        }
+        if !self.background_occluded
+            && self.desktop_reveal_start.is_some_and(|at| {
+                let duration = if mode == MotionMode::Reduced {
+                    motion::DESKTOP_REVEAL_REDUCED_MS
+                } else {
+                    motion::DESKTOP_REVEAL_MS
+                };
+                at.elapsed().as_millis() < duration as u128
+            })
+        {
+            return true;
+        }
+        let (background, _) = self.bg_mode();
+        if !self.background_occluded && !self.freeze_time {
+            if background == BgMode::Shader && self.bg.speed > 0.0 {
+                return true;
+            }
+            if background == BgMode::Video && self.bg.video_speed > 0.0 && self.bg_video.is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     // ---- launching -------------------------------------------------------
@@ -590,6 +932,130 @@ impl Shell {
             refresh.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         Some(vec!["registry.launch@v1".to_string(), app.to_string()])
+    }
+
+    /// Ask the controller to add newly installed, grant-free Aurora apps. The
+    /// session-only service policy is enforced by the controller, and the bus
+    /// call stays off the compositor thread.
+    pub fn refresh_app_catalog(&mut self) -> Option<Vec<String>> {
+        let Some(sock) = self.registry.sock.clone() else {
+            self.app_refresh_summary = Some("Cannot refresh apps: registry is unavailable".into());
+            tracing::error!("dock: cannot refresh Aurora apps: no registry bus socket");
+            return None;
+        };
+        let refresh = self.registry.refresh_now.clone();
+        self.app_refresh_summary = Some("Checking for new Aurora apps…".into());
+        let result_mailbox = self.app_refresh_result.clone();
+        let spawned = std::thread::Builder::new()
+            .name("dock-app-refresh".into())
+            .spawn(move || {
+                let result = crate::trusted::verify::call_within(
+                    &sock,
+                    "registry",
+                    "registry.refresh@v1",
+                    Some(serde_json::json!({})),
+                    LAUNCH_DEADLINE,
+                );
+                let summary = match result {
+                    Ok(reply) => {
+                        let added = reply["added"]
+                            .as_array()
+                            .map_or(0, Vec::len);
+                        let updated = reply["updated"]
+                            .as_array()
+                            .map_or(0, Vec::len);
+                        let removed_now = reply["removed"]
+                            .as_array()
+                            .map_or(0, Vec::len);
+                        let deferred = reply["deferred"]
+                            .as_array()
+                            .map_or(&[][..], |changes| changes.as_slice());
+                        let deferred_count = deferred.len();
+                        let consent_count = deferred
+                            .iter()
+                            .filter(|change| change["needs_consent"].as_bool().unwrap_or(false))
+                            .count();
+                        let running_count = deferred
+                            .iter()
+                            .filter(|change| change["blocked_by_running"].as_bool().unwrap_or(false))
+                            .count();
+                        let removed_pending = reply["removed_pending"].as_array().map_or(0, Vec::len);
+                        tracing::info!(
+                            "dock: Aurora app catalog refreshed; added {}, updated {}, removed {}, held changes {}, pending removals {}",
+                            added,
+                            updated,
+                            removed_now,
+                            deferred_count,
+                            removed_pending
+                        );
+                        let mut parts = Vec::new();
+                        if added > 0 {
+                            parts.push(format!("Added {added} new app{}", if added == 1 { "" } else { "s" }));
+                        }
+                        if updated > 0 {
+                            parts.push(format!("Updated {updated} app{}", if updated == 1 { "" } else { "s" }));
+                        }
+                        if removed_now > 0 {
+                            parts.push(format!("Removed {removed_now} app{}", if removed_now == 1 { "" } else { "s" }));
+                        }
+                        if deferred_count > 0 {
+                            let mut note = format!("{deferred_count} change{} held", if deferred_count == 1 { "" } else { "s" });
+                            if consent_count > 0 {
+                                note.push_str(&format!("; {consent_count} need consent"));
+                            }
+                            if running_count > 0 {
+                                note.push_str(&format!("; {running_count} wait for windows to close"));
+                            }
+                            parts.push(note);
+
+                            // Show one concrete reason beside the count so a held update is
+                            // actionable. The full per-app details remain in the controller reply;
+                            // this compact preview is bounded for the menu row.
+                            let review = deferred
+                                .iter()
+                                .find(|change| change["needs_consent"].as_bool().unwrap_or(false))
+                                .or_else(|| deferred.first());
+                            if let Some(change) = review {
+                                let app = change["app"].as_str().unwrap_or("app");
+                                let detail = change["changes"]
+                                    .as_array()
+                                    .and_then(|changes| changes.first())
+                                    .and_then(|detail| detail.as_str())
+                                    .or_else(|| change["reason"].as_str())
+                                    .unwrap_or("change needs review");
+                                let label = apps::display_text(&format!("{app}: {detail}"), 88);
+                                parts.push(label);
+                            }
+                        }
+                        if removed_pending > 0 {
+                            parts.push(format!("{removed_pending} removal{} wait for windows to close", if removed_pending == 1 { "" } else { "s" }));
+                        }
+                        if parts.is_empty() {
+                            "No new apps or catalog changes".to_string()
+                        } else {
+                            parts.join(" · ")
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!("dock: Aurora app catalog refresh failed: {error}");
+                        format!("App refresh failed: {}", apps::display_text(&error.to_string(), 96))
+                    }
+                };
+                *result_mailbox
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(summary);
+                refresh.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+        if let Err(error) = spawned {
+            let summary = format!(
+                "App refresh could not start: {}",
+                apps::display_text(&error.to_string(), 72)
+            );
+            tracing::error!("dock: {summary}");
+            self.app_refresh_summary = Some(summary);
+            return None;
+        }
+        Some(vec!["registry.refresh@v1".to_string()])
     }
 
     pub fn run_verb(&mut self, app: &str, verb: &str) -> Option<Vec<String>> {
@@ -653,6 +1119,46 @@ impl Shell {
         self.spawn_detached(&term, false, "menu");
     }
 
+    /// Launch a freedesktop desktop entry as a normal host session process. This deliberately
+    /// bypasses registry.launch@v1 and is presented as a host app in the catalog, never as an
+    /// isolated Aurora app.
+    pub fn launch_host_app(
+        &mut self,
+        argv: &[String],
+        working_dir: Option<&std::path::Path>,
+        run_in_terminal: bool,
+    ) {
+        let terminal = if run_in_terminal {
+            let Some(terminal) = resolve_terminal(&self.dock.terminal) else {
+                tracing::error!("host app: no terminal is configured for a Terminal=true entry");
+                return;
+            };
+            Some(terminal)
+        } else {
+            None
+        };
+        let argv = argv.to_vec();
+        let working_dir = working_dir.map(std::path::Path::to_path_buf);
+        let label = argv.first().cloned().unwrap_or_default();
+        let worker_label = label.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("host-app-launch".into())
+            .spawn(move || {
+                match host_apps::launch(&argv, working_dir.as_deref(), terminal.as_deref()) {
+                    Ok(mut child) => {
+                        tracing::info!("host app: started {worker_label:?}");
+                        if let Err(e) = child.wait() {
+                            tracing::warn!("host app {worker_label:?}: wait failed: {e}");
+                        }
+                    }
+                    Err(e) => tracing::error!("host app: cannot start {worker_label:?}: {e}"),
+                }
+            })
+        {
+            tracing::error!("host app: cannot schedule {label:?}: {e}");
+        }
+    }
+
     /// Open Atlas, the file explorer (resolved at startup; its context menu uses the bus).
     pub fn open_atlas(&mut self) {
         let Some(bin) = self.atlas_bin.clone() else {
@@ -675,11 +1181,16 @@ impl Shell {
 
     /// Build or refresh every texture the frame will draw. Needs the renderer,
     /// so it runs before frames are opened.
-    pub fn prepare(&mut self, r: &mut GlesRenderer, size: Size<i32, Physical>) -> Res<()> {
+    pub fn prepare(
+        &mut self,
+        r: &mut GlesRenderer,
+        size: Size<i32, Physical>,
+        motion_mode: crate::fx::theme::MotionMode,
+    ) -> Res<()> {
         if self.dummy.is_none() {
             self.dummy = Some(r.import_memory(&[0, 0, 0, 255], Fourcc::Abgr8888, Size::<i32, BufferCoords>::from((1, 1)), false)?);
         }
-        self.prepare_background(r, size)?;
+        self.prepare_background(r, size, motion_mode)?;
         self.prepare_clock(r, size)?;
         self.prepare_dock(r, size)?;
         self.prepare_surface_header(r, size)?;
@@ -690,6 +1201,25 @@ impl Shell {
 
     pub fn font_size(&self) -> f32 {
         self.font.size
+    }
+
+    /// Pause time-based wallpaper work only while a fullscreen surface covers
+    /// this output. The accumulated active duration keeps shader motion from
+    /// jumping forward when fullscreen ends.
+    pub fn set_background_occluded(&mut self, occluded: bool) {
+        if self.background_occluded == occluded {
+            return;
+        }
+        let now = Instant::now();
+        if occluded {
+            self.background_occluded_since = Some(now);
+        } else if let Some(paused_at) = self.background_occluded_since.take() {
+            if let Some(started) = self.desktop_reveal_start.as_mut() {
+                *started += now.saturating_duration_since(paused_at);
+            }
+        }
+        self.background_occluded = occluded;
+        self.background_shader_last_tick = now;
     }
 
     pub fn glass_enabled(&self) -> bool {
@@ -753,10 +1283,83 @@ impl Shell {
         if self.legacy_scene { (BgMode::Solid, Some([25, 25, 25])) } else { (self.bg.mode, None) }
     }
 
-    fn prepare_background(&mut self, r: &mut GlesRenderer, size: Size<i32, Physical>) -> Res<()> {
+    fn prepare_background(
+        &mut self,
+        r: &mut GlesRenderer,
+        size: Size<i32, Physical>,
+        motion_mode: crate::fx::theme::MotionMode,
+    ) -> Res<()> {
         let (mode, fixed) = self.bg_mode();
+        if mode == BgMode::Video && !self.bg.video.is_empty() {
+            if self
+                .bg_video
+                .as_ref()
+                .is_none_or(|p| p.path() != self.bg.video)
+            {
+                self.bg_video = Some(video::Player::start(
+                    self.bg.video.clone(),
+                    self.bg.video_speed,
+                ));
+                self.bg_video_tex = None;
+            }
+            if let Some(player) = &self.bg_video {
+                let motion_scale = match motion_mode {
+                    crate::fx::theme::MotionMode::Off => 0.0,
+                    crate::fx::theme::MotionMode::Reduced => 0.25,
+                    crate::fx::theme::MotionMode::Full => 1.0,
+                };
+                let visibility_scale = if self.background_occluded { 0.0 } else { 1.0 };
+                player.set_speed(self.bg.video_speed * motion_scale * visibility_scale);
+                if let Some(error) = player.take_error() {
+                    tracing::warn!("{error}");
+                }
+                if let Some(frame) = player.take_latest() {
+                    self.bg_video_tex = Some(r.import_memory(
+                        &frame.rgba,
+                        Fourcc::Abgr8888,
+                        Size::<i32, BufferCoords>::from((frame.width as i32, frame.height as i32)),
+                        false,
+                    )?);
+                }
+            }
+            if self.bg_video_tex.is_none() {
+                let h = size.h.max(1) as usize;
+                let key = format!("video-fallback{:?}{:?}{h}", self.bg.top, self.bg.bottom);
+                if !self.bg_tex.as_ref().is_some_and(|(old, _)| *old == key) {
+                    let pix = gradient_strip(self.bg.top, self.bg.bottom, h);
+                    let tex = r.import_memory(
+                        &pix,
+                        Fourcc::Abgr8888,
+                        Size::<i32, BufferCoords>::from((1, h as i32)),
+                        false,
+                    )?;
+                    self.bg_tex = Some((key, tex));
+                }
+            } else {
+                self.bg_tex = None;
+            }
+            return Ok(());
+        } else {
+            self.bg_video = None;
+            self.bg_video_tex = None;
+        }
         if mode == BgMode::Shader {
-            self.bg_tex = None;
+            if self.background_occluded {
+                let h = size.h.max(1) as usize;
+                let key = format!("shader-paused{:?}{:?}{h}", self.bg.top, self.bg.bottom);
+                if !self.bg_tex.as_ref().is_some_and(|(old, _)| *old == key) {
+                    let pix = gradient_strip(self.bg.top, self.bg.bottom, h);
+                    let tex = r.import_memory(
+                        &pix,
+                        Fourcc::Abgr8888,
+                        Size::<i32, BufferCoords>::from((1, h as i32)),
+                        false,
+                    )?;
+                    self.bg_tex = Some((key, tex));
+                }
+            } else {
+                self.bg_tex = None;
+            }
             return Ok(());
         }
         let stamp = if mode == BgMode::Image { self.image_mtime() } else { None };
@@ -766,6 +1369,7 @@ impl Shell {
         }
         let (w, h) = (size.w.max(1) as usize, size.h.max(1) as usize);
         let (pix, tw, th) = match mode {
+            BgMode::Video => (gradient_strip(self.bg.top, self.bg.bottom, h), 1, h),
             BgMode::Image => match load_cover(&self.bg.image, w, h) {
                 Ok(p) => (p, w, h),
                 Err(e) => {
@@ -871,7 +1475,19 @@ impl Shell {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let key = format!("{}x{}|{:?}|{}|{}|{}|{}", l.panel.w, l.panel.h, self.hover, self.rev, self.glass_on, self.scale, arriving);
+        let (pop, _) = self.dock_pop();
+        let key = format!(
+            "{}x{}|{}|{}|{:?}|{}|{}|{}|{}",
+            l.panel.w,
+            l.panel.h,
+            l.first_item,
+            pop,
+            self.hover,
+            self.rev,
+            self.glass_on,
+            self.scale,
+            arriving
+        );
         if self.dock_tex.as_ref().is_some_and(|(k, _)| *k == key) {
             return Ok(());
         }
@@ -902,18 +1518,40 @@ impl Shell {
         let tile_spec = FontSpec::new(self.font.size * 1.15).bold();
         let (met, tmet) = (self.text.metrics(&spec), self.text.metrics(&tile_spec));
         for (i, r) in l.items.iter().enumerate() {
-            let Some(item) = self.items.get(i) else { break };
-            let (lx, ly) = (r.x - l.panel.x, r.y - l.panel.y);
+            let item_index = l.first_item + i;
+            let Some(item) = self.items.get(item_index) else {
+                break;
+            };
+            let (lx, mut ly) = (r.x - l.panel.x, r.y - l.panel.y);
             // An arriving item's pill is still growing, so its contents fade in rather than
             // being drawn full-strength into a slot too narrow to hold them.
-            let t = match self.item_departure(&item.id) {
-                Some(d) => 1.0 - d,
-                None => self.item_arrival(&item.id).unwrap_or(1.0),
-            };
+            let departure = self.item_departure(&item.id);
+            let arrival = self.item_arrival(&item.id);
+            let t = departure
+                .map(|d| 1.0 - d)
+                .unwrap_or_else(|| arrival.unwrap_or(1.0));
+            let travel = departure.unwrap_or_else(|| 1.0 - arrival.unwrap_or(1.0));
+            ly += (travel * self.dev(13.0) as f32).round() as i32;
             let fade = |a: u8| ((a as f32) * t) as u8;
             let dim = !item.clickable || !item.problem.is_empty();
-            if self.hover == Some(i) && !dim {
-                c.round_rect(lx, ly, r.w, r.h, item_h as f32 * 0.3, [hov[0], hov[1], hov[2], (self.dock.hover_strength * 255.0) as u8]);
+            if self.hover == Some(item_index) && !dim {
+                let glow = (self.dock.hover_strength * 255.0) as u8;
+                c.round_rect(
+                    lx - 3,
+                    ly - 2,
+                    r.w + 6,
+                    r.h + 4,
+                    item_h as f32 * 0.38,
+                    [hov[0], hov[1], hov[2], glow / 4],
+                );
+                c.round_rect(
+                    lx,
+                    ly,
+                    r.w,
+                    r.h,
+                    item_h as f32 * 0.3,
+                    [hov[0], hov[1], hov[2], glow / 2],
+                );
             }
             if dim {
                 let y = ((ly as f32 + r.h as f32 / 2.0) / s as f32) - (met.ascent + met.descent) / 2.0;
@@ -928,7 +1566,56 @@ impl Shell {
             let ty = ((ly + m) as f32 + tile as f32 / 2.0) / s as f32 - (tmet.ascent + tmet.descent) / 2.0;
             self.text.draw(&mut c, tx, ty, &initial, &tile_spec, [255, 255, 255, fade(255)], s);
             let y = (ly as f32 + r.h as f32 / 2.0) / s as f32 - (met.ascent + met.descent) / 2.0;
-            self.text.draw(&mut c, (lx + m + tile + m) as f32 / s as f32, y, &item.label, &spec, [text[0], text[1], text[2], fade(255)], s);
+            let label_room = (r.w - layout::pill_width(item_h, 0)).max(0) as f32 / s as f32;
+            if label_room > 0.0 {
+                let shown = ellipsize(&mut self.text, &item.label, &spec, s, label_room);
+                if !shown.is_empty() {
+                    self.text.draw(
+                        &mut c,
+                        (lx + m + tile + m) as f32 / s as f32,
+                        y,
+                        &shown,
+                        &spec,
+                        [text[0], text[1], text[2], fade(255)],
+                        s,
+                    );
+                }
+            }
+        }
+        if let Some(hint) = l.scroll_hint {
+            let (x, y) = (hint.x - l.panel.x, hint.y - l.panel.y);
+            c.round_rect(
+                x,
+                y,
+                hint.w,
+                hint.h,
+                hint.h as f32 * 0.3,
+                [hov[0], hov[1], hov[2], 110],
+            );
+            let small = FontSpec::new(self.font.size * 0.76);
+            let metrics = self.text.metrics(&small);
+            let label = "scroll";
+            let width = self.text.string_width(label, &small, s);
+            let tx = (x as f32 + (hint.w as f32 - width * s as f32) / 2.0) / s as f32;
+            let ty = (y as f32 + hint.h as f32 / 2.0) / s as f32
+                - (metrics.ascent + metrics.descent) / 2.0;
+            self.text.draw(
+                &mut c,
+                tx,
+                ty,
+                label,
+                &small,
+                [text[0], text[1], text[2], 220],
+                s,
+            );
+        }
+        let (alpha, _) = self.dock_pop();
+        if alpha < 1.0 {
+            for px in c.rgba.chunks_exact_mut(4) {
+                for channel in px {
+                    *channel = (*channel as f32 * alpha).round() as u8;
+                }
+            }
         }
         c
     }
@@ -939,15 +1626,36 @@ impl Shell {
     pub fn draw_background(&mut self, f: &mut GlesFrame<'_, '_>, bg_prog: &GlesTexProgram, size: Size<i32, Physical>, motion_mode: crate::fx::theme::MotionMode) -> Res<()> {
         let full = Rectangle::<i32, Physical>::from_size(size);
         let (mode, _) = self.bg_mode();
+        let now = Instant::now();
+        let elapsed = now
+            .duration_since(self.background_shader_last_tick)
+            .as_secs_f32();
+        self.background_shader_last_tick = now;
+        if mode == BgMode::Shader && !self.background_occluded && !self.freeze_time {
+            let motion_scale = match motion_mode {
+                crate::fx::theme::MotionMode::Full => 1.0,
+                crate::fx::theme::MotionMode::Reduced => 0.25,
+                crate::fx::theme::MotionMode::Off => 0.0,
+            };
+            self.background_shader_time += elapsed * self.bg.speed * motion_scale;
+        }
         if mode != BgMode::Shader {
             // Static image/gradient/solid backgrounds use the documented
             // instant fallback and do not retain a reveal clock.
             self.desktop_reveal_start = None;
         }
-        if mode == BgMode::Shader {
+        if mode == BgMode::Shader && !self.background_occluded {
             let tex = self.dummy.as_ref().ok_or("no placeholder texture")?;
-            let t = if self.freeze_time { 0.0 } else { self.start.elapsed().as_secs_f32() * self.bg.speed };
-            let (top, bottom, accent) = (oklab_to_srgb(self.bg.top), oklab_to_srgb(self.bg.bottom), oklab_to_srgb(self.bg.accent));
+            let t = if self.freeze_time {
+                0.0
+            } else {
+                self.background_shader_time
+            };
+            let (top, bottom, accent) = (
+                oklab_to_srgb(self.bg.top),
+                oklab_to_srgb(self.bg.bottom),
+                oklab_to_srgb(self.bg.accent),
+            );
             let reveal = match motion_mode {
                 crate::fx::theme::MotionMode::Off => {
                     self.desktop_reveal_start = None;
@@ -969,7 +1677,64 @@ impl Shell {
                 Uniform::new("aperture", aperture),
             ];
             let src = Rectangle::<f64, BufferCoords>::from_size((1.0, 1.0).into());
-            f.render_texture_from_to(tex, src, full, &[full], &[], Transform::Normal, 1.0, Some(bg_prog), &u)?;
+            f.render_texture_from_to(
+                tex,
+                src,
+                full,
+                &[full],
+                &[],
+                Transform::Normal,
+                1.0,
+                Some(bg_prog),
+                &u,
+            )?;
+        } else if mode == BgMode::Video {
+            if let Some(tex) = &self.bg_video_tex {
+                use smithay::backend::renderer::Texture;
+                let ts = tex.size();
+                let out_aspect = size.w.max(1) as f64 / size.h.max(1) as f64;
+                let video_aspect = ts.w.max(1) as f64 / ts.h.max(1) as f64;
+                let (sw, sh) = if video_aspect > out_aspect {
+                    ((ts.h as f64 * out_aspect).round(), ts.h as f64)
+                } else {
+                    (ts.w as f64, (ts.w as f64 / out_aspect).round())
+                };
+                let src = Rectangle::<f64, BufferCoords>::new(
+                    (
+                        ((ts.w as f64 - sw) / 2.0).max(0.0),
+                        ((ts.h as f64 - sh) / 2.0).max(0.0),
+                    )
+                        .into(),
+                    (sw.max(1.0), sh.max(1.0)).into(),
+                );
+                f.render_texture_from_to(
+                    tex,
+                    src,
+                    full,
+                    &[full],
+                    &[],
+                    Transform::Normal,
+                    1.0,
+                    None,
+                    &[],
+                )?;
+            } else if let Some((_, tex)) = &self.bg_tex {
+                use smithay::backend::renderer::Texture;
+                let ts = tex.size();
+                let src =
+                    Rectangle::<f64, BufferCoords>::from_size((ts.w as f64, ts.h as f64).into());
+                f.render_texture_from_to(
+                    tex,
+                    src,
+                    full,
+                    &[full],
+                    &[],
+                    Transform::Normal,
+                    1.0,
+                    None,
+                    &[],
+                )?;
+            }
         } else if let Some((_, tex)) = &self.bg_tex {
             use smithay::backend::renderer::Texture;
             let ts = tex.size();
@@ -990,7 +1755,22 @@ impl Shell {
     /// Where the dock panel is and its texture, when there is one to draw.
     pub fn dock_draw(&self, size: Size<i32, Physical>) -> Option<(&GlesTexture, Rect)> {
         let (_, tex) = self.dock_tex.as_ref()?;
-        Some((tex, self.layout(size.w, size.h).panel))
+        let panel = self.layout(size.w, size.h).panel;
+        let (_, scale) = self.dock_pop();
+        if scale >= 1.0 {
+            return Some((tex, panel));
+        }
+        let w = (panel.w as f32 * scale).round() as i32;
+        let h = (panel.h as f32 * scale).round() as i32;
+        Some((
+            tex,
+            Rect {
+                x: panel.x + (panel.w - w) / 2,
+                y: panel.y + (panel.h - h) / 2,
+                w,
+                h,
+            },
+        ))
     }
 
     pub fn dock_radius(&self) -> f32 {
@@ -1001,6 +1781,28 @@ impl Shell {
         let c = crate::render::CLEAR;
         Color32F::new(c[0], c[1], c[2], 1.0)
     }
+}
+
+/// Fit a dock label to its share of a crowded row while retaining the tile.
+fn ellipsize(text: &mut TextSystem, value: &str, spec: &FontSpec, scale: f64, max: f32) -> String {
+    if text.string_width(value, spec, scale) <= max {
+        return value.to_string();
+    }
+    if text.string_width("…", spec, scale) > max {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in value.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push('…');
+        if text.string_width(&candidate, spec, scale) > max {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 /// A texture over `dst` (device pixels) at `alpha`, whatever the texture's own size.

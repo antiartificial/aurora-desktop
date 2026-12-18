@@ -43,6 +43,7 @@ pub fn spawn(handle: &LoopHandle<'static, Aurora>, sock: PathBuf) {
     let _ = handle.insert_source(rx, |ev, _, state| {
         if let channel::Event::Msg(s) = ev {
             state.indicator.on_snapshot(s);
+            state.request_winit_redraw();
         }
     });
     let _ = std::thread::Builder::new().name("indicator-bus".into()).spawn(move || run(sock, tx));

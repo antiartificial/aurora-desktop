@@ -15,7 +15,7 @@ use smithay::{
         wayland_protocols::xdg::{decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode, shell::server::xdg_toplevel},
         wayland_server::{Resource, protocol::wl_surface::WlSurface},
     },
-    utils::{Logical, Point, Rectangle, Serial},
+    utils::{Logical, Point, Rectangle, Serial, Size},
     wayland::{
         compositor::{get_parent, with_states},
         seat::WaylandFocus,
@@ -111,7 +111,20 @@ impl Aurora {
         w.x11_surface().is_some_and(|x| x.is_maximized())
     }
 
-    fn size_hints(&self, w: &Window) -> (smithay::utils::Size<i32, Logical>, smithay::utils::Size<i32, Logical>) {
+    pub fn is_fullscreen(&self, w: &Window) -> bool {
+        if let Some(t) = w.toplevel() {
+            return t.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Fullscreen));
+        }
+        w.x11_surface().is_some_and(|x| x.is_fullscreen())
+    }
+
+    fn size_hints(
+        &self,
+        w: &Window,
+    ) -> (
+        smithay::utils::Size<i32, Logical>,
+        smithay::utils::Size<i32, Logical>,
+    ) {
         if let Some(t) = w.toplevel() {
             return with_states(t.wl_surface(), |s| {
                 let mut g = s.cached_state.get::<SurfaceCachedState>();
@@ -354,6 +367,85 @@ impl Aurora {
         tracing::info!("deco: {} {:?} -> {:?}", if on { "maximised" } else { "restored" }, self.window_title(w), if on { Some(area) } else { back });
     }
 
+    /// Recover a window from a size or placement that has become awkward. Used by the
+    /// window context menu and the desktop's emergency recovery action.
+    pub fn recover_window(&mut self, w: &Window, cascade: usize) {
+        let area = self.usable_area();
+        let bar = if self.decorated(w) {
+            self.shell.deco_height()
+        } else {
+            0
+        };
+        let room_h = (area.size.h - bar).max(1);
+        let desired = Size::<i32, Logical>::from((
+            (area.size.w * 4 / 5).max(320.min(area.size.w.max(1))),
+            (room_h * 4 / 5).max(220.min(room_h)),
+        ));
+        let (min_size, max_size) = if let Some(t) = w.toplevel() {
+            with_states(t.wl_surface(), |states| {
+                let mut guard = states.cached_state.get::<SurfaceCachedState>();
+                let data = guard.current();
+                (data.min_size, data.max_size)
+            })
+        } else if let Some(x) = w.x11_surface() {
+            (
+                x.min_size().unwrap_or_default(),
+                x.max_size().unwrap_or_default(),
+            )
+        } else {
+            (Size::from((1, 1)), Size::from((0, 0)))
+        };
+        let max_w = if max_size.w == 0 {
+            i32::MAX
+        } else {
+            max_size.w.max(1)
+        };
+        let max_h = if max_size.h == 0 {
+            i32::MAX
+        } else {
+            max_size.h.max(1)
+        };
+        let size = Size::from((
+            desired.w.max(min_size.w.max(1)).min(max_w),
+            desired.h.max(min_size.h.max(1)).min(max_h),
+        ));
+
+        if let Some(t) = w.toplevel() {
+            t.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Maximized);
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+                state.states.unset(xdg_toplevel::State::Resizing);
+                state.size = Some(size);
+            });
+            t.send_pending_configure();
+        } else if let Some(x) = w.x11_surface() {
+            let rect = Rectangle::new(
+                self.constrain(
+                    w,
+                    Point::from((
+                        area.loc.x + (area.size.w - size.w) / 2,
+                        area.loc.y + bar + (room_h - size.h) / 2,
+                    )),
+                    size,
+                ),
+                size,
+            );
+            let _ = x.configure(rect);
+        }
+
+        if let Some(key) = win_key(w) {
+            self.deco.restore.remove(&key);
+        }
+        let offset = (cascade as i32 % 5) * CASCADE_STEP;
+        let loc = Point::from((
+            area.loc.x + (area.size.w - size.w) / 2 + offset,
+            area.loc.y + bar + (room_h - size.h) / 2 + offset,
+        ));
+        let loc = self.constrain(w, loc, size);
+        self.space.map_element(w.clone(), loc, false);
+        self.focus_window(w);
+    }
+
     // ---- placement -----------------------------------------------------------------------
 
     /// The lowest a client's origin may be: its bar sits above it, and the bar stays in the usable area.
@@ -387,24 +479,48 @@ impl Aurora {
             (area.size.h - bar).max(1),
         ));
         let have = w.geometry().size;
-        if have.w <= room.w && have.h <= room.h {
-            return false;
-        }
-        let surf = smithay::reexports::wayland_server::protocol::wl_surface::WlSurface::clone(xdg.wl_surface());
-        let min = smithay::wayland::compositor::with_states(&surf, |states| {
-            let mut guard = states.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
-            guard.current().min_size
+        let surf = smithay::reexports::wayland_server::protocol::wl_surface::WlSurface::clone(
+            xdg.wl_surface(),
+        );
+        let (min, max) = smithay::wayland::compositor::with_states(&surf, |states| {
+            let mut guard = states
+                .cached_state
+                .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+            let current = guard.current();
+            (current.min_size, current.max_size)
         });
+        // Keep a usable floor on first map too. Respect a client's tighter maximum
+        // and a small output, so a constrained app is never forced beyond what fits.
+        const SAFE_MIN_W: i32 = 320;
+        const SAFE_MIN_H: i32 = 220;
+        let max_w = if max.w == 0 {
+            room.w
+        } else {
+            max.w.max(1).min(room.w)
+        };
+        let max_h = if max.h == 0 {
+            room.h
+        } else {
+            max.h.max(1).min(room.h)
+        };
+        let min_w = min.w.max(SAFE_MIN_W.min(room.w)).max(1).min(max_w);
+        let min_h = min.h.max(SAFE_MIN_H.min(room.h)).max(1).min(max_h);
         let want = smithay::utils::Size::<i32, smithay::utils::Logical>::from((
-            have.w.min(room.w).max(min.w.max(1)),
-            have.h.min(room.h).max(min.h.max(1)),
+            have.w.clamp(min_w, max_w),
+            have.h.clamp(min_h, max_h),
         ));
         if want == have {
             return false;
         }
         tracing::info!(
-            "place: {:?} asked for {}x{} with {}x{} usable; configured down to {}x{}",
-            self.window_title(w), have.w, have.h, room.w, room.h, want.w, want.h
+            "place: {:?} asked for {}x{} with {}x{} usable; configured to safe size {}x{}",
+            self.window_title(w),
+            have.w,
+            have.h,
+            room.w,
+            room.h,
+            want.w,
+            want.h
         );
         xdg.with_pending_state(|st| st.size = Some(want));
         xdg.send_pending_configure();
@@ -448,6 +564,13 @@ impl Aurora {
             return;
         }
         self.deco.unplaced.remove(&key);
+        // Fullscreen surfaces have already been configured to the output by
+        // the xdg/X11 fullscreen path. The ordinary work-area fit below would
+        // otherwise shrink an initial fullscreen commit to the Deskbar's
+        // work area, leaving the fullscreen state and its geometry at odds.
+        if self.is_fullscreen(&w) {
+            return;
+        }
         // A window that does not FIT is configured down before it is placed.
         //
         // `placement` clamps the origin, and a clamp cannot help a window taller than the space
@@ -470,6 +593,32 @@ impl Aurora {
         if self.persist.as_ref().is_some_and(|p| p.was_restored(&root.id())) {
             // It was put back where it was left. It still takes its slot in the cascade, so where the NEXT window
             // goes does not depend on whether the placement memory got to this one before its first commit or after.
+            // A work-area change (for example, enabling the Deskbar) must not leave the restored client
+            // underneath that panel. Keep its saved size if it still fits; otherwise request the largest
+            // size the current work area allows before clamping its position.
+            let area = self.usable_area();
+            let bar = if self.decorated(&w) {
+                self.shell.deco_height()
+            } else {
+                0
+            };
+            let room = smithay::utils::Size::<i32, Logical>::from((
+                area.size.w.max(1),
+                (area.size.h - bar).max(1),
+            ));
+            if size.w > room.w || size.h > room.h {
+                self.fit_to_usable(&w);
+            }
+            let size = w.geometry().size;
+            if let Some(loc) = self.space.element_location(&w) {
+                let max_x = (area.loc.x + area.size.w - size.w).max(area.loc.x);
+                let top = area.loc.y + bar;
+                let max_y = (area.loc.y + area.size.h - size.h).max(top);
+                let fitted = Point::from((loc.x.clamp(area.loc.x, max_x), loc.y.clamp(top, max_y)));
+                if fitted != loc {
+                    self.space.map_element(w.clone(), fitted, false);
+                }
+            }
             self.deco.cascade += 1;
             return;
         }

@@ -89,6 +89,111 @@ pub fn present_texture(
     Ok(())
 }
 
+fn draw_frame(
+    state: &mut Aurora,
+    backend: &mut winit::WinitGraphicsBackend<GlesRenderer>,
+    output: &Output,
+    off: &mut Option<Offscreen2>,
+    damage_tracker: &mut OutputDamageTracker,
+    present_window: bool,
+) {
+    crate::dnd::tick(state);
+    let size = backend.window_size();
+    if size.w <= 0 || size.h <= 0 {
+        state.request_winit_redraw();
+        return;
+    }
+    // `window_size()` reads the live window, which can be ahead of the last
+    // Resized event: keep the output mode equal to the size drawn now.
+    if output.current_mode().map(|m| m.size) != Some(size) {
+        output.change_current_state(
+            Some(Mode {
+                size,
+                refresh: 60_000,
+            }),
+            None,
+            None,
+            None,
+        );
+        state.update_capture_constraints(output);
+    }
+    let full = Rectangle::<i32, Physical>::from_size(size);
+    let drew = if let Some(o) = off.as_mut() {
+        // Finish context B's work before context A samples its shared texture.
+        if o.size != size {
+            match new_target(&mut o.renderer, size) {
+                Ok(t) => {
+                    o.target = t;
+                    o.size = size;
+                }
+                Err(e) => tracing::error!("winit: cannot resize the offscreen target: {e}"),
+            }
+        }
+        if o.size == size {
+            match o.renderer.bind(&mut o.target) {
+                Ok(mut fb) => {
+                    render::render_and_capture(
+                        state,
+                        &mut o.renderer,
+                        &mut fb,
+                        output,
+                        damage_tracker,
+                        size,
+                    );
+                }
+                Err(e) => tracing::error!("winit: cannot bind the offscreen target: {e}"),
+            }
+            let _ = o.renderer.with_context(|gl| unsafe { gl.Finish() });
+        }
+        if !present_window {
+            false
+        } else if o.size != size {
+            false
+        } else {
+            match backend.bind() {
+                Ok((renderer, mut window)) => {
+                    if let Err(e) = present_texture(renderer, &mut window, &o.target, size) {
+                        tracing::error!("winit: drawing the frame into the window failed: {e}");
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::error!("winit: cannot bind the window, stopping: {e}");
+                    state.loop_signal.stop();
+                    false
+                }
+            }
+        }
+    } else if present_window {
+        match backend.bind() {
+            Ok((renderer, mut window)) => {
+                render::render_direct(state, renderer, &mut window, output, damage_tracker, size);
+                true
+            }
+            Err(e) => {
+                tracing::error!("winit: cannot bind the window, stopping: {e}");
+                state.loop_signal.stop();
+                false
+            }
+        }
+    } else {
+        state.fail_pending();
+        false
+    };
+    if drew {
+        if let Err(e) = backend.submit(Some(&[full])) {
+            let why = match e {
+                SwapBuffersError::ContextLost(e) => format!("context lost: {e}"),
+                e => format!("swap: {e}"),
+            };
+            tracing::error!("winit: presenting failed, stopping: {why}");
+            state.loop_signal.stop();
+            return;
+        }
+    }
+    render::after_frame(state, output);
+}
+
 /// The host window's Wayland `app_id` and the basename of its `.desktop` file.
 pub const APP_ID: &str = "org.aurora.Desktop";
 
@@ -110,7 +215,7 @@ pub fn init_winit(
         .with_platform_attributes(Box::new(
             WindowAttributesWayland::default().with_name(APP_ID, APP_ID),
         ));
-    let (mut backend, winit) = winit::init_from_attributes::<GlesRenderer>(attributes)?;
+    let (mut backend, mut winit) = winit::init_from_attributes::<GlesRenderer>(attributes)?;
     let win_size = backend.window_size();
     // winit's wl_display, for the drag-and-drop bridge (src/dnd). Absent on an X11 host.
     {
@@ -173,106 +278,91 @@ pub fn init_winit(
     // CHANGE and not on every pointer sample.
     let mut shown_cursor = crate::cursor::Shape::Default;
 
-    event_loop.handle().insert_source(winit, move |event, _, state| {
-        match event {
-            WinitEvent::Resized { size, scale_factor } => {
-                tracing::debug!("winit: resized to {}x{} physical (host scale {scale_factor})", size.w, size.h);
-                output.change_current_state(Some(Mode { size, refresh: 60_000 }), None, None, None);
-                state.set_host_scale(&output, scale_factor);
-                state.update_capture_constraints(&output);
-            }
-            WinitEvent::Input(event) => {
-                state.process_input_event(event);
-                // Apply the pointer shape the motion just decided. Only when it CHANGES: winit
-                // forwards every set_cursor to the host compositor, and doing that per motion
-                // event would be a request per pointer sample.
-                if state.cursor != shown_cursor {
-                    shown_cursor = state.cursor;
-                    backend.window().set_cursor(shown_cursor.icon().into());
-                }
-            }
-            WinitEvent::Redraw => {
-                crate::dnd::tick(state);
-                let size = backend.window_size();
-                if size.w <= 0 || size.h <= 0 {
-                    backend.window().request_redraw();
-                    return;
-                }
-                // `window_size()` reads the live window, which can be ahead of
-                // the last Resized event: keep the output mode (and the capture
-                // constraints derived from it) equal to the size drawn now.
-                if output.current_mode().map(|m| m.size) != Some(size) {
-                    output.change_current_state(Some(Mode { size, refresh: 60_000 }), None, None, None);
-                    state.update_capture_constraints(&output);
-                }
-                let full = Rectangle::<i32, Physical>::from_size(size);
-                let drew = if let Some(o) = off.as_mut() {
-                    // 1. All of B's work, finished.
-                    if o.size != size {
-                        match new_target(&mut o.renderer, size) {
-                            Ok(t) => { o.target = t; o.size = size; }
-                            Err(e) => tracing::error!("winit: cannot resize the offscreen target: {e}"),
+    // Do not register WinitEventLoop as a calloop source: its before_sleep hook
+    // pumps the host loop before polling, which can block indefinitely on some
+    // host compositors and starve the nested Wayland listener. Poll it from a
+    // calloop timer instead; dispatch_new_events is nonblocking and drains the
+    // host events on a bounded cadence without tying client service to redraws.
+    let pump_interval = std::time::Duration::from_millis(16);
+    event_loop.handle().insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(pump_interval),
+        move |_, _, state| {
+            let mut host_redraw = false;
+            winit.dispatch_new_events(|event| {
+                match event {
+                    WinitEvent::Resized { size, scale_factor } => {
+                        tracing::debug!(
+                            "winit: resized to {}x{} physical (host scale {scale_factor})",
+                            size.w,
+                            size.h
+                        );
+                        output.change_current_state(
+                            Some(Mode {
+                                size,
+                                refresh: 60_000,
+                            }),
+                            None,
+                            None,
+                            None,
+                        );
+                        state.set_host_scale(&output, scale_factor);
+                        state.update_capture_constraints(&output);
+                        state.request_winit_redraw();
+                    }
+                    WinitEvent::Input(event) => {
+                        state.process_input_event(event);
+                        state.request_winit_redraw();
+                        // Apply the pointer shape the motion just decided. Only when it CHANGES: winit
+                        // forwards every set_cursor to the host compositor, and doing that per motion
+                        // event would be a request per pointer sample.
+                        if state.cursor != shown_cursor {
+                            shown_cursor = state.cursor;
+                            backend.window().set_cursor(shown_cursor.icon().into());
                         }
                     }
-                    if o.size == size {
-                        match o.renderer.bind(&mut o.target) {
-                            Ok(mut fb) => render::render_and_capture(state, &mut o.renderer, &mut fb, &output, &mut damage_tracker, size),
-                            Err(e) => tracing::error!("winit: cannot bind the offscreen target: {e}"),
-                        }
-                        // Make the shared texture complete before A samples it.
-                        let _ = o.renderer.with_context(|gl| unsafe { gl.Finish() });
+                    WinitEvent::Redraw => {
+                        host_redraw = true;
                     }
-                    // 2. Only now A: bind the window, one texture, swap. If the
-                    // target could not be resized, skip the frame rather than
-                    // sample a texture of the wrong size.
-                    if o.size != size {
-                        false
-                    } else { match backend.bind() {
-                        Ok((renderer, mut window)) => {
-                            if let Err(e) = present_texture(renderer, &mut window, &o.target, size) {
-                                tracing::error!("winit: drawing the frame into the window failed: {e}");
-                            }
-                            true
-                        }
-                        Err(e) => {
-                            tracing::error!("winit: cannot bind the window, stopping: {e}");
-                            state.loop_signal.stop();
-                            false
-                        }
-                    } }
-                } else {
-                    // One bind, one render, one swap, and nothing in between that
-                    // could make the context current without the surface.
-                    match backend.bind() {
-                        Ok((renderer, mut window)) => {
-                            render::render_direct(state, renderer, &mut window, &output, &mut damage_tracker, size);
-                            true
-                        }
-                        Err(e) => {
-                            tracing::error!("winit: cannot bind the window, stopping: {e}");
-                            state.loop_signal.stop();
-                            false
-                        }
-                    }
+                    WinitEvent::CloseRequested => state.loop_signal.stop(),
+                    _ => (),
                 };
-                if drew {
-                    if let Err(e) = backend.submit(Some(&[full])) {
-                        let why = match e {
-                            SwapBuffersError::ContextLost(e) => format!("context lost: {e}"),
-                            e => format!("swap: {e}"),
-                        };
-                        tracing::error!("winit: presenting failed, stopping: {why}");
-                        state.loop_signal.stop();
-                        return;
-                    }
-                }
-                render::after_frame(state, &output);
+            });
+            if state.shell.take_host_app_menu_refresh_request() {
+                state.request_winit_redraw();
+            }
+            // Never submit a frame directly from the timer: swap can wait for
+            // the host frame callback, which this same event loop must dispatch.
+            // Ask winit for a redraw and render only on its Redraw event. This
+            // also coalesces several client/input changes into one frame.
+            let state_redraw = state.take_winit_redraw_request();
+            let capture_pending = state.capture_pending();
+            if host_redraw {
+                draw_frame(
+                    state,
+                    &mut backend,
+                    &output,
+                    &mut off,
+                    &mut damage_tracker,
+                    true,
+                );
+            } else if capture_pending {
+                // Capture from the offscreen target without swapping the host
+                // window. A hidden nested window may block on its host frame
+                // callback; that must not hold a capture client or calloop.
+                draw_frame(
+                    state,
+                    &mut backend,
+                    &output,
+                    &mut off,
+                    &mut damage_tracker,
+                    false,
+                );
+            } else if state_redraw {
                 backend.window().request_redraw();
             }
-            WinitEvent::CloseRequested => state.loop_signal.stop(),
-            _ => (),
-        };
-    })?;
+            smithay::reexports::calloop::timer::TimeoutAction::ToDuration(pump_interval)
+        },
+    )?;
 
     Ok(())
 }

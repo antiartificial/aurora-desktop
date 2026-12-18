@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use smithay::{
     backend::renderer::{
         damage::OutputDamageTracker,
-        element::surface::WaylandSurfaceRenderElement,
+        element::{Element, surface::WaylandSurfaceRenderElement},
         gles::{GlesRenderer, GlesTarget},
     },
     output::Output,
@@ -18,6 +18,69 @@ use crate::{Aurora, stats::{Phase, Sample, ms}};
 
 /// Background colour behind windows.
 pub const CLEAR: [f32; 4] = [0.1, 0.1, 0.1, 1.0];
+
+/// Whether opaque client pixels from a mapped fullscreen window cover this
+/// output. Protocol state and window geometry alone do not prove occlusion.
+fn fullscreen_covers_output(
+    state: &Aurora,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    size: Size<i32, Physical>,
+) -> bool {
+    let Some(out) = state.space.output_geometry(output) else {
+        return false;
+    };
+    let scale = output.current_scale().fractional_scale();
+    let output_area = smithay::utils::Rectangle::<i32, Physical>::from_size(size);
+    state.space.elements().any(|window| {
+        if !state.is_fullscreen(window) {
+            return false;
+        }
+        let Some(rect) = state.space.element_geometry(window) else {
+            return false;
+        };
+        let fills_output = rect.loc.x <= out.loc.x
+            && rect.loc.y <= out.loc.y
+            && rect.loc.x.saturating_add(rect.size.w) >= out.loc.x.saturating_add(out.size.w)
+            && rect.loc.y.saturating_add(rect.size.h) >= out.loc.y.saturating_add(out.size.h);
+        if !fills_output {
+            return false;
+        }
+
+        // Fullscreen protocol state and geometry do not guarantee opacity. Use
+        // the surface tree's declared opaque regions, including subsurfaces,
+        // and suspend the animated background only if they cover every output
+        // pixel. This also keeps translucent fullscreen clients live over the
+        // wallpaper.
+        let surface_loc = state.space.element_location(window).unwrap_or_default()
+            - out.loc
+            - window.geometry().loc;
+        let elements =
+            crate::fx::window_client_elements_alpha(renderer, window, surface_loc, scale, 1.0);
+        let scale = smithay::utils::Scale::from(scale);
+        let mut opaque_regions = Vec::with_capacity(8);
+        for element in &elements {
+            let geometry = element.geometry(scale);
+            for region in element.opaque_regions(scale) {
+                // Region coverage is only a scheduling hint. If a client
+                // supplies an unusually fragmented region, conservatively keep
+                // the wallpaper active rather than spend unbounded work here.
+                if opaque_regions.len() == 128 {
+                    return false;
+                }
+                opaque_regions.push(smithay::utils::Rectangle::<i32, Physical>::new(
+                    (
+                        geometry.loc.x.saturating_add(region.loc.x),
+                        geometry.loc.y.saturating_add(region.loc.y),
+                    )
+                        .into(),
+                    region.size,
+                ));
+            }
+        }
+        !crate::fx::has_uncovered_area(output_area, &opaque_regions)
+    })
+}
 
 /// Render into `framebuffer` and serve pending captures from it.
 pub fn render_and_capture(
@@ -33,21 +96,41 @@ pub fn render_and_capture(
     // Start this frame's fence-wait count from zero whether or not stats are on,
     // so turning them on does not report another frame's waits.
     let _ = crate::stats::take_waits();
+    state.finish_desktop_transition();
     state.fx.poll(renderer);
+    crate::atlas_panel_fx::sync_policy(state);
     state.sync_scale(output);
     state.shell.sync(&state.fx.theme);
-    let specs = if state.shell.deco_on() { state.deco_specs() } else { vec![] };
-    state.shell.set_decos(specs);
+    let fullscreen = fullscreen_covers_output(state, renderer, output, size);
+    state.shell.set_background_occluded(fullscreen);
+    let specs = if state.shell.deco_on() {
+        state.deco_specs()
+    } else {
+        vec![]
+    };
+    state.shell.set_decos(specs, state.fx.theme.motion.mode);
     state.deskbar_frame();
     state.apply_input_config();
     if state.overlay_up() {
         state.fx.switcher.open = false;
     }
     let mut done = false;
-    if state.fx.active(&state.shell) {
+    if state
+        .fx
+        .active(&state.shell, !state.atlas_panel_effects.is_empty())
+    {
         state.fx.phases.begin();
         let t = Instant::now();
-        let r = state.fx.render_scene(renderer, framebuffer, output, size, &state.space, &mut state.shell);
+        let r = state.fx.render_scene(
+            renderer,
+            framebuffer,
+            output,
+            size,
+            &state.space,
+            &mut state.shell,
+            &state.atlas_panel_effects,
+            fullscreen,
+        );
         if state.stats.is_some() {
             let p = &state.fx.phases;
             sample = Sample {
@@ -183,8 +266,11 @@ pub fn after_frame(state: &mut Aurora, output: &Output) {
     // What the output actually is, so the settings panel can report rather than describe.
     state.shell.refresh_mhz = output.current_mode().map_or(0, |m| m.refresh);
     state.shell.outputs = state.space.outputs().count().max(1);
-    state.shell.tick();
-    state.deskbar_tick();
+    let shell_changed = state.shell.tick();
+    let deskbar_changed = state.deskbar_tick();
+    if shell_changed || deskbar_changed {
+        state.request_winit_redraw();
+    }
     state.persist_tick();
     state.popups.cleanup();
     state.refocus_after_popup();

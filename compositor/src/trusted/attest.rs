@@ -162,14 +162,28 @@ mod tests {
 
     fn req() -> Request {
         Request {
-            request_id: "r1".into(), app: "a".into(), domain: "x".into(), domain_identity: "domain:x:1".into(),
-            verification: Verification::unchecked(), verb: "v".into(), effect: "destructive".into(), grants: vec!["rw /p (gesture)".into()], args: String::new(), request_sha256: String::new(),
+            kind: "approval".into(),
+            request_id: "r1".into(),
+            app: "a".into(),
+            domain: "x".into(),
+            domain_identity: "domain:x:1".into(),
+            verification: Verification::unchecked(),
+            verb: "v".into(),
+            effect: crate::trusted::socket::effect::DESTRUCTIVE.into(),
+            grants: vec!["rw /p (gesture)".into()],
+            changes: vec![],
+            change_labels: vec![],
+            change_page: 0,
+            change_pages: 0,
+            manifest_digest: String::new(),
+            args: String::new(),
+            request_sha256: String::new(),
         }
     }
 
     fn ev(from: &str, ts_ns: i128, verb: &str) -> Value {
         json!({"kind": "event", "topic": TOPIC, "from": from, "ts": format!("{ts_ns:019}-00000000000000000001"),
-               "payload": {"request_id": "r1", "app": "a", "verb": verb, "effect": "destructive", "grants": ["rw /p (gesture)"]}})
+               "payload": {"request_id": "r1", "app": "a", "verb": verb, "effect": crate::trusted::socket::effect::DESTRUCTIVE, "grants": ["rw /p (gesture)"]}})
     }
 
     #[test]
