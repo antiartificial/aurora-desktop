@@ -13,7 +13,7 @@ SIZE  ?= 1600x1000
 XWAYLAND ?= --xwayland
 
 .DEFAULT_GOAL := help
-.PHONY: help build desktop icon up env stop status test demos clean
+.PHONY: help build desktop icon up env stop status standalone test demos clean
 
 help:
 	@printf '\nAurora\n\n'
@@ -39,10 +39,15 @@ icon: ## install the launcher icon and .desktop entry for this user (Plasma task
 #
 # --display-file is the same problem in the other direction. The controller finds
 # the compositor's socket at $XDG_RUNTIME_DIR/aurora/display, which only aurora-up
-# used to write -- and here aurora-up runs with --no-compositor, so it never does.
+# used to write -- and here aurora-up runs with --no-compositor, so it never did.
 # Without it every dock launch "succeeded", the app ran, found no socket, and mapped
-# no window. The compositor writes the file itself now, because the socket name is
-# chosen at runtime and it is the only thing that knows it.
+# no window. The compositor writes the file itself now, and is its only writer,
+# because the socket name is chosen at runtime and it is the only thing that knows
+# it. The flag is no longer optional (it defaults to $XDG_RUNTIME_DIR/aurora/display),
+# so forgetting it cannot publish nothing -- but it is still spelled out HERE,
+# because this compositor runs with the HOST's XDG_RUNTIME_DIR and the controller
+# behind it runs under $(RUN)/xdg: the default would write the file where nothing
+# reads it.
 desktop: build ## open the desktop in a window on this host, with the stack behind it
 	@set -u; \
 	if [ -f '$(RUN)/ready' ] && [ -S '$(RUN)/bus.sock' ]; then \
@@ -95,7 +100,15 @@ stop: ## stop a stack started by `make desktop` and remove its domains and socke
 
 GOMODULES := $(shell go work edit -json | grep DiskPath | cut -d'"' -f4)
 
-test: ## the compositor suite and the Go module tests
+# go.work makes every module see every other one, so a module whose go.mod
+# understates its dependencies still builds here and the layering it declares is
+# never checked. Building with the workspace OFF is what proves each go.mod is
+# honest -- and, because a require cannot name a module that requires you back,
+# what keeps the module graph acyclic. Build only: it is the fast half of `test`.
+standalone: ## build every Go module with the workspace OFF (go.mod honesty / no cycles)
+	@set -e; for m in $(GOMODULES); do printf '== GOWORK=off go build %s\n' "$$m"; ( cd $$m && GOWORK=off go build ./... ); done
+
+test: standalone ## the compositor suite and the Go module tests
 	cd compositor && cargo test --release
 	@# One `go test ./...` from here matches NOTHING: go.work lists the modules and none of
 	@# them is the repo root, so the pattern fails with "directory prefix . does not contain

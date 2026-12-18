@@ -1,9 +1,14 @@
 module github.com/antiartificial/aurora/index
 
-go 1.27
+go 1.27.1
 
 replace github.com/antiartificial/aurora/bus => ../bus
 
 require github.com/antiartificial/aurora/bus v0.0.0
 
-require golang.org/x/sys v0.49.0 // indirect
+require (
+	github.com/antiartificial/aurora/contracts/object v0.0.0 // indirect
+	golang.org/x/sys v0.49.0 // indirect
+)
+
+replace github.com/antiartificial/aurora/contracts/object => ../contracts/object
