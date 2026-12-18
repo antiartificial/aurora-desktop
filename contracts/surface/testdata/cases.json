@@ -1,0 +1,529 @@
+{
+  "cases": [
+    {
+      "name": "empty-actions-encode-as-a-list",
+      "note": "A surface with no actions encodes actions as [], never null: Rust's Vec<Action> refuses null, so null would be readable by two of the three sides (surface.go:94).",
+      "accept": true,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": []
+      },
+      "canonical": "{\"app\":\"a\",\"title\":\"t\",\"actions\":[]}"
+    },
+    {
+      "name": "actions-sort-by-id",
+      "note": "Build order never reaches the wire: the same tree must produce the same bytes on every run, or a golden frame diff is worthless.",
+      "accept": true,
+      "descriptor": {
+        "app": "org.aurora.demo",
+        "title": "T",
+        "actions": [
+          {
+            "id": "zoom",
+            "label": "Zoom In",
+            "effect": "nominal"
+          },
+          {
+            "id": "open",
+            "label": "Open",
+            "effect": "read"
+          }
+        ],
+        "grants": [
+          "net.connect",
+          "fs.read"
+        ]
+      },
+      "canonical": "{\"app\":\"org.aurora.demo\",\"title\":\"T\",\"actions\":[{\"id\":\"open\",\"label\":\"Open\",\"effect\":\"read\"},{\"id\":\"zoom\",\"label\":\"Zoom In\",\"effect\":\"nominal\"}],\"grants\":[\"fs.read\",\"net.connect\"]}",
+      "expect_actions": [
+        {
+          "id": "open",
+          "grants": []
+        },
+        {
+          "id": "zoom",
+          "grants": []
+        }
+      ],
+      "expect_grants": [
+        "fs.read",
+        "net.connect"
+      ]
+    },
+    {
+      "name": "per-action-grants-sort",
+      "note": "Grants are sorted INSIDE each action, not only at surface level. Go and C++ do this; Rust sorted only the surface-level list, so one tree drew two different headers.",
+      "accept": true,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "rename",
+            "label": "Rename",
+            "effect": "write",
+            "grants": [
+              "fs:write",
+              "fs:read"
+            ]
+          }
+        ]
+      },
+      "canonical": "{\"app\":\"a\",\"title\":\"t\",\"actions\":[{\"id\":\"rename\",\"label\":\"Rename\",\"effect\":\"write\",\"grants\":[\"fs:read\",\"fs:write\"]}]}",
+      "expect_actions": [
+        {
+          "id": "rename",
+          "grants": [
+            "fs:read",
+            "fs:write"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "every-list-out-of-order-at-once",
+      "note": "Actions, per-action grants and surface grants all arrive reversed: one case that fails if any of the three sorts is missing.",
+      "accept": true,
+      "descriptor": {
+        "app": "org.example.atlas",
+        "title": "Atlas",
+        "actions": [
+          {
+            "id": "rename",
+            "label": "Rename",
+            "effect": "write",
+            "grants": [
+              "fs:write",
+              "fs:read"
+            ]
+          },
+          {
+            "id": "open",
+            "label": "Open",
+            "effect": "read"
+          }
+        ],
+        "grants": [
+          "fs:write",
+          "fs:read"
+        ]
+      },
+      "canonical": "{\"app\":\"org.example.atlas\",\"title\":\"Atlas\",\"actions\":[{\"id\":\"open\",\"label\":\"Open\",\"effect\":\"read\"},{\"id\":\"rename\",\"label\":\"Rename\",\"effect\":\"write\",\"grants\":[\"fs:read\",\"fs:write\"]}],\"grants\":[\"fs:read\",\"fs:write\"]}",
+      "expect_actions": [
+        {
+          "id": "open",
+          "grants": []
+        },
+        {
+          "id": "rename",
+          "grants": [
+            "fs:read",
+            "fs:write"
+          ]
+        }
+      ],
+      "expect_grants": [
+        "fs:read",
+        "fs:write"
+      ]
+    },
+    {
+      "name": "the-toolkit-tree",
+      "note": "The descriptor kits/ui's act:-named tree produces, with save's grants stated backwards. These are the bytes the toolkit already pins.",
+      "accept": true,
+      "descriptor": {
+        "app": "org.example.atlas",
+        "title": "Atlas",
+        "actions": [
+          {
+            "id": "delete",
+            "label": "Delete...",
+            "effect": "write"
+          },
+          {
+            "id": "open",
+            "label": "open",
+            "effect": "nominal"
+          },
+          {
+            "id": "peek",
+            "label": "peek",
+            "effect": "read"
+          },
+          {
+            "id": "save",
+            "label": "Save all",
+            "effect": "nominal",
+            "grants": [
+              "files:write",
+              "files:read"
+            ]
+          }
+        ],
+        "grants": [
+          "ui:write",
+          "ui:read"
+        ]
+      },
+      "canonical": "{\"app\":\"org.example.atlas\",\"title\":\"Atlas\",\"actions\":[{\"id\":\"delete\",\"label\":\"Delete...\",\"effect\":\"write\"},{\"id\":\"open\",\"label\":\"open\",\"effect\":\"nominal\"},{\"id\":\"peek\",\"label\":\"peek\",\"effect\":\"read\"},{\"id\":\"save\",\"label\":\"Save all\",\"effect\":\"nominal\",\"grants\":[\"files:read\",\"files:write\"]}],\"grants\":[\"ui:read\",\"ui:write\"]}",
+      "expect_actions": [
+        {
+          "id": "delete",
+          "grants": []
+        },
+        {
+          "id": "open",
+          "grants": []
+        },
+        {
+          "id": "peek",
+          "grants": []
+        },
+        {
+          "id": "save",
+          "grants": [
+            "files:read",
+            "files:write"
+          ]
+        }
+      ],
+      "expect_grants": [
+        "ui:read",
+        "ui:write"
+      ]
+    },
+    {
+      "name": "three-actions-in-reverse",
+      "note": "Neither the actions nor the surface grants are in order on the way in.",
+      "accept": true,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "zulu",
+            "label": "zulu",
+            "effect": "nominal"
+          },
+          {
+            "id": "alpha",
+            "label": "alpha",
+            "effect": "nominal"
+          },
+          {
+            "id": "mike",
+            "label": "mike",
+            "effect": "nominal"
+          }
+        ],
+        "grants": [
+          "g2",
+          "g1"
+        ]
+      },
+      "canonical": "{\"app\":\"a\",\"title\":\"t\",\"actions\":[{\"id\":\"alpha\",\"label\":\"alpha\",\"effect\":\"nominal\"},{\"id\":\"mike\",\"label\":\"mike\",\"effect\":\"nominal\"},{\"id\":\"zulu\",\"label\":\"zulu\",\"effect\":\"nominal\"}],\"grants\":[\"g1\",\"g2\"]}",
+      "expect_actions": [
+        {
+          "id": "alpha",
+          "grants": []
+        },
+        {
+          "id": "mike",
+          "grants": []
+        },
+        {
+          "id": "zulu",
+          "grants": []
+        }
+      ],
+      "expect_grants": [
+        "g1",
+        "g2"
+      ]
+    },
+    {
+      "name": "all-three-effects",
+      "note": "read, write and nominal are the whole of the effect vocabulary, and all three are drawable.",
+      "accept": true,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "peek",
+            "label": "Peek",
+            "effect": "read"
+          },
+          {
+            "id": "save",
+            "label": "Save",
+            "effect": "write"
+          },
+          {
+            "id": "zoom",
+            "label": "Zoom",
+            "effect": "nominal"
+          }
+        ]
+      },
+      "canonical": "{\"app\":\"a\",\"title\":\"t\",\"actions\":[{\"id\":\"peek\",\"label\":\"Peek\",\"effect\":\"read\"},{\"id\":\"save\",\"label\":\"Save\",\"effect\":\"write\"},{\"id\":\"zoom\",\"label\":\"Zoom\",\"effect\":\"nominal\"}]}",
+      "expect_actions": [
+        {
+          "id": "peek",
+          "grants": []
+        },
+        {
+          "id": "save",
+          "grants": []
+        },
+        {
+          "id": "zoom",
+          "grants": []
+        }
+      ]
+    },
+    {
+      "name": "shell-chrome-survives-the-round-trip",
+      "note": "A claim the shell has to honour: dropping it makes an app that opted out draw a second header.",
+      "accept": true,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [],
+        "shell_chrome": true
+      },
+      "canonical": "{\"app\":\"a\",\"title\":\"t\",\"actions\":[],\"shell_chrome\":true}"
+    },
+    {
+      "name": "shell-chrome-false-encodes-as-the-default",
+      "note": "Absent and false are one claim (omitempty), so an explicit false must add no key.",
+      "accept": true,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": []
+      },
+      "canonical": "{\"app\":\"a\",\"title\":\"t\",\"actions\":[]}"
+    },
+    {
+      "name": "a-colon-in-a-label-is-prose",
+      "note": "The capability-class rule is about the ID. A label may say anything, colon included.",
+      "accept": true,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "open",
+            "label": "Open: file",
+            "effect": "read"
+          }
+        ]
+      },
+      "canonical": "{\"app\":\"a\",\"title\":\"t\",\"actions\":[{\"id\":\"open\",\"label\":\"Open: file\",\"effect\":\"read\"}]}",
+      "expect_actions": [
+        {
+          "id": "open",
+          "grants": []
+        }
+      ]
+    },
+    {
+      "name": "metacharacters-escape-as-encoding-json-does",
+      "note": "Quote, backslash, newline, tab, the three HTML escapes Go's encoder emits, a control byte and U+2028. A second encoder that escapes differently produces different bytes for the same surface.",
+      "accept": true,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "esc",
+            "label": "q\"b\\s\n\t\u003c\u0026\u003e\u0001\u2028",
+            "effect": "nominal"
+          }
+        ]
+      },
+      "canonical": "{\"app\":\"a\",\"title\":\"t\",\"actions\":[{\"id\":\"esc\",\"label\":\"q\\\"b\\\\s\\n\\t\\u003c\\u0026\\u003e\\u0001\\u2028\",\"effect\":\"nominal\"}]}",
+      "expect_actions": [
+        {
+          "id": "esc",
+          "grants": []
+        }
+      ]
+    },
+    {
+      "name": "surface-grants-without-action-grants",
+      "note": "Grants are declared on the surface and never inferred: a surface may claim access no single action names.",
+      "accept": true,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "open",
+            "label": "Open",
+            "effect": "read"
+          }
+        ],
+        "grants": [
+          "ui:write",
+          "fs:read",
+          "ui:read"
+        ]
+      },
+      "canonical": "{\"app\":\"a\",\"title\":\"t\",\"actions\":[{\"id\":\"open\",\"label\":\"Open\",\"effect\":\"read\"}],\"grants\":[\"fs:read\",\"ui:read\",\"ui:write\"]}",
+      "expect_actions": [
+        {
+          "id": "open",
+          "grants": []
+        }
+      ],
+      "expect_grants": [
+        "fs:read",
+        "ui:read",
+        "ui:write"
+      ]
+    },
+    {
+      "name": "app-is-empty",
+      "note": "A descriptor with no app names no window, so no band can be bound to one.",
+      "accept": false,
+      "descriptor": {
+        "app": "",
+        "title": "t",
+        "actions": []
+      },
+      "error_contains": "app is empty"
+    },
+    {
+      "name": "action-without-an-id",
+      "note": "An action with no id is a button nothing can invoke.",
+      "accept": false,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "",
+            "label": "X",
+            "effect": "read"
+          }
+        ]
+      },
+      "error_contains": "has no id"
+    },
+    {
+      "name": "duplicate-action-id",
+      "note": "Two actions claiming one id make a click ambiguous.",
+      "accept": false,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "open",
+            "label": "X",
+            "effect": "read"
+          },
+          {
+            "id": "open",
+            "label": "Y",
+            "effect": "read"
+          }
+        ]
+      },
+      "error_contains": "duplicate action id"
+    },
+    {
+      "name": "effect-outside-read-write-nominal",
+      "note": "An unknown effect is an unpoliced action.",
+      "accept": false,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "x",
+            "label": "X",
+            "effect": "nuke"
+          }
+        ]
+      },
+      "error_contains": "not read/write/nominal"
+    },
+    {
+      "name": "effect-is-the-empty-string",
+      "note": "Absent is not nominal: the default lives in the toolkit's name parser, not on the wire.",
+      "accept": false,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "x",
+            "label": "X",
+            "effect": ""
+          }
+        ]
+      },
+      "error_contains": "not read/write/nominal"
+    },
+    {
+      "name": "action-id-names-a-capability-class",
+      "note": "The toolkit refuses act:open@ui:write rather than minting the id open@ui:write. Without the same rule on the wire a hand-composed descriptor validates and draws a button no app implements.",
+      "accept": false,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "open@ui:write",
+            "label": "Open",
+            "effect": "write"
+          }
+        ]
+      },
+      "error_contains": "names a capability class"
+    },
+    {
+      "name": "action-id-with-a-bare-colon",
+      "note": "Any colon in an id is the same mistake; the rule is not about the @ form.",
+      "accept": false,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "ui:open",
+            "label": "Open",
+            "effect": "read"
+          }
+        ]
+      },
+      "error_contains": "names a capability class"
+    },
+    {
+      "name": "a-capability-class-among-valid-actions",
+      "note": "One bad id refuses the whole descriptor: a partly drawn band would be a claim about access that nobody checked.",
+      "accept": false,
+      "descriptor": {
+        "app": "a",
+        "title": "t",
+        "actions": [
+          {
+            "id": "open",
+            "label": "Open",
+            "effect": "read"
+          },
+          {
+            "id": "save@fs:write",
+            "label": "Save",
+            "effect": "write"
+          }
+        ]
+      },
+      "error_contains": "names a capability class"
+    }
+  ]
+}

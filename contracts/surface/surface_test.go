@@ -3,6 +3,9 @@ package surface
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -138,5 +141,126 @@ func TestValidateRefusesACapabilityClassInAnActionID(t *testing.T) {
 	// And the same descriptor must not encode.
 	if _, merr := d.Marshal(); merr == nil {
 		t.Fatal("Marshal must refuse what Validate refuses")
+	}
+}
+
+// ---- the shared corpus -------------------------------------------------------------------
+//
+// testdata/cases.json is read by this suite, by kits/ui/tests/test_surface.cpp and by the
+// compositor's header tests. Three validators, one corpus: each side keeps its own
+// implementation (the compositor must not trust the controller's validation), so the only thing
+// that stops them drifting is a case list none of them owns. testdata/README.md has the shape.
+
+type corpusAction struct {
+	ID     string   `json:"id"`
+	Grants []string `json:"grants"`
+}
+
+type corpusCase struct {
+	Name          string          `json:"name"`
+	Note          string          `json:"note"`
+	Accept        bool            `json:"accept"`
+	Descriptor    json.RawMessage `json:"descriptor"`
+	Canonical     string          `json:"canonical"`
+	ExpectActions []corpusAction  `json:"expect_actions"`
+	ExpectGrants  []string        `json:"expect_grants"`
+	ErrorContains string          `json:"error_contains"`
+}
+
+func readCorpus(t *testing.T) []corpusCase {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "cases.json"))
+	if err != nil {
+		t.Fatalf("the shared corpus is missing: %v", err)
+	}
+	var doc struct {
+		Cases []corpusCase `json:"cases"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("testdata/cases.json is not readable: %v", err)
+	}
+	if len(doc.Cases) == 0 {
+		t.Fatal("the corpus is empty, so a green run would prove nothing")
+	}
+	return doc.Cases
+}
+
+func TestCorpus(t *testing.T) {
+	for _, c := range readCorpus(t) {
+		t.Run(c.Name, func(t *testing.T) {
+			got, err := Unmarshal(c.Descriptor)
+			if !c.Accept {
+				if err == nil {
+					t.Fatalf("accepted what the corpus rejects: %s\n  because: %s", c.Descriptor, c.Note)
+				}
+				if !strings.Contains(err.Error(), c.ErrorContains) {
+					t.Fatalf("the refusal does not name the mistake\n  want substring: %q\n  got: %v", c.ErrorContains, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("rejected what the corpus accepts: %v\n  because: %s", err, c.Note)
+			}
+
+			// The canonical bytes, exactly. An encoder that escapes or orders differently
+			// produces different bytes for the same surface, and a golden diff goes blind.
+			b, err := got.Marshal()
+			if err != nil {
+				t.Fatalf("a valid descriptor did not encode: %v", err)
+			}
+			if c.Canonical == "" {
+				t.Fatalf("the case states no canonical bytes; they are:\n%s", b)
+			}
+			if string(b) != c.Canonical {
+				t.Fatalf("the canonical bytes drifted\n  got:  %s\n  want: %s", b, c.Canonical)
+			}
+
+			// Re-reading those bytes must give the order the corpus states. This is the half
+			// the compositor checks, so Go must agree with it and not only with itself.
+			again, err := Unmarshal(b)
+			if err != nil {
+				t.Fatalf("the canonical bytes did not decode: %v", err)
+			}
+			if len(again.Actions) != len(c.ExpectActions) {
+				t.Fatalf("got %d actions, want %d", len(again.Actions), len(c.ExpectActions))
+			}
+			for i, want := range c.ExpectActions {
+				if again.Actions[i].ID != want.ID {
+					t.Errorf("action %d is %q, want %q", i, again.Actions[i].ID, want.ID)
+				}
+				if !slices.Equal(nonNilStrings(again.Actions[i].Grants), nonNilStrings(want.Grants)) {
+					t.Errorf("action %q grants are %v, want %v", want.ID, again.Actions[i].Grants, want.Grants)
+				}
+			}
+			if !slices.Equal(nonNilStrings(again.Grants), nonNilStrings(c.ExpectGrants)) {
+				t.Errorf("surface grants are %v, want %v", again.Grants, c.ExpectGrants)
+			}
+		})
+	}
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func TestCorpusStillCoversTheRulesTheSidesDisagreedOn(t *testing.T) {
+	// Deleting a case is how a corpus goes quietly green. These two are the rules the compositor
+	// was missing, so losing them would be losing the reason this corpus exists.
+	want := map[string]bool{
+		"action-id-names-a-capability-class": false,
+		"per-action-grants-sort":             false,
+	}
+	for _, c := range readCorpus(t) {
+		if _, ok := want[c.Name]; ok {
+			want[c.Name] = true
+		}
+	}
+	for name, found := range want {
+		if !found {
+			t.Errorf("the corpus no longer has the case %q", name)
+		}
 	}
 }

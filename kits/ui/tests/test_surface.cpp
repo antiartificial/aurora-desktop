@@ -9,6 +9,8 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,6 +25,8 @@ static void check(bool ok, const char* what) {
         ++fails;
     }
 }
+// The corpus names its own failures, so those messages are built at run time.
+static void check(bool ok, const std::string& what) { check(ok, what.c_str()); }
 
 namespace {
 
@@ -179,10 +183,7 @@ std::vector<std::string> strs(const J* v) {
 // Decode the contract's shape and reject anything it does not describe -- an unknown key, a
 // non-string where a string belongs, or trailing bytes. A reader this strict is what makes the
 // round-trip evidence about the encoder rather than about forgiveness.
-bool decode(const std::string& bytes, SurfaceDescriptor* d, SurfaceOpts* opts, std::string* why) {
-    Parser p(bytes);
-    J j = p.value();
-    if (!p.ok || p.i != bytes.size()) { if (why) *why = "not one well-formed JSON value"; return false; }
+bool decode_value(const J& j, SurfaceDescriptor* d, SurfaceOpts* opts, std::string* why) {
     if (j.kind != J::Obj) { if (why) *why = "top level is not an object"; return false; }
 
     for (const auto& kv : j.obj) {
@@ -242,6 +243,13 @@ bool decode(const std::string& bytes, SurfaceDescriptor* d, SurfaceOpts* opts, s
     return true;
 }
 
+bool decode(const std::string& bytes, SurfaceDescriptor* d, SurfaceOpts* opts, std::string* why) {
+    Parser p(bytes);
+    J j = p.value();
+    if (!p.ok || p.i != bytes.size()) { if (why) *why = "not one well-formed JSON value"; return false; }
+    return decode_value(j, d, opts, why);
+}
+
 bool ascending(const std::vector<std::string>& v) {
     for (std::size_t i = 1; i < v.size(); ++i)
         if (!(v[i - 1] < v[i])) return false;
@@ -272,9 +280,146 @@ void round_trip(const std::string& bytes, SurfaceDescriptor* d, const SurfaceOpt
     check(again == bytes, "re-encoding the decoded value is byte-identical (canonical)");
 }
 
+
+// ---- the shared corpus ---------------------------------------------------------------------
+//
+// contracts/surface/testdata/cases.json is read by this suite, by the contract's own Go tests
+// and by the compositor's header tests. Three validators, one corpus: each side keeps its own
+// implementation on purpose (the compositor must not trust the controller's validation), so
+// the only thing that stops them drifting is a case list none of them owns. The corpus's shape
+// stays inside what the reader above accepts -- objects, arrays, strings and booleans, no
+// numbers and no null -- which is why it is one file and not a manifest plus a directory.
+// testdata/README.md has the schema.
+
+// ctest runs this binary from the build tree with no arguments, and the corpus lives under
+// another top-level directory. Deriving the repo root from __FILE__ keeps that path in this
+// file rather than adding a -D to CMakeLists; argv[1] overrides it.
+std::string corpus_path(int argc, char** argv) {
+    if (argc > 1) return argv[1];
+    const std::string self = __FILE__;
+    const std::string suffix = "kits/ui/tests/test_surface.cpp";
+    const std::size_t at = self.rfind(suffix);
+    if (at == std::string::npos) return "";
+    return self.substr(0, at) + "contracts/surface/testdata/cases.json";
+}
+
+const J* field_of_kind(const J& o, const char* key, J::Kind kind) {
+    const J* v = o.field(key);
+    return (v && v->kind == kind) ? v : nullptr;
+}
+
+std::string text_of(const J& o, const char* key) {
+    const J* v = field_of_kind(o, key, J::Str);
+    return v ? v->s : std::string();
+}
+
+// One case: validate, and for an accepted one encode and read the bytes back.
+void run_case(const J& c) {
+    const std::string name = text_of(c, "name");
+    const std::string note = text_of(c, "note");
+    const J* accept = field_of_kind(c, "accept", J::Bool);
+    const J* desc = field_of_kind(c, "descriptor", J::Obj);
+    if (name.empty() || !accept || !desc) {
+        check(false, "a corpus case states a name, an accept flag and a descriptor");
+        return;
+    }
+
+    SurfaceDescriptor d;
+    SurfaceOpts opts;
+    std::string why;
+    if (!decode_value(*desc, &d, &opts, &why)) {
+        check(false, name + ": the corpus descriptor is not the contract's shape (" + why + ")");
+        return;
+    }
+
+    const bool ok = SurfaceOk(d, &why);
+    if (!accept->b) {
+        check(!ok, name + ": accepted what the corpus rejects -- " + note);
+        if (ok) return;
+        const std::string want = text_of(c, "error_contains");
+        check(why.find(want) != std::string::npos,
+              name + ": the refusal does not name the mistake; want \"" + want + "\", got \"" +
+                  why + "\"");
+        return;
+    }
+    check(ok, name + ": rejected what the corpus accepts (" + why + ") -- " + note);
+    if (!ok) return;
+
+    // The canonical bytes, exactly. A second encoder that orders or escapes differently makes
+    // the same surface two documents, and a golden diff of either goes blind.
+    std::string bytes;
+    if (!SurfaceJson(d, opts, &bytes, &why)) {
+        check(false, name + ": a valid descriptor did not encode (" + why + ")");
+        return;
+    }
+    const std::string canonical = text_of(c, "canonical");
+    check(bytes == canonical, name + ": the canonical bytes drifted");
+    if (bytes != canonical)
+        std::printf("      got:  %s\n      want: %s\n", bytes.c_str(), canonical.c_str());
+
+    // Read those bytes back and check the order the corpus states. This is the half the
+    // compositor checks, so the toolkit must agree with it and not only with itself.
+    SurfaceDescriptor back;
+    if (!decode(canonical, &back, nullptr, &why)) {
+        check(false, name + ": the canonical bytes do not decode (" + why + ")");
+        return;
+    }
+    const J* want_actions = field_of_kind(c, "expect_actions", J::Arr);
+    const std::size_t want_n = want_actions ? want_actions->arr.size() : 0;
+    check(back.actions.size() == want_n,
+          name + ": got " + std::to_string(back.actions.size()) + " actions, want " +
+              std::to_string(want_n));
+    for (std::size_t i = 0; i < want_n && i < back.actions.size(); ++i) {
+        const J& w = want_actions->arr[i];
+        check(w.kind == J::Obj && back.actions[i].id == text_of(w, "id"),
+              name + ": action " + std::to_string(i) + " is \"" + back.actions[i].id +
+                  "\", want \"" + text_of(w, "id") + "\"");
+        const J* wg = w.kind == J::Obj ? field_of_kind(w, "grants", J::Arr) : nullptr;
+        check(back.actions[i].grants == strs(wg),
+              name + ": action \"" + back.actions[i].id + "\" grants are not the canonical order");
+    }
+    check(back.grants == strs(field_of_kind(c, "expect_grants", J::Arr)),
+          name + ": surface grants are not the canonical order");
+}
+
+void run_corpus(int argc, char** argv) {
+    const std::string path = corpus_path(argc, argv);
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        check(false, "the shared corpus is missing: " + path);
+        return;
+    }
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    const std::string text = buf.str();
+
+    Parser p(text);
+    J doc = p.value();
+    p.ws();   // the corpus is a file and ends with a newline, which is not a trailing byte
+    if (!p.ok || p.i != text.size() || doc.kind != J::Obj) {
+        check(false, path + " is not one well-formed JSON object");
+        return;
+    }
+    const J* cases = field_of_kind(doc, "cases", J::Arr);
+    if (!cases || cases->arr.empty()) {
+        check(false, "the corpus is empty, so a green run would prove nothing");
+        return;
+    }
+    for (const J& c : cases->arr) run_case(c);
+
+    // Deleting a case is how a corpus goes quietly green. These two are the rules the three
+    // sides were found to disagree on, so losing them would be losing the reason it exists.
+    for (const char* want : {"action-id-names-a-capability-class", "per-action-grants-sort"}) {
+        bool found = false;
+        for (const J& c : cases->arr)
+            if (text_of(c, "name") == want) found = true;
+        check(found, std::string("the corpus no longer has the case \"") + want + "\"");
+    }
+}
+
 }   // namespace
 
-int main() {
+int main(int argc, char** argv) {
     // ---- the naming rule: act:<verb>, =label, #effect, and the nominal default --------------
     Desc tree = VStack({
         HStack({Label("Open").name("act:open"),
@@ -465,6 +610,10 @@ int main() {
     std::string untouched = "keep";
     check(!SurfaceJson(broken, &untouched, &why) && untouched == "keep",
           "a refused encode leaves the destination untouched");
+
+    // The shared corpus last: the hand-written cases above are about this encoder, the corpus is
+    // about the three sides agreeing.
+    run_corpus(argc, argv);
 
     if (fails) std::printf("surface: %d of %d FAILED\n", fails, checks);
     else std::printf("surface: ok (%d checks)\n", checks);

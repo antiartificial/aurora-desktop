@@ -31,11 +31,13 @@
 //! `app`.
 //!
 //! A header belongs to ONE window. A descriptor names its app (`app` is the
-//! toplevel's `app_id`), and the band is placed against that window's own top
-//! edge, not at the output's corner: chrome that floated in the corner would
-//! describe a surface the person is not looking at. When no window of that app
-//! is mapped the band is not drawn at all -- there is nothing for it to describe
-//! -- and it comes back, at the window's new place, if the app maps again.
+//! toplevel's `app_id`), but published descriptors are also bound to the
+//! kernel-attributed client domain and the controller-stamped publisher
+//! identity. This prevents a different client from borrowing trusted chrome by
+//! copying an app id and title. The band is placed against that window's own
+//! top edge, not at the output's corner. When no matching window is mapped, the
+//! band is not drawn; it returns at the window's new place if that publisher
+//! maps again.
 
 use std::{
     path::{Path, PathBuf},
@@ -53,6 +55,7 @@ use smithay::{
         },
     },
     desktop::{Space, Window},
+    reexports::wayland_server::Resource,
     utils::{Buffer as BufferCoords, Physical, Size},
     wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
@@ -157,6 +160,16 @@ impl Descriptor {
             if a.id.is_empty() {
                 return Err("surface: an action has no id".into());
             }
+            // The toolkit refuses a capability class in an `act:` name (act:open@ui:write)
+            // rather than minting it into a verb id, and the contract refuses the same id on
+            // the wire. Without the rule here a hand-composed descriptor the other two sides
+            // reject still draws a band, whose buttons name actions no app implements.
+            if a.id.contains(':') {
+                return Err(format!(
+                    "surface: action {:?} names a capability class; an action's class is not part of its id",
+                    a.id
+                ));
+            }
             if !seen.insert(a.id.as_str()) {
                 return Err(format!("surface: duplicate action id {:?}", a.id));
             }
@@ -170,10 +183,13 @@ impl Descriptor {
                 }
             }
         }
-        // The wire form is canonical (actions by id, grants sorted). Sorting
-        // again here means a producer that forgets cannot make the same tree
-        // draw a different header on a later run, which would make a golden
-        // frame diff useless.
+        // The wire form is canonical (actions by id, grants sorted -- INSIDE each action as
+        // well as on the surface). Sorting again here means a producer that forgets cannot
+        // make the same tree draw a different header on a later run, which would make a
+        // golden frame diff useless.
+        for a in &mut self.actions {
+            a.grants.sort();
+        }
         self.actions.sort_by(|a, b| a.id.cmp(&b.id));
         self.grants.sort();
         Ok(self)
@@ -210,6 +226,11 @@ pub struct WindowFrame {
     /// `app` names.
     pub app: String,
     pub title: String,
+    /// Kernel-attributed client domain. Published descriptors carry a
+    /// controller-stamped publisher identity (`domain:<name>:<nonce>`), so a
+    /// client cannot borrow another launched window's trusted shell actions by
+    /// copying its app id and title.
+    pub domain: Option<String>,
     /// Client geometry, LOGICAL pixels in the Space's global coordinates.
     pub x: i32,
     pub y: i32,
@@ -223,15 +244,166 @@ pub struct WindowFrame {
 /// click can never be routed to a sibling window.
 fn target_for<'a>(desc: &Descriptor, targets: &'a [WindowFrame]) -> Option<&'a WindowFrame> {
     let same_app: Vec<_> = targets.iter().filter(|t| t.app == desc.app).collect();
-    if same_app.len() == 1 {
-        return same_app.first().copied();
+    let publisher_domain = publisher_domain(&desc.publisher);
+    let same_owner: Vec<_> = if desc.publisher.is_empty() {
+        same_app
+    } else if let Some(domain) = publisher_domain {
+        same_app
+            .into_iter()
+            .filter(|t| t.domain.as_deref() == Some(domain))
+            .collect()
+    } else {
+        // Session publishers do not have a domain identity. They may bind to
+        // host windows, but a domain process cannot borrow that descriptor.
+        same_app
+            .into_iter()
+            .filter(|t| t.domain.is_none())
+            .collect()
+    };
+    if same_owner.len() == 1 {
+        return same_owner.first().copied();
     }
     if desc.publisher.is_empty() {
-        return same_app.first().copied();
+        return same_owner.first().copied();
     }
-    let mut matching = same_app.into_iter().filter(|t| t.title == desc.title);
+    let mut matching = same_owner.into_iter().filter(|t| t.title == desc.title);
     let first = matching.next()?;
     matching.next().is_none().then_some(first)
+}
+
+/// Extract the controller-created domain name from its bus identity. The
+/// publisher is metadata added after surfaceCaller validates the app/domain
+/// mapping; the window's side of the comparison comes from the kernel cgroup.
+fn publisher_domain(publisher: &str) -> Option<&str> {
+    let rest = publisher.strip_prefix("domain:")?;
+    let (name, nonce) = rest.split_once(':')?;
+    (!name.is_empty() && !nonce.is_empty()).then_some(name)
+}
+
+/// Place the trusted action band against its window without covering the window or clipping the
+/// panel at an output edge. Prefer the familiar position above the titlebar; when there is not
+/// room, try below and then beside the window. A window that occupies the whole output can leave
+/// no safe location, in which case the band is hidden rather than painted over app content.
+fn place_header(
+    t: &WindowFrame,
+    bar: i32,
+    edge: i32,
+    panel: (i32, i32),
+    output: (i32, i32),
+    scale: f64,
+) -> Option<Rect> {
+    let win = Rect {
+        x: (t.x as f64 * scale).round() as i32,
+        y: ((t.y - bar) as f64 * scale).round() as i32,
+        w: (t.w as f64 * scale).round() as i32,
+        h: ((t.h + bar) as f64 * scale).round() as i32,
+    };
+    let (pw, ph) = panel;
+    let (ow, oh) = output;
+    if pw <= 0 || ph <= 0 || ow <= 0 || oh <= 0 || pw > ow || ph > oh {
+        return None;
+    }
+    let fits = |r: Rect| {
+        r.x >= 0
+            && r.y >= 0
+            && r.x + r.w <= ow
+            && r.y + r.h <= oh
+            && (r.x + r.w <= win.x
+                || win.x + win.w <= r.x
+                || r.y + r.h <= win.y
+                || win.y + win.h <= r.y)
+    };
+    let anchor_x = win.x.clamp(0, ow - pw);
+    let side_y = win.y.clamp(0, oh - ph);
+    [
+        Rect {
+            x: anchor_x,
+            y: win.y - ph - edge,
+            w: pw,
+            h: ph,
+        },
+        Rect {
+            x: anchor_x,
+            y: win.y + win.h + edge,
+            w: pw,
+            h: ph,
+        },
+        Rect {
+            x: win.x + win.w + edge,
+            y: side_y,
+            w: pw,
+            h: ph,
+        },
+        Rect {
+            x: win.x - pw - edge,
+            y: side_y,
+            w: pw,
+            h: ph,
+        },
+    ]
+    .into_iter()
+    .find(|r| fits(*r))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{WindowFrame, place_header};
+
+    fn frame(x: i32, y: i32, w: i32, h: i32) -> WindowFrame {
+        WindowFrame {
+            id: "surface".into(),
+            app: "org.example.app".into(),
+            title: "App".into(),
+            domain: None,
+            x,
+            y,
+            w,
+            h,
+        }
+    }
+
+    #[test]
+    fn a_header_at_the_output_top_moves_below_the_window_instead_of_overlapping_its_frame() {
+        let r = place_header(
+            &frame(32, 56, 960, 640),
+            32,
+            8,
+            (500, 40),
+            (1600, 1000),
+            1.0,
+        )
+        .unwrap();
+        assert_eq!((r.x, r.y, r.w, r.h), (32, 704, 500, 40));
+    }
+
+    #[test]
+    fn a_header_uses_the_side_when_neither_vertical_gap_can_fit_it() {
+        let r = place_header(
+            &frame(32, 56, 960, 900),
+            32,
+            8,
+            (500, 40),
+            (1600, 1000),
+            1.0,
+        )
+        .unwrap();
+        assert_eq!((r.x, r.y), (1000, 24));
+    }
+
+    #[test]
+    fn a_header_is_hidden_when_every_non_overlapping_position_is_outside_the_output() {
+        assert!(
+            place_header(
+                &frame(0, 32, 1600, 968),
+                32,
+                8,
+                (500, 40),
+                (1600, 1000),
+                1.0
+            )
+            .is_none()
+        );
+    }
 }
 
 /// The band's last answer to a click: what the controller did, or why it would
@@ -250,6 +422,9 @@ pub struct Notice {
     /// The action id the answer is about, so the log line says which click it
     /// answers rather than merely that something happened.
     pub action: String,
+    /// Offer a separate app-window launch after a failed action, only when the
+    /// registry says this same app is both windowed and launchable.
+    open_app: bool,
     at: Instant,
 }
 
@@ -259,6 +434,7 @@ impl Notice {
             text,
             receipt,
             action: action.to_string(),
+            open_app: false,
             at: Instant::now(),
         }
     }
@@ -365,7 +541,7 @@ enum Prepared {
         desc: String,
         /// The notice drawn, `(receipt, text)`; `None` when there is none. The
         /// same pair `notice_key` renders.
-        notice: Option<(bool, String)>,
+        notice: Option<(bool, String, bool)>,
     },
 }
 
@@ -380,7 +556,7 @@ impl Prepared {
         font: f32,
         bar: i32,
         desc: &str,
-        notice: Option<(bool, &str)>,
+        notice: Option<(bool, &str, bool)>,
     ) -> bool {
         let Prepared::Bound {
             window: (id, x, y, w, h),
@@ -404,7 +580,7 @@ impl Prepared {
             && *f == font
             && *b == bar
             && k == desc
-            && n.as_ref().map(|(r, t)| (*r, t.as_str())) == notice
+            && n.as_ref().map(|(r, t, open)| (*r, t.as_str(), *open)) == notice
     }
 }
 
@@ -425,6 +601,8 @@ pub struct Header {
     /// w, h)`. A label that did not fit is NOT here, because a control that is
     /// not on screen must not be clickable.
     hits: Vec<(String, i32, i32, i32, i32)>,
+    /// Hit area for the shell-owned "Open app" affordance on a failed action.
+    open_app_hit: Option<(i32, i32, i32, i32)>,
     /// The last answer drawn on the band, if any.
     notice: Option<Notice>,
     /// Whether the band was drawn last frame, so disappearing is logged once
@@ -455,6 +633,7 @@ impl Header {
             h: 0,
             placed: vec![],
             hits: vec![],
+            open_app_hit: None,
             notice: None,
             shown: false,
             logged: String::new(),
@@ -482,6 +661,7 @@ impl Header {
         Canvas,
         Vec<(String, i32, i32, i32)>,
         Vec<(String, i32, i32, i32, i32)>,
+        Option<(i32, i32, i32, i32)>,
     ) {
         let s = scale;
         let dv = |v: f32| (v as f64 * s).round() as i32;
@@ -509,11 +689,21 @@ impl Header {
         // The answer sits in a row of its own under the title: the band is the
         // shape of the promise, and a receipt squeezed between two labels would
         // read as one more thing the surface offers.
-        let notice = self.notice.as_ref().map(|n| (clean(&n.text), n.receipt));
+        let notice = self
+            .notice
+            .as_ref()
+            .map(|n| (clean(&n.text), n.receipt, n.open_app));
+        let open_label = "Open app";
+        let open_w = text.string_width(open_label, &aspec, s) + 18.0;
+        let open_h = am.ascent + am.descent + 8.0;
+        let notice_h = notice.as_ref().map_or(
+            row,
+            |(_, _, open)| if *open { row.max(open_h) } else { row },
+        );
         let h = row
             + PAD_Y * 2.0
             + if notice.is_some() {
-                NOTICE_GAP + row
+                NOTICE_GAP + notice_h
             } else {
                 0.0
             };
@@ -561,7 +751,11 @@ impl Header {
         // push the band past the window, so a long path ellipsises.
         let notice_w = notice
             .as_ref()
-            .map(|(t, _)| PAD_X * 2.0 + text.string_width(t, &aspec, s))
+            .map(|(t, _, open)| {
+                PAD_X * 2.0
+                    + text.string_width(t, &aspec, s)
+                    + if *open { GAP + open_w } else { 0.0 }
+            })
             .unwrap_or(0.0);
         let w = natural
             .max(notice_w)
@@ -588,6 +782,7 @@ impl Header {
         // cannot fit is dropped, not allowed to run under the grants count.
         let limit = w - PAD_X - chip_w - GAP;
         let mut hits = vec![];
+        let mut open_app_hit = None;
         let ay = base(am.ascent + am.descent);
         for (id, label, lw) in &acts {
             if x + *lw > limit {
@@ -610,8 +805,8 @@ impl Header {
         // The answer, in the band and in the band's own vocabulary: the
         // receipt blue of the grants chip for a receipt, the ordinary action
         // grey otherwise. No red and no danger mark -- see the module doc.
-        if let Some((line, receipt)) = &notice {
-            let room = (w - PAD_X * 2.0).max(20.0);
+        if let Some((line, receipt, open_app)) = &notice {
+            let room = (w - PAD_X * 2.0 - if *open_app { GAP + open_w } else { 0.0 }).max(20.0);
             let mut line = line.clone();
             if text.string_width(&line, &aspec, s) > room {
                 line = ellipsize(text, &line, &aspec, s, room);
@@ -621,6 +816,29 @@ impl Header {
             text.draw(&mut c, PAD_X, ny, &line, &aspec, colour, s);
             let nw = text.string_width(&line, &aspec, s);
             placed.push((line, dv(PAD_X), dv(ny), dlen(nw)));
+            if *open_app {
+                let bx = w - PAD_X - open_w;
+                let by = ny - (open_h - (am.ascent + am.descent)) / 2.0;
+                c.round_rect(
+                    dv(bx),
+                    dv(by),
+                    dlen(open_w),
+                    dlen(open_h),
+                    5.0 * s as f32,
+                    CHIP,
+                );
+                let label_w = text.string_width(open_label, &aspec, s);
+                text.draw(
+                    &mut c,
+                    bx + (open_w - label_w) / 2.0,
+                    ny,
+                    open_label,
+                    &aspec,
+                    GRANT_TEXT,
+                    s,
+                );
+                open_app_hit = Some((dv(bx), dv(by), dlen(open_w), dlen(open_h)));
+            }
         }
 
         let chip_x = w - PAD_X - chip_w;
@@ -641,7 +859,7 @@ impl Header {
         text.draw(&mut c, gx, gy, &grant_label, &aspec, GRANT_TEXT, s);
         placed.push((grant_label, dv(gx), dv(gy), dlen(grant_w)));
 
-        (c, placed, hits)
+        (c, placed, hits, open_app_hit)
     }
 
     /// Does `dp` (device pixels) land on this band?
@@ -666,11 +884,19 @@ impl Header {
             .map(|(id, ..)| id.as_str())
     }
 
+    pub fn open_app_at(&self, dp: (f64, f64)) -> bool {
+        let (Some(r), Some((hx, hy, hw, hh))) = (self.rect, self.open_app_hit) else {
+            return false;
+        };
+        let (px, py) = (dp.0 - r.x as f64, dp.1 - r.y as f64);
+        px >= hx as f64 && py >= hy as f64 && px < (hx + hw) as f64 && py < (hy + hh) as f64
+    }
+
     /// The last answer, for the texture key: a receipt appearing, changing or
     /// expiring must repaint the band, and nothing else may.
     fn notice_key(&self) -> String {
         match &self.notice {
-            Some(n) => format!("{}|{}", n.receipt, n.text),
+            Some(n) => format!("{}|{}|{}", n.receipt, n.text, n.open_app),
             None => String::new(),
         }
     }
@@ -1055,11 +1281,12 @@ impl Shell {
             let Some(geo) = space.element_geometry(w) else {
                 continue;
             };
-            let (app, title) = window_identity(w);
+            let (app, title, domain) = window_identity(w);
             self.surface_targets.push(WindowFrame {
                 id,
                 app,
                 title,
+                domain,
                 x: geo.loc.x,
                 y: geo.loc.y,
                 w: geo.size.w,
@@ -1120,7 +1347,10 @@ impl Shell {
             // frame's answer, so the pass is skipped outright: no key string, no
             // `format!`, no upload, no log comparison.
             let window = (t.id.as_str(), t.x, t.y, t.w, t.h);
-            let notice = h.notice.as_ref().map(|n| (n.receipt, n.text.as_str()));
+            let notice = h
+                .notice
+                .as_ref()
+                .map(|n| (n.receipt, n.text.as_str(), n.open_app));
             if h.prep.as_ref().is_some_and(|p| {
                 p.matches(window, (size.w, size.h), scale, font, bar, &h.key, notice)
             }) {
@@ -1143,7 +1373,7 @@ impl Shell {
                 h.notice_key()
             );
             if !h.tex.as_ref().is_some_and(|(k, _)| *k == key) {
-                let (c, placed, hits) = h.render(text, scale, font, avail);
+                let (c, placed, hits, open_app_hit) = h.render(text, scale, font, avail);
                 let tex = r.import_memory(
                     &c.rgba,
                     Fourcc::Abgr8888,
@@ -1154,20 +1384,31 @@ impl Shell {
                 h.h = c.h as i32;
                 h.placed = placed;
                 h.hits = hits;
+                h.open_app_hit = open_app_hit;
                 h.tex = Some((key, tex));
             }
-            // Left edge on the window's left edge, bottom edge `EDGE_GAP` above the
-            // window (or its bar). Clamped to the output so a window pushed against
-            // an edge does not hang its band off screen.
-            let left = (t.x as f64 * scale).round() as i32;
-            let top = ((t.y - bar) as f64 * scale).round() as i32;
-            let x = left.clamp(0, (size.w - h.w).max(0));
-            let y = (top - h.h - edge).max(0);
-            let rect = Rect {
-                x,
-                y,
-                w: h.w,
-                h: h.h,
+            let Some(rect) = place_header(t, bar, edge, (h.w, h.h), (size.w, size.h), scale) else {
+                if h.shown {
+                    tracing::info!(
+                        "surface: header hidden app={} (no non-overlapping placement)",
+                        h.desc.app
+                    );
+                }
+                h.shown = false;
+                h.rect = None;
+                h.prep = Some(Prepared::Bound {
+                    window: (t.id.clone(), t.x, t.y, t.w, t.h),
+                    size: (size.w, size.h),
+                    scale,
+                    font,
+                    bar,
+                    desc: h.key.clone(),
+                    notice: h
+                        .notice
+                        .as_ref()
+                        .map(|n| (n.receipt, n.text.clone(), n.open_app)),
+                });
+                continue;
             };
             h.rect = Some(rect);
             h.shown = true;
@@ -1212,7 +1453,10 @@ impl Shell {
                 font,
                 bar,
                 desc: h.key.clone(),
-                notice: h.notice.as_ref().map(|n| (n.receipt, n.text.clone())),
+                notice: h
+                    .notice
+                    .as_ref()
+                    .map(|n| (n.receipt, n.text.clone(), n.open_app)),
             });
         }
         Ok(())
@@ -1229,6 +1473,38 @@ impl Shell {
         let Some(i) = self.surface_headers.iter().position(|h| h.contains(dp)) else {
             return false;
         };
+        if self.surface_headers[i].open_app_at(dp) {
+            let app_id = self.surface_headers[i].desc.app.clone();
+            if let Some(app) = self
+                .registry
+                .apps
+                .iter()
+                .find(|a| a.id == app_id && a.windowed && a.launchable)
+            {
+                let id = app.id.clone();
+                let exec = app.exec.clone();
+                self.run_windowed(&id, &exec);
+            } else {
+                let reason = self
+                    .registry
+                    .apps
+                    .iter()
+                    .find(|a| a.id == app_id)
+                    .map(|a| {
+                        if a.problem.is_empty() {
+                            "app is no longer launchable".to_string()
+                        } else {
+                            clean(&a.problem)
+                        }
+                    })
+                    .unwrap_or_else(|| "app is no longer available".to_string());
+                self.set_header_notice(
+                    i,
+                    Notice::new("open-app", format!("Open app: {reason}"), false),
+                );
+            }
+            return true;
+        }
         // A label that was dropped for want of room is not in the hit map, so
         // a click there lands on the band and does nothing, which is exactly
         // what the person sees.
@@ -1305,9 +1581,11 @@ impl Shell {
     }
 
     /// Per-frame: take finished answers, and retire old ones.
-    pub fn poll_header_acts(&mut self) {
+    pub fn poll_header_acts(&mut self) -> bool {
+        let mut changed = false;
         while let Some(done) = self.header_acts.take() {
             self.apply_act(done);
+            changed = true;
         }
         // A receipt is evidence about one click, not a badge. Left up it would
         // become a standing claim about the window, and a stale refusal would
@@ -1318,9 +1596,11 @@ impl Shell {
                 .is_some_and(|n| n.at.elapsed() >= NOTICE_TTL)
             {
                 h.notice = None;
+                changed = true;
                 tracing::info!("surface: header answer expired app={}", h.desc.app);
             }
         }
+        changed
     }
 
     /// Show what the controller answered. A receipt is drawn as one only when
@@ -1369,12 +1649,19 @@ impl Shell {
         };
         // A message is untrusted text from another process: one line, bounded.
         let text = display_text(&text, 160);
+        let open_app = !receipt
+            && self
+                .registry
+                .apps
+                .iter()
+                .any(|a| a.id == d.app && a.windowed && a.launchable);
         self.set_header_notice(
             i,
             Notice {
                 text,
                 receipt,
                 action: d.action,
+                open_app,
                 at: Instant::now(),
             },
         );
@@ -1442,14 +1729,14 @@ fn failure_text(label: &str, e: &str) -> String {
 /// map, the same fact the Deskbar and the title bar show, never anything the
 /// compositor inferred. An X11 window has no `app_id`, so its class stands in --
 /// which is what a descriptor's `app` would have to name for it either way.
-fn window_identity(w: &Window) -> (String, String) {
+fn window_identity(w: &Window) -> (String, String, Option<String>) {
     if let Some(x) = w.x11_surface() {
-        return (x.class(), x.title());
+        return (x.class(), x.title(), None);
     }
     let Some(t) = w.toplevel() else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), None);
     };
-    with_states(t.wl_surface(), |s| {
+    let (app, title) = with_states(t.wl_surface(), |s| {
         s.data_map
             .get::<XdgToplevelSurfaceData>()
             .and_then(|d| d.lock().ok())
@@ -1460,7 +1747,17 @@ fn window_identity(w: &Window) -> (String, String) {
                 )
             })
             .unwrap_or_default()
-    })
+    });
+    let domain = t
+        .wl_surface()
+        .client()
+        .and_then(|client| {
+            client
+                .get_data::<crate::state::ClientState>()
+                .and_then(|d| d.domain.clone())
+        })
+        .map(|d| d.name);
+    (app, title, domain)
 }
 
 #[cfg(test)]
@@ -1510,6 +1807,153 @@ mod tests {
         assert!(load(dup).unwrap_err().contains("duplicate action id"));
         let no_app = r#"{"app":"","title":"t","actions":[]}"#;
         assert!(load(no_app).unwrap_err().contains("app is empty"));
+    }
+
+    // ---- the shared corpus ---------------------------------------------------------
+    //
+    // `contracts/surface/testdata/cases.json` is read by this suite, by the contract's own Go
+    // tests and by the toolkit's C++ tests. Three validators, one corpus: the compositor keeps
+    // its own `validated` on purpose -- a descriptor arriving here is whatever some app
+    // published, so it must not be drawable because the controller said it was fine -- and the
+    // only thing that stops the three drifting is a case list none of them owns.
+    //
+    // The compositor never encodes a descriptor, so the corpus's `canonical` bytes are checked
+    // by the two sides that do. What this suite checks is the half the header depends on: that
+    // the same surface comes out in the same order whatever order the producer sent.
+
+    const CORPUS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../contracts/surface/testdata/cases.json"
+    );
+
+    #[derive(Deserialize)]
+    struct CorpusAction {
+        id: String,
+        #[serde(default)]
+        grants: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct CorpusCase {
+        name: String,
+        note: String,
+        accept: bool,
+        descriptor: serde_json::Value,
+        #[serde(default)]
+        expect_actions: Vec<CorpusAction>,
+        #[serde(default)]
+        expect_grants: Vec<String>,
+        #[serde(default)]
+        error_contains: String,
+    }
+
+    fn corpus() -> Vec<CorpusCase> {
+        #[derive(Deserialize)]
+        struct Doc {
+            cases: Vec<CorpusCase>,
+        }
+        let bytes = std::fs::read(CORPUS)
+            .unwrap_or_else(|e| panic!("the shared corpus is missing ({CORPUS}): {e}"));
+        let doc: Doc = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("{CORPUS} is not readable: {e}"));
+        assert!(
+            !doc.cases.is_empty(),
+            "the corpus is empty, so a green run would prove nothing"
+        );
+        doc.cases
+    }
+
+    /// Both entry points, because `load` and `from_value` must not be drawable under
+    /// different rules: a fixture file and a relayed publication get the same validation.
+    fn both_entry_points(d: &serde_json::Value) -> [Result<Descriptor, String>; 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("surface.json");
+        std::fs::write(&p, serde_json::to_vec(d).unwrap()).unwrap();
+        [Descriptor::from_value(d), Descriptor::load(&p)]
+    }
+
+    /// Every disagreement in one run. A corpus test that panics on the first case tells you
+    /// about one rule and hides the rest, so a drift of two rules looks like a drift of one.
+    #[test]
+    fn the_shared_corpus_validates_and_canonicalises_the_same_way_here() {
+        let mut drift: Vec<String> = Vec::new();
+        for c in corpus() {
+            for (entry, got) in ["from_value", "load"]
+                .iter()
+                .zip(both_entry_points(&c.descriptor))
+            {
+                let at = format!("{}/{entry}", c.name);
+                if !c.accept {
+                    match got {
+                        Ok(_) => drift.push(format!(
+                            "{at}: accepted what the corpus rejects\n    because: {}",
+                            c.note
+                        )),
+                        Err(why) if !why.contains(&c.error_contains) => drift.push(format!(
+                            "{at}: the refusal does not name the mistake\n    want substring: {:?}\n    got: {why:?}",
+                            c.error_contains
+                        )),
+                        Err(_) => {}
+                    }
+                    continue;
+                }
+                let d = match got {
+                    Ok(d) => d,
+                    Err(e) => {
+                        drift.push(format!(
+                            "{at}: rejected what the corpus accepts: {e}\n    because: {}",
+                            c.note
+                        ));
+                        continue;
+                    }
+                };
+
+                let ids: Vec<&str> = d.actions.iter().map(|a| a.id.as_str()).collect();
+                let want_ids: Vec<&str> = c.expect_actions.iter().map(|a| a.id.as_str()).collect();
+                if ids != want_ids {
+                    drift.push(format!(
+                        "{at}: actions are not in the canonical order\n    got:  {ids:?}\n    want: {want_ids:?}\n    because: {}",
+                        c.note
+                    ));
+                    continue;
+                }
+                for (a, want) in d.actions.iter().zip(&c.expect_actions) {
+                    if a.grants != want.grants {
+                        drift.push(format!(
+                            "{at}: action {:?} grants are not in the canonical order\n    got:  {:?}\n    want: {:?}\n    because: {}",
+                            a.id, a.grants, want.grants, c.note
+                        ));
+                    }
+                }
+                if d.grants != c.expect_grants {
+                    drift.push(format!(
+                        "{at}: surface grants are not in the canonical order\n    got:  {:?}\n    want: {:?}\n    because: {}",
+                        d.grants, c.expect_grants, c.note
+                    ));
+                }
+            }
+        }
+        assert!(
+            drift.is_empty(),
+            "this validator disagrees with the shared corpus on {} point(s):\n\n{}\n",
+            drift.len(),
+            drift.join("\n\n")
+        );
+    }
+
+    #[test]
+    fn the_corpus_still_covers_the_rules_the_three_sides_disagreed_on() {
+        // Deleting a case is how a corpus goes quietly green. These two are the rules this
+        // validator was missing, so losing them would be losing the reason the corpus exists.
+        for name in [
+            "action-id-names-a-capability-class",
+            "per-action-grants-sort",
+        ] {
+            assert!(
+                corpus().iter().any(|c| c.name == name),
+                "the corpus no longer has the case {name:?}"
+            );
+        }
     }
 
     #[test]
@@ -1593,6 +2037,7 @@ mod tests {
             id: "w1".into(),
             app: "org.aurora.demo".into(),
             title: "T".into(),
+            domain: None,
             x: 10,
             y: 20,
             w: 300,
@@ -1649,12 +2094,12 @@ mod tests {
     #[test]
     fn same_app_windows_bind_only_to_the_matching_publisher_title() {
         let first = Descriptor::from_value(&serde_json::json!({
-            "app": "org.aurora.demo", "title": "First", "publisher": "domain:first",
+            "app": "org.aurora.demo", "title": "First", "publisher": "domain:first:nonce",
             "actions": [{"id": "open", "label": "Open", "effect": "read"}],
         }))
         .unwrap();
         let second = Descriptor::from_value(&serde_json::json!({
-            "app": "org.aurora.demo", "title": "Second", "publisher": "domain:second",
+            "app": "org.aurora.demo", "title": "Second", "publisher": "domain:second:nonce",
             "actions": [{"id": "open", "label": "Open", "effect": "read"}],
         }))
         .unwrap();
@@ -1663,6 +2108,7 @@ mod tests {
                 id: "w1".into(),
                 app: "org.aurora.demo".into(),
                 title: "First".into(),
+                domain: Some("first".into()),
                 x: 0,
                 y: 0,
                 w: 300,
@@ -1672,6 +2118,7 @@ mod tests {
                 id: "w2".into(),
                 app: "org.aurora.demo".into(),
                 title: "Second".into(),
+                domain: Some("second".into()),
                 x: 400,
                 y: 0,
                 w: 300,
@@ -1688,7 +2135,7 @@ mod tests {
         );
 
         let ambiguous = Descriptor::from_value(&serde_json::json!({
-            "app": "org.aurora.demo", "title": "Same", "publisher": "domain:third",
+            "app": "org.aurora.demo", "title": "Same", "publisher": "domain:third:nonce",
             "actions": [{"id": "open", "label": "Open", "effect": "read"}],
         }))
         .unwrap();

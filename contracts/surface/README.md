@@ -76,9 +76,11 @@ rule as publish. The rule and what it does not cover are decision 0027.
 
 `docs/surface-seam.md` is the fuller account; these are the ones a reader of this file needs.
 
-- **`ui.act@v1` cannot run a published-only surface.** It resolves actions through the manifest
-  registry, so an app with no manifest has each action refused with `no_such_app`. The header draws
-  controls that are dead for exactly the apps this contract's publish path exists for.
+- **A published-only action needs a live publisher service.** The controller routes `ui.act@v1` to
+  the exact `surface.<publisher>` service under the window identity. Atlas now registers that service
+  and handles its five published actions on the UI loop. The gateway exposes them only when the
+  operator profile allows the app/effect and supplies a path inside its roots; Atlas matches that
+  path to the current selection or directory. End-to-end routing still needs live acceptance.
 - **`shell_chrome` is parsed everywhere and honoured nowhere.** Gating the band on it is wrong until
   the action-authority question above is settled, because the band also carries grants.
 - The relay polls every 2 s rather than subscribing: the bus session wire is request/reply.
