@@ -52,12 +52,19 @@ func RenderNodes() []string {
 }
 
 // WaylandSocket is the host path of the compositor's socket: AURORA_WAYLAND,
-// else the name in $XDG_RUNTIME_DIR/aurora/display (written by aurora-up once
-// the compositor has chosen its socket), joined to XDG_RUNTIME_DIR if relative.
+// else $XDG_RUNTIME_DIR/aurora/display, joined to XDG_RUNTIME_DIR if relative.
 // WAYLAND_DISPLAY is deliberately NOT consulted: in a user's shell it names the
 // HOST's compositor, and falling back to it would hand a domain the one
 // compositor Aurora is not. The result must be a unix socket, so a
 // misconfigured name can never turn this bind into a file or directory grant.
+//
+// The display file is written by the compositor and nothing else (see
+// compositor/src/main.rs; `aurora-up` used to write it too, in a different
+// format), and it always holds an ABSOLUTE path. The join-if-relative branch
+// below is therefore dead for that file -- it survives for AURORA_WAYLAND,
+// which `aurora-up` still exports as a bare socket name, as do the shells of
+// anyone following the banner it prints. Drop it only after that is an absolute
+// path too.
 func WaylandSocket() (string, error) {
 	rt := os.Getenv("XDG_RUNTIME_DIR")
 	n := os.Getenv("AURORA_WAYLAND")

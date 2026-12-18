@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# aurora-display: print the absolute path of the Aurora compositor's Wayland socket.
+#
+# This is the ONE way a script asks "where is Aurora's Wayland socket". The
+# compositor publishes that path into a display file as soon as it has bound the
+# socket (compositor/src/main.rs, `--display-file`, which defaults to
+# $XDG_RUNTIME_DIR/aurora/display and cannot be switched off). The answer is
+# always an ABSOLUTE path, because the compositor and the processes that need the
+# socket do not always share an XDG_RUNTIME_DIR -- see the comment at the write
+# site. Nothing scrapes the compositor's log for it; that line is for humans.
+#
+#   aurora-display [-t TENTHS] [FILE]
+#
+#     FILE        the display file (default $XDG_RUNTIME_DIR/aurora/display)
+#     -t TENTHS   how long to wait, in tenths of a second (default 150 = 15s)
+#     -n          print the bare socket name instead of the absolute path, for
+#                 the few callers that want WAYLAND_DISPLAY-as-a-name
+#
+# Exits 0 having printed the path, or 1 after saying on stderr what it waited for.
+# It waits for the file AND for the socket it names, so a path it prints is a
+# socket that exists -- including after a supervisor restart, when the file still
+# holds the dead compositor's path for a moment.
+set -uo pipefail
+
+TENTHS=${AURORA_DISPLAY_TRIES:-150} BARE=0
+while [ $# -gt 0 ]; do case $1 in
+  -t) TENTHS=$2; shift 2;;
+  -n) BARE=1; shift;;
+  -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+  *) break;;
+esac; done
+
+FILE=${1:-${XDG_RUNTIME_DIR:-/tmp}/aurora/display}
+for _ in $(seq "$TENTHS"); do
+  if [ -s "$FILE" ]; then
+    p=$(tr -d '\n' < "$FILE")
+    if [ -S "$p" ]; then
+      [ "$BARE" = 1 ] && printf '%s\n' "${p##*/}" || printf '%s\n' "$p"
+      exit 0
+    fi
+  fi
+  sleep 0.1
+done
+if [ -s "$FILE" ]; then
+  printf 'aurora-display: %s names %s, which is not a socket\n' "$FILE" "$(tr -d '\n' < "$FILE")" >&2
+else
+  printf 'aurora-display: no compositor published a socket in %s\n' "$FILE" >&2
+fi
+exit 1

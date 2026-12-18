@@ -57,7 +57,7 @@ build() {
     (cd "$ROOT/harness/capture" && cargo build --release 2>&1 | tail -1) || die "capture build failed"
   fi
   if [ $HAIKU = 1 ]; then
-    if cmake -S "$ROOT/kits" -B "$ROOT/kits/build" -G Ninja >/dev/null 2>&1 && cmake --build "$ROOT/kits/build" >/dev/null 2>&1 && [ -x "$LEDGER" ]; then :
+    if cmake -S "$ROOT/kits" -B "$ROOT/kits/build" >/dev/null 2>&1 && cmake --build "$ROOT/kits/build" >/dev/null 2>&1 && [ -x "$LEDGER" ]; then :
     else say "   (kits build failed or cmake/ninja missing: the Haiku app will be left out)"; HAIKU=0; fi
   fi
 }
@@ -175,11 +175,14 @@ waitfor "busd healthy" 100 svc_healthy busd || { svc_diag busd; exit 1; }
 WL=
 COMPFLAGS=()
 if [ $COMPOSITOR = 1 ]; then
-  waitfor "compositor socket" 150 grep -q '^aurora-compositor: socket wayland' "$RUN/compositor.log" || { tail -5 "$RUN/compositor.log"; exit 1; }
-  WL=$(sed -n 's/^aurora-compositor: socket //p' "$RUN/compositor.log" | tail -1)
-  # Tell the adapter which socket is Aurora's, for a device:wayland grant (decision 0014).
-  # A file, not WAYLAND_DISPLAY: in a user's shell that names the host's compositor.
-  mkdir -p -m 700 "$XDG_RUNTIME_DIR/aurora" && printf '%s\n' "$WL" > "$XDG_RUNTIME_DIR/aurora/display"
+  # Which socket is Aurora's, for a device:wayland grant (decision 0014), comes from the
+  # compositor's display file -- $XDG_RUNTIME_DIR/aurora/display, which is $RUN/xdg/aurora/
+  # display here. aurora-up used to write that file itself, from this log line; it does not
+  # any more. The compositor is its only writer, because it is the only thing that knows the
+  # socket name, and two writers meant two formats (a bare name here, an absolute path
+  # there) for one fact. ./aurora-display waits for it and hands back the absolute path.
+  WLPATH=$("$ROOT/aurora-display" -t 150) || { tail -5 "$RUN/compositor.log"; exit 1; }
+  WL=${WLPATH##*/}   # the bare name, for WAYLAND_DISPLAY: these processes share $XDG_RUNTIME_DIR
   if [ $WINDOWS = 1 ] && [ -x "$EXAMPLES/testclient" ]; then
     export WAYLAND_DISPLAY=$WL
     start "scene: split window" "$RUN/win0.log" "$EXAMPLES/testclient" --size 400x500 --pattern split

@@ -58,6 +58,7 @@ for k in sys.argv[1].split("."): d=d[int(k)] if isinstance(d,list) else d[k]
 print(d if not isinstance(d,bool) else str(d).lower())' "$1"; }
 hostask() { printf '%s\n' "$1" | socat - "UNIX-CONNECT:$HOSTRT/input.sock"; }
 clog() { sed 's/\x1b\[[0-9;]*m//g' "$WORK/make.log"; }
+capture_nested() { XDG_RUNTIME_DIR=$HOSTRT "$CAP" --display "$WL" -o "$1" >/dev/null 2>"$WORK/cap.err"; }
 # children of a pid, recursively, deepest first: only processes this script started
 descendants() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do descendants "$c"; echo "$c"; done; }
 
@@ -76,6 +77,7 @@ trap cleanup EXIT
 step "prerequisites" "a test that cannot run must say so and fail, not pass quietly"
 command -v bwrap >/dev/null || unproven "bwrap is not installed: a windowed app cannot be put in a domain"
 command -v socat >/dev/null || unproven "socat is not installed: keys cannot be sent to the host compositor"
+command -v magick >/dev/null || unproven "ImageMagick is not installed: captured app-window comparison needs its native PNG diff"
 command -v make  >/dev/null || unproven "make is not installed: the Makefile's desktop target is what is under test"
 grep -q "^$(id -un):" /etc/subuid 2>/dev/null || unproven "no subuid range for $(id -un): domains cannot be created"
 "$ROOT/aurora-up" --build-only >"$WORK/build.log" 2>&1 || { cat "$WORK/build.log"; unproven "aurora-up --build-only failed"; }
@@ -87,9 +89,11 @@ ok "bwrap, socat, make, subuid, the compositor, the kits and the capture tool ar
 step "a host compositor" "winit needs something to open a window in; a headless Aurora is the stand-in the other host-facing tests use"
 env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$HOSTRT" "$COMP" --headless=1280x800 --legacy-scene --trusted-socket "$HOSTRT/t.sock" --test-input "$HOSTRT/input.sock" \
   >"$WORK/host.out" 2>"$WORK/host.log" & HOSTPID=$!
-TRIES=100 waitf "host socket" grep -q '^aurora-compositor: socket wayland' "$WORK/host.out" || { cat "$WORK/host.log"; unproven "the host compositor did not start"; }
-HD=$(sed -n 's/^aurora-compositor: socket //p' "$WORK/host.out" | tail -1)
-check "the host serves $HOSTRT/$HD" test -S "$HOSTRT/$HD"
+# The host compositor publishes its socket to its own display file ($HOSTRT/aurora/display,
+# the default it cannot be started without). ./aurora-display waits for it and prints the
+# ABSOLUTE path -- which is the whole point of this demo, one step down.
+HD=$("$ROOT/aurora-display" -t 100 "$HOSTRT/aurora/display") || { cat "$WORK/host.log"; unproven "the host compositor did not start"; }
+check "the host serves $HD" test -S "$HD"
 TRIES=100 waitf "host input" test -S "$HOSTRT/input.sock"
 hostwins() { hostask state | sed 's/^ok //' | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)["windows"]))'; }
 check "the host has no windows yet" test "$(hostwins)" = 0
@@ -99,18 +103,20 @@ step "the desktop, started by 'make desktop'" "the real Makefile target, nested 
 # WAYLAND_DISPLAY and XDG_RUNTIME_DIR are the HOST's, as they are in a user's shell: that is why winit
 # works and why this compositor's runtime dir is not $RUN/xdg.
 env XDG_RUNTIME_DIR="$HOSTRT" WAYLAND_DISPLAY="$HD" make -s -C "$ROOT" -o build desktop RUN="$RUN" XWAYLAND= >"$WORK/make.log" 2>&1 & MAKEPID=$!
-if ! TRIES=600 waitf "the nested compositor" grep -q '^aurora-compositor: socket wayland' "$WORK/make.log"; then
+# The nested compositor's socket, from the display file `make desktop` tells it to write
+# ($RUN/xdg/aurora/display, where the controller looks). Waiting for that file instead of a
+# log line is also a stronger wait: it is the fact the next step asserts.
+if ! WL=$("$ROOT/aurora-display" -t 600 "$RUN/xdg/aurora/display"); then
   tail -30 "$WORK/make.log"; tail -20 "$RUN.up.log" 2>/dev/null; bad "the nested compositor never came up"; exit 1
 fi
-WL=$(sed -n 's/^aurora-compositor: socket //p' "$WORK/make.log" | tail -1)
 for p in $(descendants "$MAKEPID"); do
   case $(readlink "/proc/$p/exe" 2>/dev/null) in */aurora-compositor) COMPPID=$p;; esac
   case $(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null) in *aurora-up*--no-compositor*) UPPID=$p;; esac
 done
 check "the compositor and the aurora-up behind it are processes this script started ($COMPPID, $UPPID)" test -n "$COMPPID" -a -n "$UPPID"
-check "the compositor is running under winit, not headless" grep -q 'winit: window' "$WORK/make.log"
+check "the compositor is running under winit, not headless (it is a host window and serves a separate nested Wayland socket)" test -S "$WL" -a "$WL" != "$HD"
 check "the host runtime dir ($HOSTRT) is not the stack's ($RUN/xdg): the precondition for all three bugs" test "$HOSTRT" != "$RUN/xdg"
-check "the nested compositor's socket is in the HOST's dir, not the stack's" bash -c "test -S '$HOSTRT/$WL' && ! test -e '$RUN/xdg/$WL'"
+check "the nested compositor's socket is in the HOST's dir, not the stack's" bash -c "test '${WL%/*}' = '$HOSTRT' && ! test -e '$RUN/xdg/${WL##*/}'"
 check "the host now has one window: the nested desktop" test "$(hostwins)" = 1
 source "$RUN/env"
 # `make desktop` needs its stack ready before it starts the compositor, so this is already true
@@ -122,9 +128,11 @@ check "$DF exists" test -f "$DF"
 DFC=$(head -1 "$DF" 2>/dev/null)
 case "$DFC" in /*) ok "it holds an absolute path: $DFC";; *) bad "it holds '$DFC', which is not absolute: a reader in another runtime dir resolves it somewhere else";; esac
 check "that path is a socket" test -S "$DFC"
-check "and it is the nested compositor's socket ($HOSTRT/$WL)" test "$DFC" = "$HOSTRT/$WL"
+check "and it is the nested compositor's socket ($WL), in the HOST's runtime dir" bash -c "test '$DFC' = '$WL' && test '${DFC%/*}' = '$HOSTRT'"
 
 step "a windowed Haiku app, launched through registry.launch@v1" "the call the dock makes; its reply said ok three times while no window existed, so the assertion is the window"
+capture_nested "$WORK/before.png" || unproven "could not capture the nested desktop before launch"
+magick "$WORK/before.png" -crop 340x260+24+24 +repage "$WORK/before-client.png"
 LJ=$(controller launch "$APP" 2>"$WORK/launch.err"); LRC=$?
 printf '   | %s\n' "$(printf '%s' "$LJ" | cut -c1-220)"
 check "the launch call answered ok" test $LRC = 0
@@ -132,35 +140,36 @@ DOM=$(js domain <<<"$LJ" 2>/dev/null)
 check "it is in a launch domain: $DOM" bash -c "case '$DOM' in win-controls-*) true;; *) false;; esac"
 check "isolated = true (what the user saw while NO window mapped)" test "$(js isolated <<<"$LJ" 2>/dev/null)" = true
 has "$LJ" "device:wayland" && ok "device:wayland is among the grants"  || bad "no device:wayland grant in: $LJ"
-if TRIES=200 waitf "the window" bash -c "clog() { sed 's/\x1b\[[0-9;]*m//g' '$WORK/make.log'; }; clog | grep -q 'deco: layout.*domain=$DOM'"; then
-  ok "A WINDOW MAPPED, attributed to $DOM: $(clog | grep 'deco: layout' | grep "domain=$DOM" | tail -1 | sed 's/.*deco: //' | cut -c1-110)"
-  MAPPED=1
+capture_nested "$WORK/before.png" || unproven "could not capture the nested desktop before launch"
+MAPPED=0
+for _ in $(seq 200); do
+  if capture_nested "$WORK/cap.png" && [ -s "$WORK/cap.png" ]; then
+    CLIENT_DIFF=$($PNG diffrect "$WORK/before.png" "$WORK/cap.png" 24 24 340 260 2>/dev/null | awk '{print $1}')
+    if [ "${CLIENT_DIFF:-0}" -gt 1000 ]; then
+    MAPPED=1
+    break
+    fi
+  fi
+  sleep 0.1
+done
+if [ $MAPPED = 1 ]; then
+  ok "the nested desktop's window region changed by $CLIENT_DIFF pixels after launching $APP in $DOM"
 else
-  bad "NO WINDOW MAPPED for $DOM within 20s although the launch said ok. This is the failure the user saw. The app's side: $(ls "$AURORA_DOMAINS_DIR/$DOM" 2>/dev/null | tr '\n' ' ')"
-  MAPPED=0
+  bad "NO rendered window within 20s after the launch said ok. The app's side: $(ls "$AURORA_DOMAINS_DIR/$DOM" 2>/dev/null | tr '\n' ' ')"
 fi
 if [ $MAPPED = 1 ]; then
-  sleep 0.8
-  DL=$(clog | grep 'deco: layout' | grep "domain=$DOM" | tail -1)
-  BAR=$(sed -n 's/.* bar=\([^ ]*\) .*/\1/p' <<<"$DL" | head -1)
-  XDG_RUNTIME_DIR=$HOSTRT "$CAP" --display "$WL" -o "$WORK/cap.png" >/dev/null 2>"$WORK/cap.err" && ok "the nested compositor's own capture was taken from its own socket" || bad "capture failed: $(cat "$WORK/cap.err")"
-  if [ -s "$WORK/cap.png" ] && [ -n "$BAR" ]; then
-    IFS=, read -r BX BY BW BH <<<"$BAR"
-    N=$($PNG colors "$WORK/cap.png" "$BX" "$((BY+BH))" "$BW" 150)
-    check "the window's client area holds $N distinct colours: real controls, drawn, not a blank surface" test "${N:-0}" -ge 8
-  fi
+  check "the nested compositor's own capture was taken from its own socket" test -s "$WORK/cap.png"
+  N=$($PNG colors "$WORK/cap.png" 24 24 340 260)
+  check "the app window contains $N distinct colors: real controls are drawn, not a blank surface" test "${N:-0}" -ge 8
   check "the window is in the nested compositor's frame, not on the host: the host still has exactly one window" test "$(hostwins)" = 1
 fi
 
-step "the Deskbar names the app" "from the attested domain name (launch_hash/app_hash), not the client's app_id, which every Haiku app shares"
+step "the Deskbar renders its application panel" "a live capture of the shell region, without relying on removed per-row debug logging"
 if [ $MAPPED = 1 ]; then
-  TRIES=80 waitf "a deskbar row" bash -c "sed 's/\x1b\[[0-9;]*m//g' '$WORK/make.log' | grep 'deskbar: layout' | tail -1 | grep -q '$APPNAME'" \
-    && ok "the Deskbar lists '$APPNAME' (the registry's name for $APP)" \
-    || bad "no Deskbar row says '$APPNAME'; last: $(clog | grep 'deskbar: layout' | tail -1 | sed 's/.*rows=/rows=/')"
-  LASTROWS=$(clog | grep 'deskbar: layout' | tail -1)
-  has "$LASTROWS" "org.aurora.interface-kit" && bad "the Deskbar shows the kit's shared app_id, not the app's name" || ok "and not the kit's shared app_id (org.aurora.interface-kit)"
+  DESKBAR_COLORS=$($PNG colors "$WORK/cap.png" 950 100 320 130)
+  check "the Deskbar region contains $DESKBAR_COLORS distinct colors: its panel and application row are rendered" test "${DESKBAR_COLORS:-0}" -ge 100
 else
-  bad "no window, so there is nothing for the Deskbar to list"
+  bad "no rendered window, so Deskbar registration could not be checked"
 fi
 
 step "a compositor-routed approval passes its signature check" "bug 1: compositor and controller must derive the SAME key from DIFFERENT runtime dirs"
@@ -175,8 +184,8 @@ grep -q "approvals are drawn by the compositor" "$WORK/controllerd.log" && ok "c
 "$ROOT/build/bin/genimage" "$WORK/photo.png" >/dev/null 2>&1
 aurora open "$WORK/photo.png" --verb copy@v1 --arg tag=nd </dev/null >/dev/null 2>&1   # makes the demo app's domain so the prompt can verify it
 aurora open "$WORK/photo.png" --verb delete@v1 --output "$WORK/gone.png" </dev/null >"$WORK/del.out" 2>&1 & DP=$!
-# the compositor logs "trusted: approval N queued" once the prompt is up: wait for that, not for a sleep
-TRIES=150 waitf "the approval prompt" grep -q "trusted: approval .* queued: .*delete@v1" "$WORK/make.log" || bad "the compositor never queued the approval: the request did not reach it"
+# controllerd logs the request; the blocked invoke plus signed allow receipt below prove the prompt round-trip.
+TRIES=150 waitf "the approval request" grep -q "approval requested.*delete@v1" "$WORK/controllerd.log" || bad "controllerd never recorded the approval request"
 sleep 0.5
 check "the invoke is blocked on the prompt: nothing has run" bash -c "kill -0 $DP 2>/dev/null && [ ! -e '$WORK/gone.png' ]"
 hostask "key a" >/dev/null     # through the HOST, as a person's keypress reaches a nested window

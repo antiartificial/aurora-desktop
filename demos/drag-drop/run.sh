@@ -66,8 +66,9 @@ start_comp() { # name runtimedir extra-args...
   XDG_RUNTIME_DIR=$rt "$COMP" --headless=1280x800 --legacy-scene --test-input "$rt/input.sock" "$@" \
     >"$RUN/$name.out" 2>"$RUN/$name.log" &
   PIDS+=($!)
-  waitf "$name's socket" grepq "$RUN/$name.out" "aurora-compositor: socket " || unproven "the $name compositor did not start; see $RUN/$name.log"
-  sed -n 's/.*aurora-compositor: socket //p' "$RUN/$name.out" | head -1
+  # Where its socket is comes from the display file it publishes ($rt/aurora/display, the
+  # default it cannot be started without), as an ABSOLUTE path. Not from its log.
+  "$ROOT/aurora-display" -t 200 "$rt/aurora/display" || unproven "the $name compositor did not start; see $RUN/$name.log"
 }
 ask() { printf '%s\n' "$2" | socat - "UNIX-CONNECT:$1/input.sock" >/dev/null; }
 hostask()  { ask "$HRT" "$1"; }
@@ -92,7 +93,7 @@ esac
 python3 -I "$HERE/controller-standin.py" "$RUN/drop.sock" "$RUN/drops.jsonl" >"$RUN/ctl.log" 2>&1 &
 PIDS+=($!)
 waitf "the stand-in controller" test -S "$RUN/drop.sock"
-GD=$(start_comp guest "$GRT" --host-dnd-display "$HRT/$HD" --host-clipboard-display "$HRT/$HD" --drop-socket "$RUN/drop.sock")
+GD=$(start_comp guest "$GRT" --host-dnd-display "$HD" --host-clipboard-display "$HD" --drop-socket "$RUN/drop.sock")
 waitf "the dnd bridge" grepq "$RUN/guest.log" "host drag and drop bridging is on"
 BRIDGE=$(sed -n 's/.*host drag and drop bridging is on //p' "$RUN/guest.log" | head -1)
 printf '   host display=%s  aurora display=%s\n   bridge: %s\n' "$HD" "$GD" "$BRIDGE"
@@ -257,11 +258,15 @@ if [ "$MANUAL" = 1 ]; then
     MD=${AURORA_MANUAL_DISPLAY:-$WAYLAND_DISPLAY_REAL}
     MRT=${XDG_RUNTIME_DIR_REAL:-/run/user/$(id -u)}
     MANRUN=$RUN/manual; mkdir -p "$MANRUN"; chmod 700 "$MANRUN"
+    # --display-file explicitly, into this demo's own run dir: this is the one compositor
+    # here that runs with your REAL XDG_RUNTIME_DIR, and the default would publish into it
+    # and tread on an Aurora you already have up.
     XDG_RUNTIME_DIR=$MRT WAYLAND_DISPLAY=$MD "$COMP" --legacy-scene --drop-socket "$RUN/drop.sock" \
+       --display-file "$MANRUN/display" \
        >"$RUN/manual.out" 2>"$RUN/manual.log" &
     PIDS+=($!)
-    waitf "nested Aurora on your session" grepq "$RUN/manual.out" "aurora-compositor: socket "
-    MDISP=$(sed -n 's/.*aurora-compositor: socket //p' "$RUN/manual.out" | head -1)
+    MDISP=$("$ROOT/aurora-display" -t 200 "$MANRUN/display") \
+      || bad "nested Aurora did not come up on your session; see $RUN/manual.log"
     MBRIDGE=$(sed -n 's/.*host drag and drop bridging is on //p' "$RUN/manual.log" | head -1)
     printf '   nested Aurora is up on your session (display %s)\n   bridge: %s\n' "$MDISP" "$MBRIDGE"
     if ! has "$MBRIDGE" "both ways"; then

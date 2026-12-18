@@ -66,7 +66,12 @@ t=sys.argv[1]; j=json.loads(t[3:] if t.startswith("ok ") else t); print(eval(sys
 # shell state as one comparable string, from the compositor's own `state` command
 shell_of() { jf "$1" '"scale=%s setting=%s bg=%s dock=%s/%s font=%r/%s" % (j["scale"], j["scale_setting"], j["background"], j["dock"]["edge"], j["dock"]["enabled"], j["font"]["family"], j["font"]["size"])'; }
 wins_of() { jf "$1" '";".join("%s:%s@%d,%d" % (w["app_id"], w["title"], w["x"], w["y"]) for w in sorted(j["windows"], key=lambda w: w["app_id"]))'; }
-wl_name() { sed -n 's/^aurora-compositor: socket //p' "$CLOG" | tail -1; }
+# Where the compositor's socket is: its display file, waited for and read. XDG_RUNTIME_DIR
+# is $RUN here, so that is $RUN/aurora/display -- the compositor's default, which it cannot
+# be started without. Not the log: nothing parses that. ./aurora-display waits for the
+# socket the file names to exist too, which is what makes this correct across the kill -9
+# below -- after a restart the file still holds the dead compositor's path for a moment.
+wl_path() { "$ROOT/aurora-display" -t 100; }
 frames() { inj "frame $1" >/dev/null; }
 # menu_row N: logical centre "x y" of row N of the newest menu/settings layout in the log
 nlayouts() { sed 's/\x1b\[[0-9;]*m//g' "$CLOG" | grep -c 'menu: layout'; }
@@ -107,9 +112,9 @@ else:
     print(w, h, hashlib.sha256(b''.join(bytes(r) for r in rows)).hexdigest()[:16])
 PY
 }
-snap() { WAYLAND_DISPLAY=$(wl_name) "$CAPTURE" --display "$(wl_name)" -o "$1" >/dev/null 2>&1; }
+snap() { local d; d=$(wl_path) && "$CAPTURE" --display "$d" -o "$1" >/dev/null 2>&1; }
 spawn_client() {  # spawn_client APPID TITLE SIZE RGB: a real wayland client, on the CURRENT compositor
-  WAYLAND_DISPLAY=$(wl_name) "$TESTCLIENT" --size "$3" --pattern solid --rgb "$4" --app-id "$1" --title "$2" >"$RUN/$1.log" 2>&1 & CLIENTS+=($!)
+  WAYLAND_DISPLAY=$(wl_path) "$TESTCLIENT" --size "$3" --pattern solid --rgb "$4" --app-id "$1" --title "$2" >"$RUN/$1.log" 2>&1 & CLIENTS+=($!)
 }
 layouts_gt() { [ "$(nlayouts)" -gt "$1" ]; }
 nwin_is() { [ "$(nwin)" = "$1" ]; }

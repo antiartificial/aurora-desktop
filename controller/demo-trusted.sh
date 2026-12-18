@@ -31,9 +31,12 @@ step "start busd, the headless compositor with a focused client window, and cont
 "$W/bin/busd" --socket "$AURORA_BUS_SOCK" --data-dir "$W/log" >"$W/busd.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 50); do [ -S "$AURORA_BUS_SOCK" ] && break; sleep 0.1; done
 "$COMP" --headless=1280x800 --test-input "$W/run/input.sock" --dump-overlay "$W/overlay.png" >"$W/comp.out" 2>"$W/comp.err" & COMPPID=$!; PIDS+=($COMPPID)
-for _ in $(seq 100); do grep -q 'socket wayland' "$W/comp.out" && [ -S "$W/run/input.sock" ] && break; sleep 0.1; done
+for _ in $(seq 100); do [ -S "$W/run/input.sock" ] && break; sleep 0.1; done
 cat "$W/comp.out"; grep WARNING "$W/comp.err"
-WL=$(sed -n 's/^aurora-compositor: socket //p' "$W/comp.out")
+# Where the compositor's socket is comes from its display file, not from its log:
+# ./aurora-display waits for $XDG_RUNTIME_DIR/aurora/display and prints the absolute
+# path the compositor published there (the only writer of that fact).
+WL=$("$ROOT/aurora-display" -t 100) || exit 1
 WAYLAND_DISPLAY=$WL "$ROOT/compositor/target/release/examples/testclient" >"$W/client.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 100); do grep -q enter "$W/client.log" && break; sleep 0.1; done
 "$W/bin/controllerd" --apps "$ROOT/apps,$CTL/testdata/apps" --domain-bin "$W/bin/domain" --approval-timeout 30s >"$W/controllerd.log" 2>&1 & CTLPID=$!; PIDS+=($CTLPID)
