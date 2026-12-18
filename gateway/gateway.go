@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/antiartificial/aurora/contracts/invoke"
 	"github.com/antiartificial/aurora/shell/launcher"
 )
 
@@ -67,6 +68,7 @@ type Gateway struct {
 // burst of calls does not put a verbs and describe round trip per call into
 // the bus log. The policy filter is applied when the list is built.
 const toolCacheTTL = 5 * time.Second
+const surfaceActionControllerWait = 65 * time.Second
 
 func (g *Gateway) cachedTools(ctx context.Context) ([]Tool, error) {
 	g.mu.Lock()
@@ -120,7 +122,7 @@ func (r CallResult) IsError() bool {
 }
 
 func newID() string {
-	var b [8]byte
+	var b [16]byte
 	rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
@@ -151,27 +153,26 @@ func (g *Gateway) Start(ctx context.Context) error {
 	return nil
 }
 
-// offer hands an approval request to the oldest unmatched call with the same
-// app, verb and arguments. The match is by those three only: the controller's
-// request carries no caller id, so two simultaneous identical gated calls
-// cannot be told apart, and a request someone else raised for the same app,
-// verb and arguments would match too.
+// offer matches an approval request to the gateway call id propagated through
+// the controller. App, verb and canonical arguments are checked as guards
+// against mismatched controller events. The id is reporting metadata only; it
+// does not participate in authorization or the controller's approval decision.
 func (g *Gateway) offer(r launcher.ApprovalRequest) {
+	if r.GatewayCallID == "" {
+		return
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	want := canonArgs(r.Args)
-	for _, id := range g.order {
-		cs := g.calls[id]
-		if cs.final != nil || cs.req != nil || cs.app != r.App || cs.verb != r.Verb || cs.args != want {
-			continue
-		}
-		rr := r
-		cs.req = &rr
-		select {
-		case cs.approval <- r:
-		default:
-		}
+	cs := g.calls[r.GatewayCallID]
+	if cs == nil || cs.final != nil || cs.req != nil || cs.app != r.App || cs.verb != r.Verb || cs.args != want {
 		return
+	}
+	rr := r
+	cs.req = &rr
+	select {
+	case cs.approval <- r:
+	default:
 	}
 }
 
@@ -205,9 +206,9 @@ func refuse(tool, format string, a ...any) CallResult {
 	return CallResult{Status: StatusRefused, Tool: clean(tool), Message: clean(fmt.Sprintf(format, a...))}
 }
 
-func gated(effect string) bool {
-	return effect != launcher.EffectRead && effect != launcher.EffectWrite
-}
+// gated is the contract's own test, named here because the gateway reads it
+// on nearly every path. An unrecognised effect is gated.
+func gated(effect string) bool { return invoke.Gated(effect) }
 
 func (g *Gateway) home() string {
 	if g.Home != "" {
@@ -267,10 +268,16 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 		g.audit(TopicCall, map[string]any{"call_id": id, "agent": g.agentField(agent), "tool": name, "refused": "no such tool for this policy", "args": args})
 		return refuse(name, "no such tool: %s", name)
 	}
+	if tool.system {
+		return g.callSystem(ctx, agent, tool, id, args)
+	}
 	in, _ := args["input"].(string)
 	out, _ := args["output"].(string)
 	delete(args, "input")
 	delete(args, "output")
+	if tool.surface {
+		return g.callSurface(ctx, agent, tool, id, args, in, out)
+	}
 	var inPath, outPath string
 	if tool.takesInput || in != "" {
 		if in == "" {
@@ -280,7 +287,7 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 			return g.refused(id, agent, tool, args, in, out, "input: "+err.Error())
 		}
 	}
-	if tool.effect == launcher.EffectRead {
+	if tool.effect == invoke.EffectRead {
 		if out != "" {
 			return g.refused(id, agent, tool, args, in, out, "a read tool takes no output")
 		}
@@ -323,7 +330,11 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 		return CallResult{Status: StatusError, CallID: id, Tool: clean(tool.Name), Message: "audit event could not be published, so the call was not made: " + clean(err.Error())}
 	}
 	g.record(cs)
-	req := launcher.InvokeRequest{App: tool.app, Verb: tool.verb, Input: inPath, Output: outPath, Args: args, MayBlock: gated(tool.effect)}
+	rawArgs, err := invoke.EncodeArgs(args)
+	if err != nil {
+		return g.refused(id, agent, tool, args, in, out, "arguments: "+err.Error())
+	}
+	req := invoke.Request{App: tool.app, Verb: tool.verb, Input: inPath, Output: outPath, Args: rawArgs, GatewayCallID: id, MayBlock: gated(tool.effect)}
 	if !gated(tool.effect) {
 		g.run(ctx, cs, req)
 		return *g.finalOf(cs)
@@ -344,6 +355,129 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	case <-ctx.Done():
 		return CallResult{Status: StatusRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect, Message: "request canceled; the call continues; poll " + ResultTool}
 	}
+}
+
+func (g *Gateway) callSurface(ctx context.Context, agent string, tool *Tool, id string,
+	args map[string]any, input, output string) CallResult {
+	if len(args) != 0 {
+		return g.refused(id, agent, tool, args, input, output, "surface actions do not accept extra arguments")
+	}
+	if input == "" {
+		return g.refused(id, agent, tool, args, input, output, "input is required")
+	}
+	if output != "" {
+		return g.refused(id, agent, tool, args, input, output, "a surface action takes no output")
+	}
+	resolved, err := g.Policy.Confine(input, true)
+	if err != nil {
+		return g.refused(id, agent, tool, args, input, output, "input: "+err.Error())
+	}
+	sc, ok := g.Ctl.(SurfaceController)
+	if !ok {
+		return g.refused(id, agent, tool, args, input, output, "controller cannot run published surface actions")
+	}
+	if gated(tool.effect) {
+		g.mu.Lock()
+		watching := g.watch
+		g.mu.Unlock()
+		if !watching {
+			return g.refused(id, agent, tool, args, input, output,
+				"cannot watch approval requests, so this mutating surface action is refused rather than run without person approval")
+		}
+	}
+	argsCanon, _ := json.Marshal(args)
+	cs := &callState{id: id, agent: agent, tool: tool.Name, app: tool.app, verb: tool.verb,
+		effect: tool.effect, args: canonArgs(argsCanon), approval: make(chan launcher.ApprovalRequest, 1), done: make(chan struct{})}
+	if err := g.audit(TopicCall, map[string]any{
+		"call_id": id, "agent": g.agentField(agent), "tool": tool.Name, "app": tool.app,
+		"action": tool.verb, "publisher": tool.publisher, "effect": tool.effect,
+		"input": resolved, "args": args, "gated": gated(tool.effect), "surface_action": true,
+	}); err != nil {
+		return CallResult{Status: StatusError, CallID: id, Tool: clean(tool.Name),
+			Message: "audit event could not be published, so the action was not made: " + clean(err.Error())}
+	}
+	g.record(cs)
+	finish := func() {
+		raw, err := sc.Act(context.Background(), tool.app, tool.publisher, tool.verb, resolved, id, surfaceActionControllerWait)
+		r := CallResult{CallID: id, Tool: clean(tool.Name), Effect: tool.effect}
+		if err != nil {
+			r.Status, r.Code, r.Message = StatusError, "surface_action_failed", clean(err.Error())
+			var ie *invoke.Error
+			if errors.As(err, &ie) {
+				switch {
+				case strings.HasPrefix(ie.Msg, "approval_denied"):
+					r.Status, r.Code = StatusDenied, "approval_denied"
+				case strings.HasPrefix(ie.Msg, "approval_timeout"):
+					r.Status, r.Code = StatusApprovalTimeout, "approval_timeout"
+				default:
+					r.Code = ie.Msg
+				}
+			}
+		} else if !json.Valid(raw) {
+			r.Status, r.Code, r.Message = StatusError, "bad_surface_reply", "the publishing window returned invalid JSON"
+		} else {
+			r.Status, r.Result = StatusOK, cleanJSON(raw)
+		}
+		g.mu.Lock()
+		cs.final = &r
+		g.mu.Unlock()
+		close(cs.done)
+		g.audit(TopicResult, map[string]any{"call_id": id, "agent": g.agentField(agent),
+			"tool": tool.Name, "status": r.Status, "code": r.Code, "surface_action": true,
+			"result": json.RawMessage(orNull(r.Result))})
+	}
+	if !gated(tool.effect) {
+		finish()
+		return *g.finalOf(cs)
+	}
+	go finish()
+	wait := time.NewTimer(g.ApprovalWait)
+	defer wait.Stop()
+	select {
+	case <-cs.done:
+		return *g.finalOf(cs)
+	case ar := <-cs.approval:
+		return awaitingResult(cs, ar)
+	case <-wait.C:
+		return CallResult{Status: StatusRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect,
+			Message: "the controller has not raised an approval yet; poll " + ResultTool + " with this call_id"}
+	case <-ctx.Done():
+		return CallResult{Status: StatusRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect,
+			Message: "request canceled; the action continues; poll " + ResultTool + " with this call_id"}
+	}
+}
+
+func (g *Gateway) callSystem(ctx context.Context, agent string, tool *Tool, id string, args map[string]any) CallResult {
+	if len(args) != 0 {
+		return g.refused(id, agent, tool, args, "", "", "system query takes no arguments")
+	}
+	sc, ok := g.Ctl.(SystemController)
+	if !ok {
+		return g.refused(id, agent, tool, args, "", "", "controller does not support system queries")
+	}
+	cs := &callState{id: id, agent: agent, tool: tool.Name, verb: tool.verb, effect: tool.effect,
+		args: "{}", approval: make(chan launcher.ApprovalRequest, 1), done: make(chan struct{})}
+	if err := g.audit(TopicCall, map[string]any{
+		"call_id": id, "agent": g.agentField(agent), "tool": tool.Name, "verb": tool.verb,
+		"effect": tool.effect, "system": true, "args": args, "gated": false,
+	}); err != nil {
+		return CallResult{Status: StatusError, CallID: id, Tool: clean(tool.Name), Message: "audit event could not be published, so the call was not made: " + clean(err.Error())}
+	}
+	g.record(cs)
+	result, err := sc.CallSystem(ctx, tool.verb, json.RawMessage(`{}`))
+	r := CallResult{CallID: id, Tool: clean(tool.Name), Effect: tool.effect}
+	if err != nil {
+		r.Status, r.Code, r.Message = StatusError, "system_query_failed", clean(err.Error())
+	} else {
+		r.Status, r.Result = StatusOK, cleanJSON(result)
+	}
+	g.mu.Lock()
+	cs.final = &r
+	g.mu.Unlock()
+	close(cs.done)
+	g.audit(TopicResult, map[string]any{"call_id": id, "agent": g.agentField(agent), "tool": tool.Name,
+		"status": r.Status, "code": r.Code, "system": true, "result": json.RawMessage(orNull(r.Result))})
+	return r
 }
 
 func awaitingResult(cs *callState, ar launcher.ApprovalRequest) CallResult {
@@ -376,12 +510,12 @@ func (g *Gateway) finalOf(cs *callState) *CallResult {
 
 // run sends registry.invoke@v1 and records the outcome. It is the whole of
 // execution: everything else is the controller.
-func (g *Gateway) run(ctx context.Context, cs *callState, req launcher.InvokeRequest) {
+func (g *Gateway) run(ctx context.Context, cs *callState, req invoke.Request) {
 	res, err := g.Ctl.Invoke(ctx, req)
 	r := CallResult{CallID: cs.id, Tool: clean(cs.tool), Effect: cs.effect}
 	switch {
 	case err != nil:
-		var ie *launcher.InvokeError
+		var ie *invoke.Error
 		msg := err.Error()
 		r.Status = StatusError
 		if errors.As(err, &ie) {

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 type fakeUI struct {
@@ -38,7 +40,7 @@ const uiSample = `{"schema":"aurora.ui.tree/1","viewer":{"identity":"uid1000:bus
 func uiHarness(f *fakeUI) (*Env, *bytes.Buffer, *bytes.Buffer) {
 	var out, errb bytes.Buffer
 	return &Env{
-		Backend: func(string, time.Duration) Backend { return f },
+		Backend: func(string, time.Duration) invoke.Backend { return f },
 		In:      bufio.NewReader(strings.NewReader("")),
 		Out:     &out, Err: &errb,
 	}, &out, &errb

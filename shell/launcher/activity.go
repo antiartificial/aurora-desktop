@@ -215,10 +215,10 @@ type approvalState struct {
 	decidedEnt ent
 	decides    []ent // approval.decide@v1 requests
 	record     *actApproval
-	invoke     *invoke
+	invoke     *invocation
 }
 
-type invoke struct {
+type invocation struct {
 	n        int
 	req      ent
 	rq       actInvokeReq
@@ -260,7 +260,7 @@ type handleLife struct {
 	mint     *lifeEv
 	revoke   *lifeEv
 	uses     []ent // other messages presenting the id in cap_ids
-	invokes  []*invoke
+	invokes  []*invocation
 	problems []string
 }
 
@@ -283,7 +283,7 @@ type timeline struct {
 	entries     []proto.Envelope
 	consumed    []bool
 	controllers map[string]bool
-	invokes     []*invoke
+	invokes     []*invocation
 	approvals   map[string]*approvalState
 	order       []string // approval ids in first-seen order
 	unfiled     []int    // controller-only topics from a non-controller
@@ -312,13 +312,13 @@ func (t *timeline) take(i int) { t.consumed[i] = true }
 
 func correlate(entries []proto.Envelope) *timeline {
 	t := &timeline{entries: entries, consumed: make([]bool, len(entries)), controllers: map[string]bool{}, approvals: map[string]*approvalState{}, handles: map[string]*handleLife{}}
-	byID := map[string]*invoke{}
+	byID := map[string]*invocation{}
 	for i, e := range entries {
 		if (e.Kind == proto.KindResponse || e.Kind == proto.KindError) && e.Verb == verbInvoke {
 			t.controllers[e.From] = true
 		}
 		if e.Kind == proto.KindRequest && e.Verb == verbInvoke && e.ID != "" {
-			iv := &invoke{n: len(t.invokes) + 1, req: ent{i, e}}
+			iv := &invocation{n: len(t.invokes) + 1, req: ent{i, e}}
 			decode(e, &iv.rq)
 			t.invokes = append(t.invokes, iv)
 			byID[e.ID] = iv
@@ -426,13 +426,13 @@ func correlate(entries []proto.Envelope) *timeline {
 		if !t.isController(e.From) || !decode(e, &r) {
 			continue
 		}
-		var cand []*invoke
+		var cand []*invocation
 		for _, iv := range t.invokes {
 			if iv.prov == nil && iv.reply != nil && iv.rp.OK && iv.rp.Output == r.File {
 				cand = append(cand, iv)
 			}
 		}
-		var pick *invoke
+		var pick *invocation
 		how := ""
 		for _, iv := range cand {
 			if iv.rp.Provenance != nil && iv.rp.Provenance.TS != "" && iv.rp.Provenance.TS == r.TS {
@@ -713,7 +713,7 @@ type step struct {
 	lines []string
 }
 
-func (iv *invoke) status() string {
+func (iv *invocation) status() string {
 	switch {
 	case iv.reply == nil:
 		return "NO REPLY IN LOG"
@@ -813,7 +813,7 @@ type summary struct {
 
 func (s *summary) add(f string, a ...any) { s.items = append(s.items, fmt.Sprintf(f, a...)) }
 
-func (t *timeline) renderInvoke(b *strings.Builder, iv *invoke, sm *summary) {
+func (t *timeline) renderInvoke(b *strings.Builder, iv *invocation, sm *summary) {
 	req := iv.req.e
 	fmt.Fprintf(b, "\n[#%d] %s %s  %s\n", iv.n, dash(iv.rq.App), dash(iv.rq.Verb), iv.status())
 	var steps []step

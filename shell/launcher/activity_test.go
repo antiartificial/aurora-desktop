@@ -12,6 +12,7 @@ import (
 
 	"github.com/antiartificial/aurora/bus/buslog"
 	"github.com/antiartificial/aurora/bus/proto"
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 // logBuilder crafts bus-log entries with stable ids and a rising clock.
@@ -303,7 +304,7 @@ func TestActivityCommandOverTheBus(t *testing.T) {
 	b.reply(id, okReply("/out/a.png", ""))
 	be := &logBackend{entries: b.out}
 	var out, errb strings.Builder
-	env := &Env{Backend: func(string, time.Duration) Backend { return be }, Out: &out, Err: &errb}
+	env := &Env{Backend: func(string, time.Duration) invoke.Backend { return be }, Out: &out, Err: &errb}
 	if code := Run(env, []string{"activity"}); code != 0 {
 		t.Fatalf("exit %d: %s", code, errb.String())
 	}
@@ -328,7 +329,7 @@ func TestActivityCommandReadsALogDirectory(t *testing.T) {
 	}
 	called := false
 	var out, errb strings.Builder
-	env := &Env{Backend: func(string, time.Duration) Backend { called = true; return newFake() }, Out: &out, Err: &errb}
+	env := &Env{Backend: func(string, time.Duration) invoke.Backend { called = true; return newFake() }, Out: &out, Err: &errb}
 	if code := Run(env, []string{"activity", "--log", dir}); code != 0 {
 		t.Fatalf("exit %d: %s", code, errb.String())
 	}
@@ -346,12 +347,12 @@ func TestActivityCommandReadsALogDirectory(t *testing.T) {
 
 func TestActivityCommandErrors(t *testing.T) {
 	var out, errb strings.Builder
-	env := &Env{Backend: func(string, time.Duration) Backend { return newFake() }, Out: &out, Err: &errb}
+	env := &Env{Backend: func(string, time.Duration) invoke.Backend { return newFake() }, Out: &out, Err: &errb}
 	if code := Run(env, []string{"activity"}); code != 1 || !strings.Contains(errb.String(), "cannot read the bus log") {
 		t.Fatalf("a backend with no log: code %d, %q", code, errb.String())
 	}
 	errb.Reset()
-	env.Backend = func(string, time.Duration) Backend { return &logBackend{err: ErrBusDown} }
+	env.Backend = func(string, time.Duration) invoke.Backend { return &logBackend{err: invoke.ErrBusDown} }
 	if code := Run(env, []string{"activity"}); code != 1 || !strings.Contains(errb.String(), "busd") {
 		t.Fatalf("bus down: code %d, %q", code, errb.String())
 	}

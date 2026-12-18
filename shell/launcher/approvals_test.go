@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 // approvingBackend is fakeBackend plus the Approver half. Its Invoke blocks
@@ -58,16 +60,16 @@ func (b *approvingBackend) Decide(_ context.Context, id, d string) error {
 	return nil
 }
 
-func (b *approvingBackend) Invoke(ctx context.Context, r InvokeRequest) (InvokeResult, error) {
+func (b *approvingBackend) Invoke(ctx context.Context, r invoke.Request) (invoke.Result, error) {
 	b.invokes = append(b.invokes, r)
 	if !r.MayBlock {
-		return InvokeResult{OK: true, Output: r.Output}, nil
+		return invoke.Result{OK: true, Output: r.Output}, nil
 	}
 	switch <-b.decided {
 	case "allow":
-		return InvokeResult{OK: true, Output: r.Output, Approval: raw(`{"required":true,"route":"interactive"}`)}, nil
+		return invoke.Result{OK: true, Output: r.Output, Approval: raw(`{"required":true,"route":"interactive"}`)}, nil
 	}
-	return InvokeResult{}, errors.New("approval_denied: wipe@v1 was denied")
+	return invoke.Result{}, errors.New("approval_denied: wipe@v1 was denied")
 }
 
 type scriptTTY struct {
@@ -86,9 +88,9 @@ var sample = ApprovalRequest{
 	Args:   json.RawMessage(`{"passes":3}`), TimeoutSeconds: 60,
 }
 
-func ttyEnv(be Backend, answer string) (*Env, *scriptTTY, *bytes.Buffer) {
+func ttyEnv(be invoke.Backend, answer string) (*Env, *scriptTTY, *bytes.Buffer) {
 	env, _, errb := harness(nil, "")
-	env.Backend = func(string, time.Duration) Backend { return be }
+	env.Backend = func(string, time.Duration) invoke.Backend { return be }
 	tty := &scriptTTY{in: strings.NewReader(answer)}
 	env.Tty = func() (io.ReadWriter, error) { return tty, nil }
 	return env, tty, errb

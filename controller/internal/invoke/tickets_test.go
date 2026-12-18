@@ -1,6 +1,7 @@
 package invoke
 
 import (
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,8 +61,8 @@ func (e *pbEnv) inTicket(t *testing.T) string {
 	return e.mint(t, ticket.Claims{Path: e.in, Mode: "ro", App: "org.aurora.demo", Verb: "copy@v1"})
 }
 
-func (e *pbEnv) req(tok string) Request {
-	return Request{App: "org.aurora.demo", Verb: "copy@v1", Input: e.in, Output: e.out, Ticket: tok}
+func (e *pbEnv) req(tok string) contract.Request {
+	return contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: e.in, Output: e.out, Ticket: tok}
 }
 
 func code(e *Error) string {
@@ -226,7 +227,7 @@ func TestRequirePowerbox(t *testing.T) {
 	// ambient: allowed.
 	_, pics := homeWith(t, e.inv)
 	in := putPNG(t, pics, "in.png")
-	res, err := e.inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(pics, "o.png")})
+	res, err := e.inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(pics, "o.png")})
 	if err != nil || res.Grants[0].Source != "ambient" {
 		t.Fatalf("ambient: %v", err)
 	}

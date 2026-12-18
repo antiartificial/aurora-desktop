@@ -9,6 +9,7 @@ import (
 
 	"github.com/antiartificial/aurora/bus/client"
 	"github.com/antiartificial/aurora/bus/proto"
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"github.com/antiartificial/aurora/contracts/manifest"
 	"github.com/antiartificial/aurora/contracts/plumb"
 	"github.com/antiartificial/aurora/controller/internal/apps"
@@ -22,8 +23,12 @@ import (
 
 // Service answers registry requests.
 type Service struct {
-	Reg *apps.Registry
-	Inv *invoke.Invoker
+	refreshMu sync.Mutex
+	Reg       *apps.Registry
+	Inv       *invoke.Invoker
+	// AppDirs is the controller-owned manifest search path. It is read only by the
+	// session-only registry.refresh@v1 operation; applications cannot choose paths.
+	AppDirs []string
 	// Actions is the bus client used to send a published surface action to its
 	// exact publisher window. It is nil in unit tests that exercise only the
 	// manifest-backed invoke path.
@@ -129,6 +134,95 @@ func (s *Service) dispatch(req proto.Envelope) (out any, e *invoke.Error) {
 		out, e = s.verify(req)
 	case "registry.apps@v1":
 		out = s.listApps()
+	case "registry.provenance.describe@v1":
+		return s.describeGrantedProvenance(req)
+	case "registry.refresh@v1":
+		if !mayDecide(req.From) {
+			return nil, &invoke.Error{Code: "not_permitted", Msg: "registry.refresh@v1 may only be called from the session socket", Detail: "application domains cannot change the app catalog"}
+		}
+		s.refreshMu.Lock()
+		defer s.refreshMu.Unlock()
+		if s.Reg == nil {
+			return nil, &invoke.Error{Code: "refresh_unavailable", Msg: "the controller has no app registry"}
+		}
+		if len(s.AppDirs) == 0 {
+			return nil, &invoke.Error{Code: "refresh_unavailable", Msg: "the controller has no app manifest search path"}
+		}
+		candidate, skipped := apps.Load(s.AppDirs...)
+		var report apps.RefreshReport
+		var refreshErr error
+		refreshNote := "grant-free apps are added; apps or updates requesting permissions need trusted review"
+		if s.Inv == nil {
+			// Embedded services without an Invoker have no trustworthy launch-lifetime view.
+			// Retain the conservative add-only behavior for those callers.
+			report, refreshErr = s.Reg.Refresh(candidate, skipped)
+		} else if s.Inv.Reg != s.Reg {
+			return nil, &invoke.Error{Code: "refresh_unavailable", Msg: "the service and invoker do not share an app registry"}
+		} else {
+			report, refreshErr = s.Inv.RefreshRegistry(candidate, skipped)
+			refreshNote = "grant-free apps and no-consent updates apply now; permission-bearing installs and updates need trusted compositor review"
+			if s.Inv.UnsandboxedWindows {
+				refreshNote = "new safe apps are added; unsandboxed app lifetimes are not tracked, so updates/removals wait for restart"
+			} else if refreshErr == nil && s.Inv.Approvals != nil && s.Inv.Approvals.Compositor != nil {
+				accepted := make(map[string]apps.AcceptedUpdate)
+				deferredReason := make(map[string]string)
+				wait := invoke.DefaultApprovalTimeout
+				if s.Inv.Approvals.Timeout > 0 {
+					wait = s.Inv.Approvals.Timeout
+				}
+				for _, change := range report.Deferred {
+					if !change.NeedsConsent || change.BlockedByRunning {
+						continue
+					}
+					var answer *invoke.CompositorAnswer
+					var promptErr error
+					if change.Install {
+						promptApp := change.App
+						if change.DisplayName != "" && change.DisplayName != change.App {
+							promptApp = fmt.Sprintf("%s (%s)", change.DisplayName, change.App)
+						}
+						answer, promptErr = s.Inv.Approvals.Compositor.AskAppInstall(
+							context.Background(), promptApp, change.NewDigest, change.Changes, wait,
+						)
+					} else {
+						answer, promptErr = s.Inv.Approvals.Compositor.AskManifestUpdate(
+							context.Background(), change.App, change.NewDigest, change.Changes, wait,
+						)
+					}
+					if promptErr != nil || answer == nil || answer.Decision != invoke.Allow {
+						reason := "the operator declined or dismissed the trusted review; the app catalog remains unchanged"
+						if promptErr != nil {
+							reason = "the trusted review could not be shown completely; the app catalog remains unchanged"
+						}
+						deferredReason[change.App] = reason
+						for i := range report.Deferred {
+							if report.Deferred[i].App == change.App {
+								report.Deferred[i].Reason = reason
+							}
+						}
+						continue
+					}
+					accepted[change.App] = apps.AcceptedUpdate{OldDigest: change.OldDigest, NewDigest: change.NewDigest}
+				}
+				if len(accepted) != 0 {
+					report, refreshErr = s.Inv.RefreshRegistryAccepted(candidate, skipped, accepted)
+					for i := range report.Deferred {
+						if reason := deferredReason[report.Deferred[i].App]; reason != "" {
+							report.Deferred[i].Reason = reason
+						}
+					}
+				}
+			}
+		}
+		if refreshErr != nil {
+			return nil, &invoke.Error{Code: "refresh_refused", Msg: "app catalog was not changed", Detail: refreshErr.Error()}
+		}
+		out = map[string]any{
+			"ok": true, "added": report.Added, "updated": report.Updated,
+			"removed": report.Removed, "kept": report.Kept,
+			"removed_pending": report.RemovedPending, "deferred": report.Deferred,
+			"note": refreshNote,
+		}
 	case "registry.verbs@v1":
 		var q struct {
 			Accepts string `json:"accepts"`
@@ -190,10 +284,14 @@ func (s *Service) dispatch(req proto.Envelope) (out any, e *invoke.Error) {
 		// declares. The gate and its reasoning are in act.go.
 		return s.act(req)
 	case "registry.invoke@v1":
-		var q invoke.Request
+		var q contract.Request
 		if e = decode(req, &q); e == nil {
 			out, e = invokeResult(s.Inv.Invoke(context.Background(), q))
 		}
+	case "registry.media.preview@v1":
+		return s.mediaPreview(req)
+	case "registry.media.release@v1":
+		return s.mediaRelease(req)
 	default:
 		e = &invoke.Error{Code: "no_such_verb", Msg: "registry has no verb " + req.Verb}
 	}
@@ -241,13 +339,17 @@ type appInfo struct {
 	// Category is the manifest's, unchanged, and presentation only. Empty
 	// means the app files itself under no section.
 	Category string `json:"category,omitempty"`
+	// AtlasColumns are manifest-declared read-only metadata contributions. They
+	// describe presentation only and never grant the caller access to their paths.
+	AtlasColumns []manifest.AtlasColumn `json:"atlas_columns,omitempty"`
 }
 
 func (s *Service) listApps() any {
 	list := []appInfo{}
 	for _, a := range s.Reg.Apps() {
 		m := a.Manifest
-		info := appInfo{ID: m.App.ID, Name: m.App.Name, Version: m.App.Version, Verbs: []string{}}
+		info := appInfo{ID: m.App.ID, Name: m.App.Name, Version: m.App.Version, Verbs: []string{},
+			AtlasColumns: append([]manifest.AtlasColumn(nil), m.Extensions.Atlas.Columns...)}
 		info.Windowed = m.App.Windowed
 		info.Category = m.App.Category
 		info.Exec, info.ExecProblem = a.ExecStatus()

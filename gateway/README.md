@@ -22,16 +22,30 @@ types are in its description) and `output` (required for any non-read verb). The
 effect class and accepted types are in `_meta` (`aurora/effect`,
 `aurora/accepts`) and in MCP annotation hints. One extra tool, `aurora_result`,
 reports on an earlier call by id. The list is rebuilt from the registry on
-every `tools/list`.
+every `tools/list`. If the controller supports published surfaces, the gateway also lists one tool
+per published window action, filtered by the same app/effect policy. Those calls require an existing
+`input` path inside `roots`; the window must confirm that path is its active selection (or the
+current folder for a create action). This keeps app-authored surface actions inside the operator's
+path profile instead of treating the window's ambient filesystem view as unrestricted authority.
 
 **Which verbs an agent sees: the rule.** A policy file (operator-written JSON:
-`apps`, optional `effects`, `roots`) decides. A verb is a tool iff its app is in
-`apps` and its effect class is in `effects` (default: all four). There is no
-allow-all: empty `apps` or `roots` is rejected. A call may only name files that
-resolve (symlinks followed) under a root. This is a per-session allow-list, not
-a derivation from the agent's real capabilities: the plan's "the verbs its
-capabilities allow" needs agent domains with their own handles, which do not
-exist yet.
+`apps`, optional `effects`, `roots`, and optional exact `system_verbs`) decides.
+An app verb is a tool iff its app is in `apps` and its effect class is in
+`effects` (default: all four). There is no allow-all: empty `apps` or `roots` is
+rejected. A call may only name files that resolve (symlinks followed) under a
+root. System queries are separately opt-in, exact-name entries in
+`system_verbs`; only read-only machine queries are accepted. For example:
+
+```json
+{"label":"desktop-agent","apps":["org.aurora.magick"],"effects":["read"],"roots":["/home/me/Pictures"],"system_verbs":["system.network@v1"]}
+```
+
+System results can expose device, locale, or network details. The controller's
+`system.*` caller rule remains authoritative, and the gateway records these
+calls through the same `agent.tool.*` audit events. This is a per-session
+allow-list, not a derivation from the agent's real capabilities: the plan's
+"the verbs its capabilities allow" needs agent domains with their own handles,
+which do not exist yet.
 
 **Enforced or advisory.** Enforced by the gateway process, for a client that
 speaks only MCP to it: a tool outside the policy is not listed and is not
@@ -131,12 +145,13 @@ conformance to the spec beyond what that client exercises is unverified.
   give applies unchanged). The demo's "user" is a script calling
   `approval.decide@v1` as the same uid.
 - Agent authentication. `claimed_by_client` is text.
-- Matching an approval request to a call is by app, verb and arguments only; two
-  simultaneous identical gated calls cannot be told apart, and the watcher does
-  not check the sender of `approval.requested` beyond ignoring domain senders
-  (the bus does not stop a same-uid process publishing that topic), so a forged
-  event could make a call report `awaiting_approval` early. The effect is still
-  gated by the controller.
+- The controller carries the gateway's call ID on `approval.requested`, and
+  the gateway requires that ID plus matching app, verb and arguments before it
+  reports `awaiting_approval`. This distinguishes concurrent identical tool
+  calls. It is correlation metadata, not publisher authentication: the watcher
+  does not authenticate the event sender, so a same-uid process that can publish
+  a forged event and learn the call ID could still make the gateway report that
+  call as awaiting early. The effect itself remains gated by the controller.
 - A call's tool list view can be up to 5 seconds stale.
 - Path confinement is lexical-plus-symlink at call time; a symlink swapped after
   the check is the controller's problem (it resolves again and grants the

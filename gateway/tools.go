@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/antiartificial/aurora/contracts/invoke"
 	"github.com/antiartificial/aurora/shell/launcher"
 )
 
@@ -29,6 +30,9 @@ type Tool struct {
 	accepts           []string
 	takesInput        bool
 	pathCaps          []string // "path:" capabilities the verb declares, for the approval pre-check
+	system            bool
+	surface           bool
+	publisher         string
 }
 
 var badToolChar = regexp.MustCompile(`[^A-Za-z0-9_.-]`)
@@ -64,7 +68,7 @@ func jsonType(t string) map[string]any {
 }
 
 // buildTool turns a verb and its description into a tool definition.
-func buildTool(v launcher.Verb, d describeReply) Tool {
+func buildTool(v invoke.Verb, d describeReply) Tool {
 	props := map[string]any{}
 	var required []string
 	t := Tool{app: v.App, verb: v.Name, effect: v.Effect, accepts: v.Accepts}
@@ -84,7 +88,7 @@ func buildTool(v launcher.Verb, d describeReply) Tool {
 		}
 		required = append(required, "input")
 	}
-	if v.Effect != launcher.EffectRead {
+	if v.Effect != invoke.EffectRead {
 		props["output"] = map[string]any{
 			"type":        "string",
 			"description": "Absolute path of the file to create. Its directory must already exist.",
@@ -114,18 +118,18 @@ func buildTool(v launcher.Verb, d describeReply) Tool {
 	t.Title = v.Name + " (" + v.App + ")"
 	t.Description = fmt.Sprintf("%s [effect: %s]", v.Summary, v.Effect)
 	switch v.Effect {
-	case launcher.EffectRead:
+	case invoke.EffectRead:
 		t.Description += ". Runs without asking."
-	case launcher.EffectWrite:
+	case invoke.EffectWrite:
 		t.Description += ". Writes the output file. It is NOT staged in a snapshot: the file is written for real."
 	default:
 		t.Description += ". Stops at a user approval before anything runs; this tool cannot approve itself and the call may be denied."
 	}
 	// MCP annotations are hints a client may show; they enforce nothing.
 	t.Annotations = map[string]any{
-		"readOnlyHint":    v.Effect == launcher.EffectRead,
-		"destructiveHint": v.Effect == launcher.EffectDestructive,
-		"openWorldHint":   v.Effect == launcher.EffectExternal,
+		"readOnlyHint":    v.Effect == invoke.EffectRead,
+		"destructiveHint": v.Effect == invoke.EffectDestructive,
+		"openWorldHint":   v.Effect == invoke.EffectExternal,
 	}
 	t.Meta = map[string]any{
 		"aurora/app":    v.App,
@@ -157,6 +161,53 @@ func resultTool() Tool {
 	}
 }
 
+func buildSystemTool(v SystemVerb) Tool {
+	return Tool{
+		Name: toolName("aurora", v.Name), Title: v.Name + " (Aurora system)",
+		Description: fmt.Sprintf("%s [effect: %s]. Read-only query; results may include machine details. %s", v.Summary, v.Effect, v.ConfinedReason),
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+		Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
+		Meta: map[string]any{"aurora/system": true, "aurora/verb": v.Name, "aurora/effect": v.Effect,
+			"aurora/session_only": v.SessionOnly, "aurora/confined_reason": v.ConfinedReason},
+		verb: v.Name, effect: v.Effect, system: true,
+	}
+}
+
+// buildSurfaceTool represents one published window action. The action contract
+// has no argument schema, so the gateway supplies only a required input path;
+// Atlas verifies that path is the current selection (or the current directory
+// for new-folder) before dispatching it.
+func buildSurfaceTool(app, publisher, action, label, effect string) Tool {
+	policyEffect := effect
+	if effect == "nominal" {
+		policyEffect = invoke.EffectRead
+	} else if effect == invoke.EffectWrite {
+		// Published window actions do not have the manifest invoke path's
+		// destructive/external approval gates. Treat mutations as destructive
+		// at the agent boundary; the controller asks the compositor before it
+		// dispatches the action to the window.
+		policyEffect = invoke.EffectDestructive
+	}
+	name := toolName(app, "surface."+publisher+"."+action)
+	return Tool{
+		Name: name, Title: label + " (" + app + ")",
+		Description: fmt.Sprintf("%s [effect: %s]. Requires an absolute input path inside the agent profile roots. The path must be the active selection in this window; new-folder requires the displayed directory. Mutating actions stop for person approval.", label, policyEffect),
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"input": map[string]any{"type": "string", "description": "Absolute path within an allowed root and currently selected in this window (the displayed directory for new-folder)."},
+			},
+			"required": []string{"input"}, "additionalProperties": false,
+		},
+		Annotations: map[string]any{"readOnlyHint": policyEffect == invoke.EffectRead,
+			"destructiveHint": policyEffect == invoke.EffectDestructive, "openWorldHint": false},
+		Meta: map[string]any{"aurora/app": app, "aurora/action": action,
+			"aurora/publisher": publisher, "aurora/effect": policyEffect, "aurora/surface": true},
+		app: app, verb: action, effect: policyEffect, surface: true, publisher: publisher,
+		takesInput: true,
+	}
+}
+
 // Tools generates the tool list for this policy, fresh from the registry on
 // every call: one tool per allowed verb, plus aurora_result.
 func (g *Gateway) Tools(ctx context.Context) ([]Tool, error) {
@@ -180,6 +231,56 @@ func (g *Gateway) Tools(ctx context.Context) ([]Tool, error) {
 		}
 		seen[t.Name] = true
 		out = append(out, t)
+	}
+	if sc, ok := g.Ctl.(SurfaceController); ok {
+		surfaces, err := sc.Surfaces(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list published surfaces: %w", err)
+		}
+		for _, d := range surfaces {
+			for _, a := range d.Actions {
+				policyEffect := a.Effect
+				switch a.Effect {
+				case "nominal":
+					policyEffect = invoke.EffectRead
+				case invoke.EffectWrite:
+					policyEffect = invoke.EffectDestructive
+				}
+				if !g.Policy.Allows(d.App, policyEffect) || d.Publisher == "" {
+					continue
+				}
+				t := buildSurfaceTool(d.App, d.Publisher, a.ID, a.Label, a.Effect)
+				for seen[t.Name] {
+					t.Name += "_"
+				}
+				seen[t.Name] = true
+				out = append(out, t)
+			}
+		}
+	}
+	if len(g.Policy.SystemVerbs) > 0 {
+		sc, ok := g.Ctl.(SystemController)
+		if !ok {
+			return nil, fmt.Errorf("controller does not support system verbs requested by policy")
+		}
+		systemVerbs, err := sc.SystemVerbs(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list system verbs: %w", err)
+		}
+		for _, v := range systemVerbs {
+			if !g.Policy.AllowsSystem(v.Name) {
+				continue
+			}
+			if v.Effect != invoke.EffectRead {
+				return nil, fmt.Errorf("system verb %s is not read-only", v.Name)
+			}
+			t := buildSystemTool(v)
+			for seen[t.Name] {
+				t.Name += "_"
+			}
+			seen[t.Name] = true
+			out = append(out, t)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	out = append(out, resultTool())

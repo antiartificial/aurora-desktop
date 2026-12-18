@@ -13,23 +13,44 @@ import (
 	"testing"
 	"time"
 
+	"github.com/antiartificial/aurora/contracts/invoke"
+	"github.com/antiartificial/aurora/contracts/surface"
 	"github.com/antiartificial/aurora/shell/launcher"
 )
 
 type fakeCtl struct {
 	mu      sync.Mutex
-	verbs   []launcher.Verb
+	verbs   []invoke.Verb
 	desc    map[string]describeReply
-	invoke  func(launcher.InvokeRequest) (launcher.InvokeResult, error)
+	invoke  func(invoke.Request) (invoke.Result, error)
 	appr    chan launcher.ApprovalRequest
-	invoked []launcher.InvokeRequest
+	invoked []invoke.Request
 }
 
-func (f *fakeCtl) Verbs(context.Context) ([]launcher.Verb, error) { return f.verbs, nil }
+type fakeSurfaceCtl struct {
+	*fakeCtl
+	surfaces []surface.Descriptor
+	acts     []surfaceActCall
+	reply    json.RawMessage
+}
+
+type surfaceActCall struct {
+	app, publisher, action, input string
+}
+
+func (f *fakeSurfaceCtl) Surfaces(context.Context) ([]surface.Descriptor, error) {
+	return f.surfaces, nil
+}
+func (f *fakeSurfaceCtl) Act(_ context.Context, app, publisher, action, input, _ string, _ time.Duration) (json.RawMessage, error) {
+	f.acts = append(f.acts, surfaceActCall{app, publisher, action, input})
+	return f.reply, nil
+}
+
+func (f *fakeCtl) Verbs(context.Context) ([]invoke.Verb, error) { return f.verbs, nil }
 func (f *fakeCtl) Describe(_ context.Context, app, verb string) (describeReply, error) {
 	return f.desc[app+"/"+verb], nil
 }
-func (f *fakeCtl) Invoke(_ context.Context, r launcher.InvokeRequest) (launcher.InvokeResult, error) {
+func (f *fakeCtl) Invoke(_ context.Context, r invoke.Request) (invoke.Result, error) {
 	f.mu.Lock()
 	f.invoked = append(f.invoked, r)
 	f.mu.Unlock()
@@ -72,7 +93,7 @@ func rig(t *testing.T) (*Gateway, *fakeCtl, *fakeAud, string) {
 		return m
 	}
 	f := &fakeCtl{
-		verbs: []launcher.Verb{
+		verbs: []invoke.Verb{
 			{Name: "identify@v1", App: "app.a", Effect: "read", Accepts: []string{"image/png"}, Summary: "id"},
 			{Name: "resize@v1", App: "app.a", Effect: "write", Accepts: []string{"image/png"}, Summary: "rs"},
 			{Name: "redact@v1", App: "app.a", Effect: "destructive", Accepts: []string{"text/plain"}, Summary: "rd"},
@@ -80,13 +101,13 @@ func rig(t *testing.T) (*Gateway, *fakeCtl, *fakeAud, string) {
 			{Name: "other@v1", App: "app.b", Effect: "read", Accepts: []string{"image/png"}, Summary: "no"},
 		},
 		desc: map[string]describeReply{
-			"app.a/resize@v1": {Description: launcher.Description{Input: raw(`{"width":"int?","format":"string"}`)}},
-			"app.a/redact@v1": {Description: launcher.Description{Input: raw(`{"word":"string"}`)}, Capabilities: []string{"path:" + declared}},
+			"app.a/resize@v1": {Description: invoke.Description{Input: raw(`{"width":"int?","format":"string"}`)}},
+			"app.a/redact@v1": {Description: invoke.Description{Input: raw(`{"word":"string"}`)}, Capabilities: []string{"path:" + declared}},
 		},
 		appr: make(chan launcher.ApprovalRequest, 4),
 	}
-	f.invoke = func(r launcher.InvokeRequest) (launcher.InvokeResult, error) {
-		return launcher.InvokeResult{OK: true, Output: r.Output, Isolated: isoTrue()}, nil
+	f.invoke = func(r invoke.Request) (invoke.Result, error) {
+		return invoke.Result{OK: true, Output: r.Output, Isolated: isoTrue()}, nil
 	}
 	a := &fakeAud{}
 	p := &Policy{Label: "t", Apps: []string{"app.a"}, Roots: []string{root}}
@@ -183,13 +204,71 @@ func TestReadAndWriteRunThroughTheController(t *testing.T) {
 	if r.Status != StatusOK || r.Output != filepath.Join(root, "b.png") || f.count() != 2 {
 		t.Fatalf("write: %+v", r)
 	}
-	if f.invoked[1].Args["format"] != "png" || f.invoked[1].Args["input"] != nil {
+	if string(f.invoked[1].Args["format"]) != `"png"` || f.invoked[1].Args["input"] != nil {
 		t.Fatalf("input/output must be lifted out of args: %+v", f.invoked[1].Args)
 	}
 	ev := a.all()
 	if !strings.Contains(ev, `"claimed_by_client":"agent-x"`) || !strings.Contains(ev, `"authenticated":false`) ||
 		strings.Count(ev, TopicCall) != 2 || strings.Count(ev, TopicResult) != 2 {
 		t.Fatalf("audit events:\n%s", ev)
+	}
+}
+
+func TestPublishedSurfaceActionKeepsControllerReceipt(t *testing.T) {
+	g, f, audit, root := rig(t)
+	input := mk(t, filepath.Join(root, "selected.txt"), "selected")
+	const publisher = "domain:win-atlas-1234:abcd"
+	const app = "app.a"
+	const action = "open"
+	ctl := &fakeSurfaceCtl{
+		fakeCtl: f,
+		surfaces: []surface.Descriptor{{
+			App: app, Title: "Atlas", Publisher: publisher,
+			Actions: []surface.Action{{ID: action, Label: "Open", Effect: surface.EffectRead}},
+		}},
+		reply: json.RawMessage(`{"ok":true,"receipt":{"action":"open","effect":"read"},"result":{"status":"accepted"}}`),
+	}
+	g.Ctl = ctl
+
+	tools, err := g.Tools(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chosen *Tool
+	for i := range tools {
+		if tools[i].Meta["aurora/surface"] == true {
+			chosen = &tools[i]
+			break
+		}
+	}
+	if chosen == nil {
+		t.Fatalf("published surface action was not exposed by the operator profile: %+v", tools)
+	}
+	result := g.Call(context.Background(), "agent-x", chosen.Name, args(map[string]any{"input": input}))
+	if result.Status != StatusOK {
+		t.Fatalf("published action failed: %+v", result)
+	}
+	var envelope struct {
+		OK      bool `json:"ok"`
+		Receipt struct {
+			Action string `json:"action"`
+			Effect string `json:"effect"`
+		} `json:"receipt"`
+		Result struct {
+			Status string `json:"status"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(result.Result, &envelope); err != nil {
+		t.Fatalf("gateway did not preserve controller response: %s (%v)", result.Result, err)
+	}
+	if !envelope.OK || envelope.Receipt.Action != action || envelope.Receipt.Effect != surface.EffectRead || envelope.Result.Status != "accepted" {
+		t.Fatalf("gateway response lost receipt or app result: %+v", envelope)
+	}
+	if len(ctl.acts) != 1 || ctl.acts[0] != (surfaceActCall{app, publisher, action, input}) {
+		t.Fatalf("gateway routed wrong window action: %+v", ctl.acts)
+	}
+	if !strings.Contains(audit.all(), `"surface_action":true`) || !strings.Contains(audit.all(), TopicResult) {
+		t.Fatalf("surface action call/result were not audited:\n%s", audit.all())
 	}
 }
 
@@ -228,13 +307,13 @@ func TestDestructiveStopsAtApprovalAndDenyLeavesNothing(t *testing.T) {
 	txt := mk(t, filepath.Join(root, "n.txt"), "secret")
 	out := filepath.Join(root, "n.red.txt")
 	release := make(chan struct{})
-	f.invoke = func(r launcher.InvokeRequest) (launcher.InvokeResult, error) {
+	f.invoke = func(r invoke.Request) (invoke.Result, error) {
 		if !r.MayBlock {
 			t.Error("a destructive invoke must be allowed to block on approval")
 		}
-		f.appr <- launcher.ApprovalRequest{RequestID: "req1", App: r.App, Verb: r.Verb, Effect: "destructive", Args: json.RawMessage(`{"word":"secret"}`), TimeoutSeconds: 60, Domain: "domain:x", DomainSource: "bus", DomainAttested: true}
+		f.appr <- launcher.ApprovalRequest{RequestID: "req1", GatewayCallID: r.GatewayCallID, App: r.App, Verb: r.Verb, Effect: "destructive", Args: json.RawMessage(`{"word":"secret"}`), TimeoutSeconds: 60, Domain: "domain:x", DomainSource: "bus", DomainAttested: true}
 		<-release
-		return launcher.InvokeResult{}, &launcher.InvokeError{Verb: r.Verb, Msg: "approval_denied: x was denied by uid1:y", Detail: "request req1; nothing was run"}
+		return invoke.Result{}, &invoke.Error{Verb: r.Verb, Msg: "approval_denied: x was denied by uid1:y", Detail: "request req1; nothing was run"}
 	}
 	r := g.Call(context.Background(), "x", "app.a.redact_v1", args(map[string]any{"input": txt, "output": out, "word": "secret"}))
 	if r.Status != StatusAwaiting || r.IsError() || !strings.Contains(string(r.Approval), `"request_id":"req1"`) || !strings.Contains(r.Message, "cannot approve") {
@@ -299,8 +378,8 @@ func TestAuditFailsClosed(t *testing.T) {
 func TestAutoApprovedGatedRunIsFlagged(t *testing.T) {
 	g, f, _, root := rig(t)
 	txt := mk(t, filepath.Join(root, "n.txt"), "x")
-	f.invoke = func(r launcher.InvokeRequest) (launcher.InvokeResult, error) {
-		return launcher.InvokeResult{OK: true, Output: r.Output, Approval: json.RawMessage(`{"required":true,"route":"auto-approve","decision":"allow"}`)}, nil
+	f.invoke = func(r invoke.Request) (invoke.Result, error) {
+		return invoke.Result{OK: true, Output: r.Output, Approval: json.RawMessage(`{"required":true,"route":"auto-approve","decision":"allow"}`)}, nil
 	}
 	r := g.Call(context.Background(), "x", "app.a.redact_v1", args(map[string]any{"input": txt, "output": filepath.Join(root, "o.txt"), "word": "x"}))
 	if r.Status != StatusOK || r.Warning == "" {
@@ -320,8 +399,8 @@ func TestTerminalEscapesDoNotSurvive(t *testing.T) {
 	}
 	_ = b
 	png := mk(t, filepath.Join(root, "a.png"), "x")
-	f.invoke = func(r launcher.InvokeRequest) (launcher.InvokeResult, error) {
-		return launcher.InvokeResult{OK: true, Output: r.Output, Result: json.RawMessage(`{"format":"` + `\u001b[31mred"}`), Provenance: json.RawMessage(`{"app":"\u001b]0;x\u0007"}`)}, nil
+	f.invoke = func(r invoke.Request) (invoke.Result, error) {
+		return invoke.Result{OK: true, Output: r.Output, Result: json.RawMessage(`{"format":"` + `\u001b[31mred"}`), Provenance: json.RawMessage(`{"app":"\u001b]0;x\u0007"}`)}, nil
 	}
 	res := g.Call(context.Background(), esc, "app.a.identify_v1", args(map[string]any{"input": png}))
 	out := string(res.Result) + string(res.Provenance)

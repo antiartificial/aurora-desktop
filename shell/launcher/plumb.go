@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/antiartificial/aurora/contracts/invoke"
 	"github.com/antiartificial/aurora/contracts/plumb"
 )
 
@@ -76,7 +77,7 @@ func PrintPlumb(w io.Writer, rep plumb.Reply) {
 	}
 	for i, c := range rep.Candidates {
 		effect := c.Effect
-		if (Verb{Effect: c.Effect}).NeedsApproval() {
+		if (invoke.Verb{Effect: c.Effect}).NeedsApproval() {
 			effect = "!! " + strings.ToUpper(c.Effect)
 		}
 		mark := ""

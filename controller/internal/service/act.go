@@ -6,10 +6,12 @@ import (
 	"time"
 
 	"github.com/antiartificial/aurora/bus/proto"
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"github.com/antiartificial/aurora/contracts/manifest"
 	"github.com/antiartificial/aurora/contracts/surface"
 	"github.com/antiartificial/aurora/controller/internal/apps"
 	"github.com/antiartificial/aurora/controller/internal/invoke"
+	ctlsurface "github.com/antiartificial/aurora/controller/internal/surface"
 )
 
 // ActRequest is the ui.act@v1 payload: one action of one app's surface, and
@@ -31,10 +33,13 @@ type ActRequest struct {
 	// Publisher is copied from surface.list@v1 by the shell. It selects the
 	// exact launched window; the controller validates it against its own
 	// publication table before sending a request to that window.
-	Publisher string                     `json:"publisher,omitempty"`
-	Input     string                     `json:"input,omitempty"`
-	Output    string                     `json:"output,omitempty"`
-	Args      map[string]json.RawMessage `json:"args,omitempty"`
+	Publisher string `json:"publisher,omitempty"`
+	// GatewayCallID correlates an agent-triggered mutating action with its
+	// approval.requested event. It is reporting metadata, never authorization.
+	GatewayCallID string                     `json:"gateway_call_id,omitempty"`
+	Input         string                     `json:"input,omitempty"`
+	Output        string                     `json:"output,omitempty"`
+	Args          map[string]json.RawMessage `json:"args,omitempty"`
 	// Tickets are passed through to the invoke path unchanged. ui.act adds a
 	// gate; it must not become a way to skip one.
 	Ticket       string          `json:"ticket,omitempty"`
@@ -147,6 +152,54 @@ func (s *Service) act(req proto.Envelope) (any, *invoke.Error) {
 				Msg:    "action " + q.Action + " of app " + q.App + " names no manifest verb",
 				Detail: "a manifest-free action needs the publisher identity from surface.list@v1"}
 		}
+		if !hasManifest {
+			return nil, &invoke.Error{Code: "no_such_app", Msg: "published actions require a current app manifest"}
+		}
+		// Published window actions have no manifest verb to police their grant
+		// claims. Check their action-specific claims against the validated app
+		// capabilities before sending anything back to the window.
+		held := heldCapabilities(app)
+		for _, grant := range action.Grants {
+			if !held[grant] {
+				return nil, &invoke.Error{Code: "grant_not_held",
+					Msg:    "action " + action.ID + " needs grant " + grant + ", which app " + q.App + " does not hold",
+					Detail: "grant not declared in the app's manifest capabilities; nothing was sent to the window"}
+			}
+		}
+		if q.GatewayCallID != "" && action.Effect == surface.EffectWrite {
+			if s.Inv == nil {
+				return nil, &invoke.Error{Code: "approval_unavailable", Msg: "mutating surface actions require the controller approval path"}
+			}
+			domain, isDomain := ctlsurface.DomainOf(q.Publisher)
+			owner, running := s.Inv.LaunchOwner(domain)
+			if !isDomain || !running || owner != q.App {
+				return nil, &invoke.Error{Code: "not_permitted", Msg: "cannot confirm an action for a window that is no longer running"}
+			}
+			if e := s.Inv.ApproveSurfaceAction(context.Background(), q.App, domain, action.ID, q.Input, q.GatewayCallID); e != nil {
+				return nil, e
+			}
+			// The trusted prompt may remain open while the window republishes or
+			// exits. Bind the decision to the descriptor that was reviewed and
+			// refuse to dispatch if that publication changed in the meantime.
+			before, err := d.Marshal()
+			if err != nil {
+				return nil, &invoke.Error{Code: "bad_surface", Msg: "cannot bind the reviewed action descriptor", Detail: err.Error()}
+			}
+			s.pubMu.Lock()
+			current, found := s.published[publicationKey(q.Publisher, q.App)]
+			var after []byte
+			if found && current.from == q.Publisher {
+				after, err = current.d.Marshal()
+			}
+			s.pubMu.Unlock()
+			if !found || current.from != q.Publisher || err != nil || string(before) != string(after) {
+				return nil, &invoke.Error{Code: "surface_changed", Msg: "the window's action surface changed while approval was pending; nothing was dispatched"}
+			}
+			owner, running = s.Inv.LaunchOwner(domain)
+			if !running || owner != q.App {
+				return nil, &invoke.Error{Code: "no_surface", Msg: "the window closed while approval was pending; nothing was dispatched"}
+			}
+		}
 		if s.Actions == nil {
 			return nil, &invoke.Error{Code: "unavailable", Msg: "the controller has no bus route to the publishing window"}
 		}
@@ -165,7 +218,17 @@ func (s *Service) act(req proto.Envelope) (any, *invoke.Error) {
 		if err := json.Unmarshal(reply.Payload, &result); err != nil {
 			return nil, &invoke.Error{Code: "bad_action_reply", Msg: "the publishing window returned an unreadable action reply", Detail: err.Error()}
 		}
-		return result, nil
+		// A successful response from the exact published window is the evidence
+		// that this declared surface action ran. Wrap the app's result in the same
+		// controller-owned receipt shape as manifest-backed actions so callers
+		// (including the compositor surface header) can distinguish success from
+		// an unreceipted reply. The effect is the one validated in the live
+		// published descriptor above; there is no manifest verb for this path.
+		return actReply{
+			OK:      true,
+			Receipt: surface.Receipt{Action: action.ID, Effect: action.Effect},
+			Result:  result,
+		}, nil
 	}
 	// The manifest's effect is the authority signal (decision 0012). Refusing
 	// a disagreement keeps the shell's chrome and the receipt honest: neither
@@ -186,7 +249,7 @@ func (s *Service) act(req proto.Envelope) (any, *invoke.Error) {
 				Detail: "grant not declared in the app's manifest capabilities: the surface asked for access the user never consented to, so nothing ran"}
 		}
 	}
-	res, e := s.Inv.Invoke(context.Background(), invoke.Request{
+	res, e := s.Inv.Invoke(context.Background(), contract.Request{
 		App: q.App, Verb: action.ID, Input: q.Input, Output: q.Output, Args: q.Args,
 		Ticket: q.Ticket, OutputTicket: q.OutputTicket,
 	})

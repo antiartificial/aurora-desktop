@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 type fakeIndex struct {
@@ -47,7 +49,7 @@ func (f *fakeIndex) QueryWatch(_ context.Context, n string, snap func(QueryRun),
 func queryHarness(f *fakeIndex) (*Env, *bytes.Buffer, *bytes.Buffer) {
 	var out, errb bytes.Buffer
 	return &Env{
-		Backend: func(string, time.Duration) Backend { return f },
+		Backend: func(string, time.Duration) invoke.Backend { return f },
 		In:      bufio.NewReader(strings.NewReader("")),
 		Out:     &out, Err: &errb,
 	}, &out, &errb
@@ -172,7 +174,7 @@ func TestQueryUsageAndErrors(t *testing.T) {
 			t.Errorf("%v: rc %d, want 2", args, rc)
 		}
 	}
-	f.err = ErrBusDown
+	f.err = invoke.ErrBusDown
 	env, _, errb := queryHarness(f)
 	if rc := Run(env, []string{"query"}); rc != 1 {
 		t.Errorf("rc %d", rc)
@@ -180,7 +182,7 @@ func TestQueryUsageAndErrors(t *testing.T) {
 	mustContain(t, errb.String(), "Start it first")
 	// A backend with no index support says so rather than panicking.
 	var out, eb bytes.Buffer
-	env = &Env{Backend: func(string, time.Duration) Backend { return newFake() }, Out: &out, Err: &eb}
+	env = &Env{Backend: func(string, time.Duration) invoke.Backend { return newFake() }, Out: &out, Err: &eb}
 	if rc := Run(env, []string{"query"}); rc != 1 || !strings.Contains(eb.String(), "cannot reach the index") {
 		t.Errorf("rc %d %q", rc, eb.String())
 	}

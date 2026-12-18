@@ -25,6 +25,7 @@ import (
 
 	"github.com/antiartificial/aurora/bus/client"
 	"github.com/antiartificial/aurora/bus/proto"
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 var uiServiceRE = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
@@ -63,7 +64,7 @@ func (b *busBackend) UICall(ctx context.Context, service, verb string, req any) 
 			return nil, "", &UIError{service, verb, re.Code, re.Message}
 		}
 		if errors.Is(err, client.ErrClosed) {
-			return nil, "", fmt.Errorf("%w (connection closed)", ErrBusDown)
+			return nil, "", fmt.Errorf("%w (connection closed)", invoke.ErrBusDown)
 		}
 		return nil, "", fmt.Errorf("%s: %w", verb, err)
 	}

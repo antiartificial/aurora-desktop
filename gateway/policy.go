@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/antiartificial/aurora/contracts/invoke"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,9 +37,20 @@ type Policy struct {
 	Apps    []string `json:"apps"`
 	Effects []string `json:"effects"`
 	Roots   []string `json:"roots"`
+	// SystemVerbs is an exact allowlist of read-only machine-state queries.
+	// These are opt-in because their results can expose hardware and locale details.
+	SystemVerbs []string `json:"system_verbs,omitempty"`
 }
 
-var allEffects = []string{"read", "write", "destructive", "external"}
+var allowedSystemReadVerbs = []string{
+	"system.audio@v1", "system.audio.sinks@v1", "system.display@v1",
+	"system.keyboard@v1", "system.network@v1", "system.pointer@v1",
+}
+
+// allEffects is the verb effect vocabulary, named from the contract rather
+// than respelled here: a policy that offers an effect class the registry does
+// not serve offers nothing.
+var allEffects = []string{invoke.EffectRead, invoke.EffectWrite, invoke.EffectDestructive, invoke.EffectExternal}
 
 // LoadPolicy reads and validates a policy file.
 func LoadPolicy(path string) (*Policy, error) {
@@ -72,6 +84,16 @@ func (p *Policy) Validate() error {
 			return fmt.Errorf("policy: unknown effect class %q", e)
 		}
 	}
+	seenSystem := map[string]bool{}
+	for _, v := range p.SystemVerbs {
+		if !slices.Contains(allowedSystemReadVerbs, v) {
+			return fmt.Errorf("policy: system verb %q is unknown or not read-only", v)
+		}
+		if seenSystem[v] {
+			return fmt.Errorf("policy: duplicate system verb %q", v)
+		}
+		seenSystem[v] = true
+	}
 	for i, r := range p.Roots {
 		if !filepath.IsAbs(r) {
 			return fmt.Errorf("policy: root %q is not absolute", r)
@@ -90,6 +112,10 @@ func (p *Policy) Validate() error {
 // Allows says whether a verb is offered to this agent.
 func (p *Policy) Allows(app, effect string) bool {
 	return slices.Contains(p.Apps, app) && slices.Contains(p.Effects, effect)
+}
+
+func (p *Policy) AllowsSystem(verb string) bool {
+	return slices.Contains(p.SystemVerbs, verb)
 }
 
 // Confine resolves path (symlinks included) and returns it only if it lies

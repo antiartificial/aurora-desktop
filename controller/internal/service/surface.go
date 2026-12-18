@@ -26,22 +26,24 @@ func surfaceEffect(e manifest.Effect) string {
 }
 
 // descriptorGrants is the app's manifest-level [capabilities] section in the
-// descriptor's own vocabulary ("path:<p>", "device:<d>", "ui:<class>"). It is
+// descriptor's own vocabulary ("path:<p>", "net:<host>", "device:<d>", "ui:<class>"). It is
 // the same set heldCapabilities polices actions against -- the manifest
 // validator already held every verb capability to one of these -- and it is
-// what the shell draws as the band's grants chip. Network hosts are left out
-// for the same reason they are left out there: the controller composes no host
-// grant, so listing one would claim access the app does not hold. The result
+// what the shell draws as the band's grants chip. Network hosts are included
+// because the launch domain enforces them through its host-side proxy. The result
 // is sorted so the descriptor is canonical before Marshal, which sorts again
 // but must not be the only thing making it so. It is never nil: an app with no
 // capabilities holds an empty set, not an unknown one.
 func descriptorGrants(c manifest.Capabilities) []string {
-	out := make([]string, 0, len(c.Paths)+len(c.Devices)+len(c.UI))
+	out := make([]string, 0, len(c.Paths)+len(c.Network)+len(c.Devices)+len(c.UI))
 	for _, p := range c.Paths {
 		out = append(out, "path:"+p.Path)
 	}
 	for _, d := range c.Devices {
 		out = append(out, "device:"+d)
+	}
+	for _, h := range c.Network {
+		out = append(out, "net:"+h)
 	}
 	for _, u := range c.UI {
 		out = append(out, "ui:"+u)

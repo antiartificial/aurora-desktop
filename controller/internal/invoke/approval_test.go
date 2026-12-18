@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"net"
 	"os"
 	"path/filepath"
@@ -47,7 +48,7 @@ type outcome struct {
 	err *Error
 }
 
-func invokeAsync(inv *Invoker, req Request) chan outcome {
+func invokeAsync(inv *Invoker, req contract.Request) chan outcome {
 	ch := make(chan outcome, 1)
 	go func() {
 		r, e := inv.Invoke(testCtx(), req)
@@ -56,8 +57,8 @@ func invokeAsync(inv *Invoker, req Request) chan outcome {
 	return ch
 }
 
-func gesture(t *testing.T, dir string) Request {
-	return Request{App: "org.aurora.demo", Verb: "delete@v1", Input: putPNG(t, dir, "in.png"), Output: filepath.Join(dir, "gone.png"), Args: map[string]json.RawMessage{}}
+func gesture(t *testing.T, dir string) contract.Request {
+	return contract.Request{App: "org.aurora.demo", Verb: "delete@v1", Input: putPNG(t, dir, "in.png"), Output: filepath.Join(dir, "gone.png"), Args: map[string]json.RawMessage{}}
 }
 
 func waitReq(t *testing.T, reqs chan ApprovalRequest) ApprovalRequest {
@@ -158,7 +159,7 @@ func TestDecideRejectsBadDecision(t *testing.T) {
 
 func TestDestructiveAllAmbientNeedsNoApproval(t *testing.T) {
 	inv, _, pics, reqs, _ := withApprover(t)
-	req := Request{App: "org.aurora.demo", Verb: "delete@v1", Input: putPNG(t, pics, "in.png"), Output: filepath.Join(pics, "gone.png")}
+	req := contract.Request{App: "org.aurora.demo", Verb: "delete@v1", Input: putPNG(t, pics, "in.png"), Output: filepath.Join(pics, "gone.png")}
 	res, e := inv.Invoke(testCtx(), req)
 	if e != nil {
 		t.Fatal(e, e.Detail)
@@ -201,7 +202,7 @@ func TestAutoApproveRunsAndLogsLoudly(t *testing.T) {
 
 func TestNonDestructiveInvokeUnaffected(t *testing.T) {
 	inv, dir, _, reqs, _ := withApprover(t)
-	res, e := inv.Invoke(testCtx(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: putPNG(t, dir, "in.png"), Output: filepath.Join(dir, "c.png")})
+	res, e := inv.Invoke(testCtx(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: putPNG(t, dir, "in.png"), Output: filepath.Join(dir, "c.png")})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -359,7 +360,7 @@ func TestCompositorRouteDoesNotBypassAmbientOrAutoApprove(t *testing.T) {
 	inv, _, pics, _, _ := withApprover(t)
 	sock, got := fakeCompositor(t, `{"v":1,"decision":"deny","key":"d","reason":"key"}`)
 	inv.Approvals.Compositor = &CompositorPrompt{Key: testKey, Socket: sock}
-	res, e := inv.Invoke(testCtx(), Request{App: "org.aurora.demo", Verb: "delete@v1", Input: putPNG(t, pics, "in.png"), Output: filepath.Join(pics, "gone.png")})
+	res, e := inv.Invoke(testCtx(), contract.Request{App: "org.aurora.demo", Verb: "delete@v1", Input: putPNG(t, pics, "in.png"), Output: filepath.Join(pics, "gone.png")})
 	if e != nil || res.Approval.Route != prov.RouteAmbient || len(got) != 0 {
 		t.Fatalf("ambient grants must not prompt: %+v %+v", e, res)
 	}

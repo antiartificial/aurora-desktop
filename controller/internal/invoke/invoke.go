@@ -16,26 +16,20 @@ import (
 	"time"
 
 	"github.com/antiartificial/aurora/bus/hlc"
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"github.com/antiartificial/aurora/contracts/manifest"
 	"github.com/antiartificial/aurora/controller/internal/apps"
 	"github.com/antiartificial/aurora/controller/internal/domain"
 	"github.com/antiartificial/aurora/controller/internal/prov"
 )
 
-// Request is the registry.invoke@v1 payload.
-type Request struct {
-	App    string                     `json:"app"`
-	Verb   string                     `json:"verb"`
-	Input  string                     `json:"input"`
-	Args   map[string]json.RawMessage `json:"args,omitempty"`
-	Output string                     `json:"output,omitempty"`
-	// Ticket authorises the input grant, OutputTicket the output grant: grant
-	// tickets minted by the powerbox picker (see controller/ticket).
-	Ticket       string `json:"ticket,omitempty"`
-	OutputTicket string `json:"output_ticket,omitempty"`
-}
-
-// Result is the success reply. Provenance is nil for verbs that write no file.
+// Result is the success reply at the controller's own fidelity: the same
+// message as contracts/invoke.Result, with provenance, grants and approval as
+// the types this package already has instead of raw JSON. A client cannot
+// read it that way without importing the controller, which is why there are
+// two. TestResultMatchesContract keeps their field sets identical.
+//
+// Provenance is nil for verbs that write no file.
 type Result struct {
 	OK       bool            `json:"ok"`
 	Output   string          `json:"output,omitempty"`
@@ -110,6 +104,9 @@ type Invoker struct {
 	dropOnce   sync.Once
 	dstate     *dropState
 	lstate     *launchState
+	// catalogMu serializes catalog replacement with operations that retain an app pointer. A
+	// refresh can then decide whether a window is live without racing a just-starting launch.
+	catalogMu sync.RWMutex
 
 	clock      *hlc.Clock
 	mu         sync.Mutex
@@ -141,6 +138,7 @@ func (iv *Invoker) domainLock(name string) *sync.Mutex {
 }
 
 var badName = regexp.MustCompile(`[^a-z0-9_-]`)
+var gatewayCallIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 // DomainName maps an app id to a domain name (a-z 0-9 _ -, max 32): "app-",
 // up to 11 characters of the sanitised id for readability, and always the
@@ -158,7 +156,19 @@ func DomainName(appID string) string {
 }
 
 // Invoke runs one verb.
-func (iv *Invoker) Invoke(ctx context.Context, req Request) (*Result, *Error) {
+func (iv *Invoker) Invoke(ctx context.Context, req contract.Request) (*Result, *Error) {
+	iv.catalogMu.RLock()
+	defer iv.catalogMu.RUnlock()
+	return iv.invoke(ctx, req)
+}
+
+// invoke is Invoke with the catalog read gate already held. Compound operations such as an
+// approved dropped-file preview use it so the manifest checked before prompting remains the one
+// used when the decoder runs.
+func (iv *Invoker) invoke(ctx context.Context, req contract.Request) (*Result, *Error) {
+	if req.GatewayCallID != "" && !gatewayCallIDPattern.MatchString(req.GatewayCallID) {
+		return nil, fail("bad_request", "gateway_call_id must be a 32-character lowercase hexadecimal id", "")
+	}
 	app, ok := iv.Reg.App(req.App)
 	if !ok {
 		return nil, fail("no_such_app", "no such app: %q", "", req.App)
@@ -166,6 +176,11 @@ func (iv *Invoker) Invoke(ctx context.Context, req Request) (*Result, *Error) {
 	verb, ok := app.Verb(req.Verb)
 	if !ok {
 		return nil, fail("no_such_verb", "app %s has no verb %q", "", req.App, req.Verb)
+	}
+	if verb.RequireIsolation {
+		if err := iv.Runner.Available(); err != nil {
+			return nil, fail("isolation_unavailable", "%s requires domain isolation", err.Error(), req.Verb)
+		}
 	}
 	writes := verb.Effect != manifest.EffectRead
 	succeeded := false
@@ -215,7 +230,7 @@ func (iv *Invoker) Invoke(ctx context.Context, req Request) (*Result, *Error) {
 	}
 	// Blocks until a human (or --auto-approve) allows it; before any domain
 	// lock, output file, ticket spend or grant, so a denial leaves nothing.
-	approval, e := iv.approve(ctx, app, verb, req.Verb, argsJSON, grants)
+	approval, e := iv.approve(ctx, app, verb, req.Verb, argsJSON, grants, req.GatewayCallID)
 	if e != nil {
 		return nil, e
 	}
@@ -252,7 +267,8 @@ func (iv *Invoker) Invoke(ctx context.Context, req Request) (*Result, *Error) {
 		}
 	}
 	var ident domIdent
-	res, isolated, e := iv.execute(ctx, app, exe, argv, stdin, grants, &ident)
+	res, isolated, e := iv.execute(ctx, app, exe, argv, stdin, grants, &ident,
+		iv.RequireIsolation || verb.RequireIsolation)
 	if e != nil {
 		return nil, e
 	}
@@ -298,7 +314,7 @@ func (iv *Invoker) Invoke(ctx context.Context, req Request) (*Result, *Error) {
 // itself a symlink or a directory is refused, so the one granted file is the
 // file the caller named and not wherever a link points.
 
-func checkPaths(req Request, verb manifest.Verb, writes bool) (input, output string, e *Error) {
+func checkPaths(req contract.Request, verb manifest.Verb, writes bool) (input, output string, e *Error) {
 	if req.Input != "" || len(verb.Accepts) > 0 {
 		if !filepath.IsAbs(req.Input) {
 			return "", "", fail("bad_request", "input must be an absolute path", "got "+req.Input)

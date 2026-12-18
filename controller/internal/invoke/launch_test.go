@@ -22,6 +22,7 @@ exec = "bin/win"
 
 [capabilities]
 devices = ["gpu"]
+persistent_config = true
 paths = [{ path = "%s", access = "read" }]
 `
 
@@ -70,6 +71,12 @@ func TestLaunchGrantsAreDisplayPlusDeclaredAndGoWithTheApp(t *testing.T) {
 		t.Fatalf("grants %v, want %v then the declared path %s", got, want, declared)
 	}
 	c := calls(fk)
+	if !strings.Contains(c, "app-identity "+res.Domain+" org.example.win") {
+		t.Fatalf("validated app identity was not bound before launch:\n%s", c)
+	}
+	if !strings.Contains(c, "app-config "+res.Domain+" org.example.win") {
+		t.Fatalf("persistent app config was not enabled before launch:\n%s", c)
+	}
 	if strings.Contains(c, "grant "+res.Domain+" /") && !strings.Contains(c, "grant "+res.Domain+" "+declared+" ro") {
 		t.Fatalf("a path that is not the declared one was granted:\n%s", c)
 	}

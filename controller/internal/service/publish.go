@@ -9,6 +9,7 @@ import (
 	"github.com/antiartificial/aurora/bus/proto"
 	"github.com/antiartificial/aurora/contracts/surface"
 	"github.com/antiartificial/aurora/controller/internal/invoke"
+	ctlsurface "github.com/antiartificial/aurora/controller/internal/surface"
 )
 
 // publish serves surface.publish@v1 {"surface": {...}}.
@@ -73,6 +74,19 @@ func (s *Service) publish(req proto.Envelope) (any, *invoke.Error) {
 	}
 	if d.Publisher != "" {
 		return nil, &invoke.Error{Code: "bad_surface", Msg: "publisher is controller metadata and may not be set by an app"}
+	}
+	// A domain's grant chip is controller metadata derived from the validated
+	// manifest. Do not trust the app process to describe its own access: it could
+	// otherwise hide a declared capability or claim one it was never granted.
+	// Session publishers are the person, rather than an app identity, and keep
+	// their explicit descriptor unchanged.
+	if _, isDomain := ctlsurface.DomainOf(req.From); isDomain {
+		d.Grants = []string{}
+		if s.Reg != nil {
+			if app, ok := s.Reg.App(d.App); ok && app.Manifest != nil {
+				d.Grants = descriptorGrants(app.Manifest.Capabilities)
+			}
+		}
 	}
 	// Unmarshal already validated, so Marshal cannot fail here; it is still
 	// checked rather than ignored, because a silent store of unvalidated bytes

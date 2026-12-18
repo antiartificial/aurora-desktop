@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -84,17 +85,49 @@ type DropResult struct {
 
 type dropRec struct {
 	DropGrant
-	caps *capSet
+	previewMu       sync.Mutex // serializes one drop's decoder and release, not unrelated drops
+	caps            *capSet
+	previewApproved map[string]bool // exact host file + isolated decoder, guarded by dropState.mu
 }
 
 type dropState struct {
-	mu    sync.Mutex
-	drops map[string][]*dropRec // domain name -> live drops
+	mu      sync.Mutex
+	cond    *sync.Cond
+	drops   map[string][]*dropRec // domain name -> live drops
+	active  map[string]int        // drop requests currently mounting paths
+	closing map[string]bool       // domains whose teardown has begun; never accept new drops
 }
 
 func (iv *Invoker) dropState() *dropState {
-	iv.dropOnce.Do(func() { iv.dstate = &dropState{drops: map[string][]*dropRec{}} })
+	iv.dropOnce.Do(func() {
+		st := &dropState{drops: map[string][]*dropRec{}, active: map[string]int{}}
+		st.cond = sync.NewCond(&st.mu)
+		iv.dstate = st
+	})
 	return iv.dstate
+}
+
+// beginMount admits a drop's mount phase and lets teardown wait for requests
+// that crossed this gate before the window started closing.
+func (st *dropState) beginMount(domainName string) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closing[domainName] {
+		return false
+	}
+	st.active[domainName]++
+	return true
+}
+
+func (st *dropState) endMount(domainName string) {
+	st.mu.Lock()
+	if st.active[domainName] <= 1 {
+		delete(st.active, domainName)
+	} else {
+		st.active[domainName]--
+	}
+	st.cond.Broadcast()
+	st.mu.Unlock()
 }
 
 // windowApp is the app of a running window, read from the launch table.
@@ -182,6 +215,13 @@ func (iv *Invoker) Drop(ctx context.Context, req DropRequest) (*DropResult, *Err
 	if !ok {
 		return nil, fail("no_such_window", "domain %q is not a window this controller launched and is still running", "a drop is a grant to a running window's domain; there is nothing to mount into", req.Domain)
 	}
+	st := iv.dropState()
+	st.mu.Lock()
+	closing := st.closing[req.Domain]
+	st.mu.Unlock()
+	if closing {
+		return nil, fail("no_such_window", "domain %q is ending and cannot receive a new drop", "", req.Domain)
+	}
 	if req.App != "" && req.App != appID {
 		return nil, fail("app_mismatch", "domain %s runs %s, not %s", "", req.Domain, appID, req.App)
 	}
@@ -228,14 +268,17 @@ func (iv *Invoker) Drop(ctx context.Context, req DropRequest) (*DropResult, *Err
 		effect = manifest.EffectDestructive
 	}
 	if needs {
-		ap, e := iv.approveIn(ctx, app, req.Domain, manifest.Verb{Name: DropVerb, Effect: effect}, DropVerb, mustJSON(map[string]any{"drop": req.Paths}), grants)
+		ap, e := iv.approveIn(ctx, app, req.Domain, manifest.Verb{Name: DropVerb, Effect: effect}, DropVerb, mustJSON(map[string]any{"drop": req.Paths}), grants, "")
 		if e != nil {
 			return nil, e
 		}
 		res.Approval = ap
 	}
+	if !st.beginMount(req.Domain) {
+		return nil, fail("no_such_window", "domain %q is ending and cannot receive a new drop", "", req.Domain)
+	}
+	defer st.endMount(req.Domain)
 
-	st := iv.dropState()
 	for _, it := range items {
 		// The window may have ended while a prompt was open.
 		if _, still := iv.windowApp(req.Domain); !still {
@@ -257,8 +300,17 @@ func (iv *Invoker) Drop(ctx context.Context, req DropRequest) (*DropResult, *Err
 		cs := iv.mintCapsTTL(gs, 0)
 		ident, _ := iv.domainIdentity(req.Domain, false)
 		iv.announceHeld(gs[0], ident, appID)
-		rec := &dropRec{DropGrant: DropGrant{ID: m.ID, Host: it.path, Guest: m.Guest, Mode: req.Mode, Dir: m.Dir, Source: prov.SourcePowerbox, Ticket: nonce, Cap: gs[0].Cap}, caps: cs}
+		rec := &dropRec{DropGrant: DropGrant{ID: m.ID, Host: it.path, Guest: m.Guest, Mode: req.Mode, Dir: m.Dir, Source: prov.SourcePowerbox, Ticket: nonce, Cap: gs[0].Cap}, caps: cs, previewApproved: map[string]bool{}}
 		st.mu.Lock()
+		if st.closing[req.Domain] {
+			st.mu.Unlock()
+			if err := iv.Runner.UnmountDrop(req.Domain, m.ID); err != nil {
+				iv.logf("WARNING: drop %s of %s could not be unmounted as its window ended: %v", m.ID, req.Domain, err)
+			}
+			cs.release(iv.logf)
+			res.Refused = append(res.Refused, DropRefusal{it.path, "the window ended before the drop could be recorded"})
+			continue
+		}
 		st.drops[req.Domain] = append(st.drops[req.Domain], rec)
 		st.mu.Unlock()
 		res.Grants = append(res.Grants, rec.DropGrant)
@@ -296,11 +348,9 @@ func (iv *Invoker) ReleaseDrop(domainName, id string) *Error {
 	st := iv.dropState()
 	st.mu.Lock()
 	var rec *dropRec
-	list := st.drops[domainName]
-	for i, r := range list {
+	for _, r := range st.drops[domainName] {
 		if r.ID == id {
 			rec = r
-			st.drops[domainName] = append(append([]*dropRec(nil), list[:i]...), list[i+1:]...)
 			break
 		}
 	}
@@ -308,11 +358,31 @@ func (iv *Invoker) ReleaseDrop(domainName, id string) *Error {
 	if rec == nil {
 		return fail("no_such_drop", "domain %s has no drop %q", "", domainName, id)
 	}
+	rec.previewMu.Lock()
+	defer rec.previewMu.Unlock()
+	st.mu.Lock()
+	if st.closing[domainName] {
+		st.mu.Unlock()
+		return fail("no_such_drop", "domain %s is ending; its drops are being revoked", "", domainName)
+	}
+	tracked := dropTracked(st.drops[domainName], rec)
+	st.mu.Unlock()
+	if !tracked {
+		return fail("no_such_drop", "domain %s has no drop %q", "", domainName, id)
+	}
 	err := iv.Runner.UnmountDrop(domainName, id)
-	rec.caps.release(iv.logf)
 	if err != nil {
+		// Keep the record and capability live so the operator can retry. Domain
+		// teardown serializes on previewMu and will make a final attempt.
 		return fail("domain_error", "unmounting drop %s of %s failed", err.Error(), id, domainName)
 	}
+	st.mu.Lock()
+	st.drops[domainName] = removeDrop(st.drops[domainName], rec)
+	if len(st.drops[domainName]) == 0 {
+		delete(st.drops, domainName)
+	}
+	st.mu.Unlock()
+	rec.caps.release(iv.logf)
 	iv.logf("drop: %s of %s (%s) released", id, domainName, rec.Host)
 	return nil
 }
@@ -321,15 +391,51 @@ func (iv *Invoker) ReleaseDrop(domainName, id string) *Error {
 func (iv *Invoker) releaseDrops(domainName string) {
 	st := iv.dropState()
 	st.mu.Lock()
+	if st.closing == nil {
+		st.closing = make(map[string]bool)
+	}
+	st.closing[domainName] = true
+	for st.active[domainName] > 0 {
+		st.cond.Wait()
+	}
 	list := st.drops[domainName]
-	delete(st.drops, domainName)
 	st.mu.Unlock()
 	for _, r := range list {
+		r.previewMu.Lock()
+		st.mu.Lock()
+		stillTracked := dropTracked(st.drops[domainName], r)
+		st.mu.Unlock()
+		if !stillTracked {
+			r.previewMu.Unlock()
+			continue
+		}
 		if err := iv.Runner.UnmountDrop(domainName, r.ID); err != nil {
 			iv.logf("WARNING: drop %s of %s was not unmounted cleanly: %v", r.ID, domainName, err)
 		}
 		r.caps.release(iv.logf)
+		r.previewMu.Unlock()
 	}
+	st.mu.Lock()
+	delete(st.drops, domainName)
+	st.mu.Unlock()
+}
+
+func dropTracked(list []*dropRec, target *dropRec) bool {
+	for _, rec := range list {
+		if rec == target {
+			return true
+		}
+	}
+	return false
+}
+
+func removeDrop(list []*dropRec, target *dropRec) []*dropRec {
+	for i, rec := range list {
+		if rec == target {
+			return append(append([]*dropRec(nil), list[:i]...), list[i+1:]...)
+		}
+	}
+	return list
 }
 
 // Drops lists a window's live drops (for tests and for status).
@@ -342,4 +448,107 @@ func (iv *Invoker) Drops(domainName string) []DropGrant {
 		out = append(out, r.DropGrant)
 	}
 	return out
+}
+
+// WithReadOnlyDropPath resolves one guest path beneath a live read-only drop
+// and calls use with its host path while serializing against release/teardown.
+// The callback must be bounded; it runs while the drop's preview mutex is held.
+func (iv *Invoker) WithReadOnlyDropPath(domainName, guestPath string, use func(string) error) *Error {
+	return iv.WithReadOnlyDropPaths(domainName, []string{guestPath}, func(paths []string) error {
+		if len(paths) != 1 {
+			return fmt.Errorf("expected one resolved path")
+		}
+		return use(paths[0])
+	})
+}
+
+// WithReadOnlyDropPaths resolves a bounded batch beneath live read-only drops.
+// Each referenced drop remains locked against release until use returns.
+func (iv *Invoker) WithReadOnlyDropPaths(domainName string, guestPaths []string, use func([]string) error) *Error {
+	if len(guestPaths) == 0 || len(guestPaths) > 256 || use == nil {
+		return fail("bad_request", "want 1..256 paths inside live read-only drops", "")
+	}
+	st := iv.dropState()
+	st.mu.Lock()
+	type resolvedPath struct {
+		rec      *dropRec
+		relative string
+	}
+	resolved := make([]resolvedPath, 0, len(guestPaths))
+	records := make(map[*dropRec]bool)
+	seenPaths := make(map[string]bool, len(guestPaths))
+	for _, guestPath := range guestPaths {
+		if !filepath.IsAbs(guestPath) || filepath.Clean(guestPath) != guestPath || seenPaths[guestPath] {
+			st.mu.Unlock()
+			return fail("bad_request", "paths must be unique clean absolute paths", "")
+		}
+		seenPaths[guestPath] = true
+		var best *dropRec
+		var bestRel string
+		for _, candidate := range st.drops[domainName] {
+			if candidate.Mode != "ro" {
+				continue
+			}
+			rel, err := filepath.Rel(candidate.Guest, guestPath)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				continue
+			}
+			if rel != "." && !candidate.Dir {
+				continue
+			}
+			if best == nil || len(candidate.Guest) > len(best.Guest) {
+				best, bestRel = candidate, rel
+			}
+		}
+		if best == nil {
+			st.mu.Unlock()
+			return fail("not_permitted", "a path is not covered by a live read-only drop for this window", "")
+		}
+		resolved = append(resolved, resolvedPath{rec: best, relative: bestRel})
+		records[best] = true
+	}
+	st.mu.Unlock()
+	locked := make([]*dropRec, 0, len(records))
+	for rec := range records {
+		locked = append(locked, rec)
+	}
+	sort.Slice(locked, func(i, j int) bool {
+		if locked[i].ID == locked[j].ID {
+			return locked[i].Guest < locked[j].Guest
+		}
+		return locked[i].ID < locked[j].ID
+	})
+	for _, rec := range locked {
+		rec.previewMu.Lock()
+	}
+	defer func() {
+		for i := len(locked) - 1; i >= 0; i-- {
+			locked[i].previewMu.Unlock()
+		}
+	}()
+	st.mu.Lock()
+	for _, rec := range locked {
+		if !dropTracked(st.drops[domainName], rec) || st.closing[domainName] {
+			st.mu.Unlock()
+			return fail("not_permitted", "a file drop has ended", "")
+		}
+	}
+	st.mu.Unlock()
+	hostPaths := make([]string, 0, len(resolved))
+	for _, item := range resolved {
+		hostPath := item.rec.Host
+		if item.relative != "." {
+			hostPath = filepath.Join(hostPath, item.relative)
+		}
+		cleanHost := filepath.Clean(hostPath)
+		rel, err := filepath.Rel(filepath.Clean(item.rec.Host), cleanHost)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fail("not_permitted", "resolved path escaped its live drop", "")
+		}
+		hostPaths = append(hostPaths, cleanHost)
+	}
+	if err := use(hostPaths); err != nil {
+		return fail("provider_unavailable", "cannot inspect indexed provenance", err.Error())
+	}
+	return nil
 }

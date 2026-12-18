@@ -10,6 +10,12 @@ type DomainBus interface {
 	RemoveDomain(identity string) error
 }
 
+// WindowServiceBus can bind one optional, manifest-authorized accessibility
+// endpoint to a surface-only launched window.
+type WindowServiceBus interface {
+	AddWindowDomain(identity, path, cgroup, uiService string) error
+}
+
 type domIdent struct {
 	ID       string
 	Attested bool
@@ -25,7 +31,7 @@ type domIdent struct {
 // the controller knows which domains are windows: a window's name is minted per
 // launch (LaunchDomainName), and busd cannot tell it from a verb domain by
 // identity or cgroup.
-func (iv *Invoker) domainIdentity(name string, surfaceOnly bool) (id string, attested bool) {
+func (iv *Invoker) domainIdentity(name string, surfaceOnly bool, uiServices ...string) (id string, attested bool) {
 	id, sock, err := iv.Runner.Identity(name)
 	if err != nil {
 		iv.logf("WARNING: cannot read identity of %s: %v", name, err)
@@ -44,8 +50,23 @@ func (iv *Invoker) domainIdentity(name string, surfaceOnly bool) (id string, att
 		iv.logf("WARNING: cannot read the cgroup of %s: %v; registering it WITHOUT one, so busd cannot attest it and the compositor will not verify it", name, err)
 		cg = ""
 	}
-	if err := iv.Bus.AddDomain(id, sock, cg, surfaceOnly); err != nil {
-		iv.logf("WARNING: bus refused or could not register %s (%s): %v; the app will not appear as its domain on the bus", id, sock, err)
+	var addErr error
+	uiService := ""
+	if len(uiServices) > 0 {
+		uiService = uiServices[0]
+	}
+	if uiService != "" {
+		b, ok := iv.Bus.(WindowServiceBus)
+		if !ok {
+			iv.logf("WARNING: bus client cannot bind accessibility service %s for %s", uiService, name)
+			return id, false
+		}
+		addErr = b.AddWindowDomain(id, sock, cg, uiService)
+	} else {
+		addErr = iv.Bus.AddDomain(id, sock, cg, surfaceOnly)
+	}
+	if addErr != nil {
+		iv.logf("WARNING: bus refused or could not register %s (%s): %v; the app will not appear as its domain on the bus", id, sock, addErr)
 		return id, false
 	}
 	if iv.registered == nil {

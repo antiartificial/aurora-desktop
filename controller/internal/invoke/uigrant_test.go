@@ -2,6 +2,7 @@ package invoke
 
 import (
 	"encoding/json"
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,7 +29,7 @@ func TestUIReadMintedForTheDomainAndRevokedOnExit(t *testing.T) {
 		return writeOut(argv, stdin)
 	}
 	in := devInput(t)
-	res, e := iv.Invoke(t.Context(), Request{App: "org.aurora.uiprobe", Verb: "peek@v1", Input: in, Output: in + ".out"})
+	res, e := iv.Invoke(t.Context(), contract.Request{App: "org.aurora.uiprobe", Verb: "peek@v1", Input: in, Output: in + ".out"})
 	if e != nil {
 		t.Fatal(e, e.Detail)
 	}
@@ -87,7 +88,7 @@ func TestUIReadNotGrantedUnlessTheVerbAsks(t *testing.T) {
 		return writeOut(argv, stdin)
 	}
 	in := devInput(t)
-	res, e := iv.Invoke(t.Context(), Request{App: "org.aurora.uiprobe", Verb: "plain@v1", Input: in, Output: filepath.Join(t.TempDir(), "o.png")})
+	res, e := iv.Invoke(t.Context(), contract.Request{App: "org.aurora.uiprobe", Verb: "plain@v1", Input: in, Output: filepath.Join(t.TempDir(), "o.png")})
 	if e != nil {
 		t.Fatal(e, e.Detail)
 	}
@@ -108,7 +109,7 @@ func TestUIReadRefusedWhenItCannotBeEnforced(t *testing.T) {
 	// no bus registration: the identity is not attested
 	iv, fk, _, _, _ := capSetup(t)
 	in := devInput(t)
-	_, e := iv.Invoke(t.Context(), Request{App: "org.aurora.uiprobe", Verb: "peek@v1", Input: in, Output: in + ".out"})
+	_, e := iv.Invoke(t.Context(), contract.Request{App: "org.aurora.uiprobe", Verb: "peek@v1", Input: in, Output: in + ".out"})
 	if e == nil || e.Code != "ui_grant_unavailable" {
 		t.Fatalf("want ui_grant_unavailable for an unattested domain, got %+v", e)
 	}
@@ -118,7 +119,7 @@ func TestUIReadRefusedWhenItCannotBeEnforced(t *testing.T) {
 	// no capability client at all
 	iv2, fk2, _, _, _ := setup(t)
 	iv2.Bus = &fakeBus{}
-	_, e = iv2.Invoke(t.Context(), Request{App: "org.aurora.uiprobe", Verb: "peek@v1", Input: in, Output: in + ".2"})
+	_, e = iv2.Invoke(t.Context(), contract.Request{App: "org.aurora.uiprobe", Verb: "peek@v1", Input: in, Output: in + ".2"})
 	if e == nil || e.Code != "ui_grant_unavailable" {
 		t.Fatalf("want ui_grant_unavailable without a cap client, got %+v", e)
 	}

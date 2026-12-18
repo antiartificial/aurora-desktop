@@ -44,7 +44,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "aurora-gateway:", err)
 		os.Exit(1)
 	}
-	fmt.Fprintf(os.Stderr, "aurora-gateway: serving MCP on stdio for policy %q (apps %v, effects %v, roots %v)\n", p.Label, p.Apps, p.Effects, p.Roots)
+	fmt.Fprintf(os.Stderr, "aurora-gateway: serving MCP on stdio for policy %q (apps %v, effects %v, roots %v, system verbs %v)\n", p.Label, p.Apps, p.Effects, p.Roots, p.SystemVerbs)
 	s := &gateway.Server{G: g}
 	if err := s.Serve(ctx, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "aurora-gateway:", err)

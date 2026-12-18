@@ -131,6 +131,8 @@ func (iv *Invoker) LaunchProblem(appID string) string {
 
 // Launch starts a windowed app. See the package comment above.
 func (iv *Invoker) Launch(ctx context.Context, req LaunchRequest) (*LaunchResult, *Error) {
+	iv.catalogMu.RLock()
+	defer iv.catalogMu.RUnlock()
 	app, ok := iv.Reg.App(req.App)
 	if !ok {
 		return nil, fail("no_such_app", "no such app: %q", "", req.App)
@@ -153,6 +155,37 @@ func (iv *Invoker) Launch(ctx context.Context, req LaunchRequest) (*LaunchResult
 	return res, e
 }
 
+// RefreshRegistry applies the session catalog refresh while holding the exclusive catalog gate.
+// Launch and Invoke hold its read side until they no longer depend on the selected manifest, so the
+// running-window snapshot cannot miss a newly starting window or an in-flight verb.
+func (iv *Invoker) RefreshRegistry(candidate *apps.Registry, skipped []apps.Skipped) (apps.RefreshReport, error) {
+	return iv.RefreshRegistryAccepted(candidate, skipped, nil)
+}
+
+// RefreshRegistryAccepted is RefreshRegistry plus the exact manifest versions the operator
+// explicitly approved through the trusted compositor. The digest checks are repeated while the
+// catalog write gate is held, and the running-window snapshot is taken at commit time.
+func (iv *Invoker) RefreshRegistryAccepted(candidate *apps.Registry, skipped []apps.Skipped, accepted map[string]apps.AcceptedUpdate) (apps.RefreshReport, error) {
+	if iv.Reg == nil {
+		return apps.RefreshReport{}, fmt.Errorf("controller has no app registry")
+	}
+	iv.catalogMu.Lock()
+	defer iv.catalogMu.Unlock()
+	// Direct host launches are intentionally not tied to the sandbox launch table. Keep the
+	// conservative add-only behavior in that mode until those process lifetimes are supervised.
+	if iv.UnsandboxedWindows {
+		return iv.Reg.Refresh(candidate, skipped)
+	}
+	running := make(map[string]bool)
+	s := iv.launches()
+	s.mu.Lock()
+	for _, l := range s.running {
+		running[l.app] = true
+	}
+	s.mu.Unlock()
+	return iv.Reg.RefreshSessionAccepted(candidate, skipped, running, accepted)
+}
+
 // oneLine is the last line of s that says something about the app: the domain
 // tooling's own "domain: warning:" lines are not the reason an app died.
 func oneLine(s string) string {
@@ -170,12 +203,8 @@ func oneLine(s string) string {
 	return pick
 }
 
-// launchGrants lists a window's grants: the display, which is what makes it a
-// window, then what its manifest declares and nothing else. Declared paths are
-// ambient, as they are for a verb. Declared network hosts are NOT granted here:
-// nothing in this tree grants a verb a host either (decision 0015 is a
-// `domain grant --net` the controller has not been wired to), so a windowed
-// app has no network, and the launch says nothing different.
+// launchGrants lists the display and the capabilities declared by a window's
+// manifest. Network grants are enforced by the domain's host-side proxy.
 func (iv *Invoker) launchGrants(app *apps.App) []prov.Grant {
 	gs := []prov.Grant{{Path: "device:wayland", Mode: prov.ModeUse, Device: "wayland", Source: prov.SourceAmbient}}
 	for _, d := range app.Manifest.Capabilities.Devices {
@@ -195,6 +224,9 @@ func (iv *Invoker) launchGrants(app *apps.App) []prov.Grant {
 		}
 		gs = append(gs, prov.Grant{Path: p, Mode: mode, Source: prov.SourceAmbient})
 	}
+	for _, host := range app.Manifest.Capabilities.Network {
+		gs = append(gs, prov.Grant{Host: host, Source: prov.SourceAmbient})
+	}
 	return gs
 }
 
@@ -213,6 +245,16 @@ func (iv *Invoker) launch(ctx context.Context, app *apps.App) (*LaunchResult, *E
 	name := LaunchDomainName(app.ID())
 	if err := iv.Runner.Ensure(name); err != nil {
 		return nil, fail("domain_error", "cannot create domain %s", err.Error(), name)
+	}
+	if err := iv.Runner.BindAppIdentity(name, app.ID()); err != nil {
+		_ = iv.Runner.Destroy(name)
+		return nil, fail("domain_error", "cannot bind app identity for %s", err.Error(), app.ID())
+	}
+	if app.Manifest.Capabilities.PersistentConfig {
+		if err := iv.Runner.UseAppConfig(name, app.ID()); err != nil {
+			_ = iv.Runner.Destroy(name)
+			return nil, fail("domain_error", "cannot enable persistent config for %s", err.Error(), app.ID())
+		}
 	}
 	l := &launched{app: app.ID(), name: name, done: make(chan struct{})}
 	var undo []func()
@@ -237,10 +279,17 @@ func (iv *Invoker) launch(ctx context.Context, app *apps.App) (*LaunchResult, *E
 	cs := iv.mintCapsTTL(grants, 0)
 	undo = append(undo, func() { cs.release(iv.logf) })
 	ident := domIdent{}
-	ident.ID, ident.Attested = iv.domainIdentity(name, true)
+	ident.ID, ident.Attested = iv.domainIdentity(name, true, app.Manifest.App.A11yService)
 	l.identity, l.attested = ident.ID, ident.Attested
 	for _, g := range grants {
 		g := g
+		if g.Host != "" {
+			if err := iv.Runner.GrantNet(name, g.Host); err != nil {
+				teardown()
+				return nil, fail("domain_error", "grant network host %s to %s failed", err.Error(), g.Host, name)
+			}
+			continue
+		}
 		if g.Device != "" {
 			if err := iv.Runner.GrantDevice(name, g.Device); err != nil {
 				teardown()
@@ -273,7 +322,14 @@ func (iv *Invoker) launch(ctx context.Context, app *apps.App) (*LaunchResult, *E
 	s.mu.Lock()
 	s.running[name] = l
 	s.mu.Unlock()
-	proc, err := iv.Runner.Start(lctx, name, []string{imgExe})
+	argv := make([]string, 1, 1+len(app.Manifest.App.ExecArgs))
+	argv[0] = imgExe
+	argv = append(argv, app.Manifest.App.ExecArgs...)
+	if service := app.Manifest.App.A11yService; service != "" {
+		// Use argv, not a shell command: app identity and all original arguments remain exact.
+		argv = append([]string{"/usr/bin/env", "AURORA_A11Y_SERVICE=" + service}, argv...)
+	}
+	proc, err := iv.Runner.Start(lctx, name, argv)
 	if err != nil {
 		cancel()
 		// The child never ran, so nothing will publish: take the entry back
@@ -352,9 +408,9 @@ func (iv *Invoker) launchDirect(app *apps.App, exe string) (*LaunchResult, *Erro
 	}
 	warn := "UNSANDBOXED: " + app.ID() + " runs as a host process with the user's files, network and environment (controllerd --unsandboxed-windows)"
 	iv.logf("WARNING: %s", warn)
-	cmd := exec.Command(exe)
+	cmd := exec.Command(exe, app.Manifest.App.ExecArgs...)
 	cmd.Dir = app.Dir
-	cmd.Env = append(os.Environ(), "WAYLAND_DISPLAY="+disp)
+	cmd.Env = windowLaunchEnv(os.Environ(), disp, app.Manifest.App.A11yService)
 	var eb tailWriter
 	cmd.Stderr = &eb
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -377,6 +433,25 @@ func (iv *Invoker) launchDirect(app *apps.App, exe string) (*LaunchResult, *Erro
 	case <-time.After(grace):
 	}
 	return &LaunchResult{OK: true, App: app.ID(), Isolated: false, Grants: []prov.Grant{}, Warning: warn}, nil
+}
+
+// windowLaunchEnv always points a direct launch at Aurora's compositor and only enables
+// accessibility-tree publication when the app manifest opts in. In particular, a stray
+// AURORA_A11Y_SERVICE in the controller's environment must not opt every host app in.
+func windowLaunchEnv(base []string, display, a11yService string) []string {
+	out := make([]string, 0, len(base)+2)
+	for _, item := range base {
+		key, _, _ := strings.Cut(item, "=")
+		if key == "WAYLAND_DISPLAY" || key == "AURORA_A11Y_SERVICE" {
+			continue
+		}
+		out = append(out, item)
+	}
+	out = append(out, "WAYLAND_DISPLAY="+display)
+	if a11yService != "" {
+		out = append(out, "AURORA_A11Y_SERVICE="+a11yService)
+	}
+	return out
 }
 
 type tailWriter struct {
@@ -415,9 +490,9 @@ func hostDisplay() string {
 	return ""
 }
 
-// Stop ends launches: one domain, or every launch of an app. It returns the
-// domains asked to stop; each one's teardown completes before Stop returns, or
-// after five seconds.
+// Stop ends launches: one domain, or every launch of an app. It first cancels
+// each launch, then kills the domain cgroup if teardown has not completed within
+// five seconds. If teardown still does not finish, it returns a timeout error.
 func (iv *Invoker) Stop(req StopRequest) ([]string, *Error) {
 	if req.App == "" && req.Domain == "" {
 		return nil, fail("bad_request", "stop needs an app or a domain", "")
@@ -436,10 +511,52 @@ func (iv *Invoker) Stop(req StopRequest) ([]string, *Error) {
 		l.cancel()
 		names = append(names, l.name)
 	}
-	for _, l := range ls {
+	var pending []*launched
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+wait:
+	for i, l := range ls {
 		select {
 		case <-l.done:
-		case <-time.After(5 * time.Second):
+		case <-deadline.C:
+			for _, rest := range ls[i:] {
+				select {
+				case <-rest.done:
+				default:
+					pending = append(pending, rest)
+				}
+			}
+			break wait
+		}
+	}
+	if len(pending) > 0 {
+		if terminator, ok := iv.Runner.(interface{ Terminate(string) error }); ok {
+			for _, l := range pending {
+				if err := terminator.Terminate(l.name); err != nil {
+					iv.logf("WARNING: forced termination of domain %s failed: %v", l.name, err)
+				}
+			}
+		}
+		forcedDeadline := time.NewTimer(2 * time.Second)
+		defer forcedDeadline.Stop()
+	forcedWait:
+		for _, l := range pending {
+			select {
+			case <-l.done:
+			case <-forcedDeadline.C:
+				break forcedWait
+			}
+		}
+		pendingNames := make([]string, 0, len(pending))
+		for _, l := range pending {
+			select {
+			case <-l.done:
+			default:
+				pendingNames = append(pendingNames, l.name)
+			}
+		}
+		if len(pendingNames) > 0 {
+			return names, fail("stop_timeout", "window teardown did not finish after forced termination: %s", "", strings.Join(pendingNames, ", "))
 		}
 	}
 	return names, nil

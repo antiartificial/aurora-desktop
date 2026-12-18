@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/antiartificial/aurora/contracts/manifest"
 	"github.com/antiartificial/aurora/controller/internal/prov"
 )
 
@@ -98,7 +101,119 @@ type wireRequest struct {
 	Effect         string          `json:"effect"`
 	Grants         []wireGrant     `json:"grants"`
 	Args           json.RawMessage `json:"args"`
+	Changes        []string        `json:"changes,omitempty"`
+	ChangeLabels   []string        `json:"change_labels,omitempty"`
+	ChangePage     int             `json:"change_page,omitempty"`
+	ChangePages    int             `json:"change_pages,omitempty"`
+	ManifestDigest string          `json:"manifest_digest,omitempty"`
 	TimeoutMS      int64           `json:"timeout_ms"`
+}
+
+const (
+	maxManifestUpdatePageChanges = 6
+	maxManifestUpdatePages       = 12
+	maxManifestUpdateChars       = 96
+	maxManifestUpdateLabelChars  = 24
+)
+
+// AskManifestUpdate is a dedicated trusted prompt for one already-validated app manifest update.
+// The caller must bind the returned allow to the candidate manifest digest before applying it.
+func (c *CompositorPrompt) AskManifestUpdate(ctx context.Context, app, manifestDigest string, changes []string, wait time.Duration) (*CompositorAnswer, error) {
+	return c.askCatalogReview(ctx, "manifest_update", app, manifestDigest, "Review manifest update", changes, wait)
+}
+
+// AskAppInstall is a dedicated trusted first-install review. Its allow is bound by the caller to
+// the exact candidate manifest digest before that app enters the live catalog.
+func (c *CompositorPrompt) AskAppInstall(ctx context.Context, app, manifestDigest string, changes []string, wait time.Duration) (*CompositorAnswer, error) {
+	return c.askCatalogReview(ctx, "app_install", app, manifestDigest, "Review app installation", changes, wait)
+}
+
+func (c *CompositorPrompt) askCatalogReview(ctx context.Context, purpose, app, manifestDigest, verb string, changes []string, wait time.Duration) (*CompositorAnswer, error) {
+	if app == "" || len(changes) == 0 {
+		return nil, fmt.Errorf("catalog review prompt needs an app and at least one change")
+	}
+	if !validManifestDigest(manifestDigest) {
+		return nil, fmt.Errorf("catalog review needs a lowercase SHA-256 manifest digest")
+	}
+	type changePart struct{ label, text string }
+	var parts []changePart
+	for i, change := range changes {
+		partLabel := fmt.Sprintf("Change %d", i+1)
+		partText := change
+		if purpose == "app_install" {
+			if label, value, ok := strings.Cut(change, ": "); ok {
+				partLabel, partText = label, value
+			} else {
+				partLabel = "Requested access"
+			}
+		}
+		runes := []rune(partText)
+		if len(runes) == 0 {
+			return nil, fmt.Errorf("catalog review contains an empty change description")
+		}
+		continued := false
+		for len(runes) > 0 {
+			n := len(runes)
+			if n > maxManifestUpdateChars {
+				n = maxManifestUpdateChars
+				// Prefer a word boundary, preserving the space at the start of the next part.
+				for j := n - 1; j > 0; j-- {
+					if runes[j] == ' ' {
+						n = j
+						break
+					}
+				}
+			}
+			label := partLabel
+			if continued {
+				label = "Continued"
+			}
+			parts = append(parts, changePart{label: label, text: string(runes[:n])})
+			runes = runes[n:]
+			continued = true
+		}
+	}
+	pages := (len(parts) + maxManifestUpdatePageChanges - 1) / maxManifestUpdatePageChanges
+	if pages > maxManifestUpdatePages {
+		return nil, fmt.Errorf("catalog review needs %d pages; the trusted review limit is %d", pages, maxManifestUpdatePages)
+	}
+	var answer *CompositorAnswer
+	for page := 0; page < pages; page++ {
+		start := page * maxManifestUpdatePageChanges
+		end := min(start+maxManifestUpdatePageChanges, len(parts))
+		req := ApprovalRequest{
+			Purpose:        purpose,
+			ManifestDigest: manifestDigest,
+			RequestID:      newID(),
+			App:            app,
+			Verb:           verb,
+			Effect:         manifest.Effect("write"),
+			ChangePage:     page + 1,
+			ChangePages:    pages,
+		}
+		for _, part := range parts[start:end] {
+			req.ChangeLabels = append(req.ChangeLabels, part.label)
+			req.Changes = append(req.Changes, part.text)
+		}
+		var err error
+		answer, err = c.Ask(ctx, req, wait)
+		if err != nil || answer == nil || answer.Decision != Allow {
+			return answer, err
+		}
+	}
+	return answer, nil
+}
+
+func validManifestDigest(digest string) bool {
+	if len(digest) != sha256.Size*2 {
+		return false
+	}
+	for _, b := range digest {
+		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // Ask shows req and blocks for the answer. Any error means "the compositor
@@ -128,8 +243,35 @@ func (c *CompositorPrompt) Ask(ctx context.Context, req ApprovalRequest, wait ti
 	if c.Logf != nil {
 		c.Logf("compositor peer accepted: %s", peer)
 	}
-	w := wireRequest{V: 1, Op: "approve", RequestID: req.RequestID, App: req.App, Domain: req.DomainName, DomainIdentity: req.Domain, Verb: req.Verb,
-		Effect: string(req.Effect), Args: req.Args, TimeoutMS: wait.Milliseconds()}
+	op := req.Purpose
+	if op == "" {
+		op = "approve"
+	}
+	if op != "approve" && op != "manifest_update" && op != "app_install" {
+		return nil, fmt.Errorf("unsupported compositor prompt purpose %q", op)
+	}
+	if op == "manifest_update" || op == "app_install" {
+		if req.App == "" || len(req.Changes) == 0 || len(req.Changes) > maxManifestUpdatePageChanges ||
+			len(req.ChangeLabels) != len(req.Changes) || req.ChangePage < 1 || req.ChangePages < req.ChangePage || req.ChangePages > maxManifestUpdatePages ||
+			!validManifestDigest(req.ManifestDigest) {
+			return nil, fmt.Errorf("catalog review prompt has invalid page data")
+		}
+		for _, change := range req.Changes {
+			if utf8.RuneCountInString(change) > maxManifestUpdateChars {
+				return nil, fmt.Errorf("catalog review description exceeds the trusted prompt page limit")
+			}
+		}
+		for _, label := range req.ChangeLabels {
+			if utf8.RuneCountInString(label) > maxManifestUpdateLabelChars {
+				return nil, fmt.Errorf("catalog review label exceeds the trusted prompt page limit")
+			}
+		}
+	} else if len(req.Changes) != 0 || len(req.ChangeLabels) != 0 || req.ChangePage != 0 || req.ChangePages != 0 || req.ManifestDigest != "" {
+		return nil, fmt.Errorf("ordinary approval prompt cannot contain catalog review page data")
+	}
+	w := wireRequest{V: 1, Op: op, RequestID: req.RequestID, App: req.App, Domain: req.DomainName, DomainIdentity: req.Domain, Verb: req.Verb,
+		Effect: string(req.Effect), Args: req.Args, Changes: req.Changes, ChangeLabels: req.ChangeLabels,
+		ChangePage: req.ChangePage, ChangePages: req.ChangePages, ManifestDigest: req.ManifestDigest, TimeoutMS: wait.Milliseconds()}
 	for _, g := range req.Grants {
 		w.Grants = append(w.Grants, wireGrant{g.Path, g.Mode, g.Source})
 	}

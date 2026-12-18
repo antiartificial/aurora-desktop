@@ -90,10 +90,13 @@ type onlyRunner struct{ r domain.Runner }
 
 func (o onlyRunner) Available() error                            { return o.r.Available() }
 func (o onlyRunner) Ensure(n string) error                       { return o.r.Ensure(n) }
+func (o onlyRunner) BindAppIdentity(n, appID string) error       { return o.r.BindAppIdentity(n, appID) }
+func (o onlyRunner) UseAppConfig(n, appID string) error          { return o.r.UseAppConfig(n, appID) }
 func (o onlyRunner) InstallImage(n, s, e string) (string, error) { return o.r.InstallImage(n, s, e) }
 func (o onlyRunner) Identity(n string) (string, string, error)   { return o.r.Identity(n) }
 func (o onlyRunner) Cgroup(n string) (string, error)             { return o.r.Cgroup(n) }
 func (o onlyRunner) Grant(n, p, m string) error                  { return o.r.Grant(n, p, m) }
+func (o onlyRunner) GrantNet(n, host string) error               { return o.r.GrantNet(n, host) }
 func (o onlyRunner) Revoke(n, p string) error                    { return o.r.Revoke(n, p) }
 func (o onlyRunner) GrantDevice(n, c string) error               { return o.r.GrantDevice(n, c) }
 func (o onlyRunner) RevokeDevice(n, c string) error              { return o.r.RevokeDevice(n, c) }

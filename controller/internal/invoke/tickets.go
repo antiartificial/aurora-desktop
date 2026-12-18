@@ -2,6 +2,7 @@ package invoke
 
 import (
 	"errors"
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"time"
 
 	"github.com/antiartificial/aurora/controller/internal/prov"
@@ -29,7 +30,7 @@ func (t *Tickets) now() time.Time {
 // A ticket that does not verify is an error, never a silent downgrade to a
 // gesture. A valid ticket outranks a manifest declaration: it is the more
 // specific authority, and the record says so.
-func (iv *Invoker) checkTickets(req Request, app string, grants []prov.Grant) (func() *Error, *Error) {
+func (iv *Invoker) checkTickets(req contract.Request, app string, grants []prov.Grant) (func() *Error, *Error) {
 	none := func() *Error { return nil }
 	var claims []ticket.Claims
 	for _, c := range []struct{ tok, mode, what string }{{req.Ticket, "ro", "input"}, {req.OutputTicket, "rw", "output"}} {

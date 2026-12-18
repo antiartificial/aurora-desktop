@@ -31,7 +31,7 @@ type recordingActionCaller struct {
 
 func (r *recordingActionCaller) Call(_ context.Context, req proto.Envelope) (proto.Envelope, error) {
 	r.to, r.request = req.To, req
-	return proto.Envelope{Kind: proto.KindResponse, Payload: json.RawMessage(`{"ok":true,"receipt":{"action":"open","effect":"read"}}`)}, nil
+	return proto.Envelope{Kind: proto.KindResponse, Payload: json.RawMessage(`{"status":"accepted","path":"/fixture/file"}`)}, nil
 }
 
 func TestTwoWindowPublicationsRouteToTheSelectedPublisher(t *testing.T) {
@@ -74,9 +74,22 @@ func TestTwoWindowPublicationsRouteToTheSelectedPublisher(t *testing.T) {
 	if route.to != actionServiceName(second) || route.request.Verb != "ui.action@v1" {
 		t.Fatalf("action was not routed to selected publisher: to=%q verb=%q", route.to, route.request.Verb)
 	}
-	var receipt map[string]any
-	if err := json.Unmarshal(mustJSON(t, result), &receipt); err != nil || receipt["ok"] != true {
-		t.Fatalf("publisher receipt was not relayed: %v err=%v", receipt, err)
+	var response struct {
+		OK      bool `json:"ok"`
+		Receipt struct {
+			Action string `json:"action"`
+			Effect string `json:"effect"`
+		} `json:"receipt"`
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(mustJSON(t, result), &response); err != nil {
+		t.Fatalf("publisher action response was unreadable: %v", err)
+	}
+	if !response.OK || response.Receipt.Action != "open" || response.Receipt.Effect != surface.EffectRead {
+		t.Fatalf("publisher action did not get a controller receipt: %+v", response)
+	}
+	if response.Result["status"] != "accepted" || response.Result["path"] != "/fixture/file" {
+		t.Fatalf("publisher result was not preserved beside its receipt: %+v", response.Result)
 	}
 }
 
@@ -155,6 +168,50 @@ func TestPublishThenListRoundTrip(t *testing.T) {
 	}
 	if back.Actions[1].Grants[0] != "path:/tmp/atlas" {
 		t.Fatalf("action grants lost: %s", got[0])
+	}
+}
+
+func TestDomainPublishUsesManifestGrants(t *testing.T) {
+	const appID = "org.example.surfacegrants"
+	root := t.TempDir()
+	appDir := root + "/surfacegrants"
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "" +
+		"[app]\n" +
+		"id = \"" + appID + "\"\n" +
+		"name = \"Surface Grants\"\n" +
+		"version = \"1.0.0\"\n" +
+		"image_hash = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n" +
+		"\n[capabilities]\n" +
+		"paths = [{ path = \"/tmp/atlas-fixture\", access = \"read\" }]\n"
+	if err := os.WriteFile(appDir+"/manifest.toml", []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, skipped := apps.Load(root)
+	if len(skipped) != 0 {
+		t.Fatalf("manifest fixture was skipped: %+v", skipped)
+	}
+	s := &Service{Reg: reg}
+	d := surface.Descriptor{
+		App: appID, Title: "Surface Grants",
+		Grants:  []string{"path:/made-up"},
+		Actions: []surface.Action{{ID: "open", Label: "Open", Effect: surface.EffectRead}},
+	}
+	if e := publish(t, s, domainCaller(appID), d); e != nil {
+		t.Fatalf("publish: %+v", e)
+	}
+	got := listRaw(t, s, sessionCaller())
+	if len(got) != 1 {
+		t.Fatalf("want 1 published surface, got %d", len(got))
+	}
+	var listed surface.Descriptor
+	if err := json.Unmarshal(got[0], &listed); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(listed.Grants, ",") != "path:/tmp/atlas-fixture" {
+		t.Fatalf("surface grants trusted publisher instead of manifest: %v", listed.Grants)
 	}
 }
 

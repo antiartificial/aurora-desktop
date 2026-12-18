@@ -8,12 +8,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 // PrintVerbs writes the verb listing. Destructive and external verbs are
 // flagged with "!!" because the controller blocks them for approval.
 // numbered adds a 1-based index for the picker.
-func PrintVerbs(w io.Writer, verbs []Verb, numbered bool) {
+func PrintVerbs(w io.Writer, verbs []invoke.Verb, numbered bool) {
 	for i, v := range verbs {
 		prefix := ""
 		if numbered {
@@ -32,8 +34,8 @@ func PrintVerbs(w io.Writer, verbs []Verb, numbered bool) {
 
 // FilterByMIME keeps verbs that accept the type. A verb with no accepts list
 // accepts anything. Matching understands wildcards such as image/*.
-func FilterByMIME(verbs []Verb, mime string) []Verb {
-	var out []Verb
+func FilterByMIME(verbs []invoke.Verb, mime string) []invoke.Verb {
+	var out []invoke.Verb
 	for _, v := range verbs {
 		if len(v.Accepts) == 0 {
 			out = append(out, v)
@@ -50,8 +52,8 @@ func FilterByMIME(verbs []Verb, mime string) []Verb {
 }
 
 // ResolveVerb finds a verb by exact name or by name without its @version.
-func ResolveVerb(verbs []Verb, name, app string) (Verb, error) {
-	var hits []Verb
+func ResolveVerb(verbs []invoke.Verb, name, app string) (invoke.Verb, error) {
+	var hits []invoke.Verb
 	for _, v := range verbs {
 		if app != "" && v.App != app {
 			continue
@@ -68,13 +70,13 @@ func ResolveVerb(verbs []Verb, name, app string) (Verb, error) {
 		for _, v := range verbs {
 			have = append(have, v.Name)
 		}
-		return Verb{}, fmt.Errorf("no applicable verb %q (available: %s)", name, strings.Join(have, ", "))
+		return invoke.Verb{}, fmt.Errorf("no applicable verb %q (available: %s)", name, strings.Join(have, ", "))
 	}
 	var apps []string
 	for _, v := range hits {
 		apps = append(apps, v.App)
 	}
-	return Verb{}, fmt.Errorf("verb %q is offered by several apps (%s); pick one with --app", name, strings.Join(apps, ", "))
+	return invoke.Verb{}, fmt.Errorf("verb %q is offered by several apps (%s); pick one with --app", name, strings.Join(apps, ", "))
 }
 
 // parseKV splits repeated --arg k=v flags.
@@ -91,13 +93,13 @@ func parseKV(items []string) (map[string]string, error) {
 }
 
 // pickVerb asks the user to choose by number or name.
-func pickVerb(verbs []Verb, in *bufio.Reader, out io.Writer) (Verb, error) {
+func pickVerb(verbs []invoke.Verb, in *bufio.Reader, out io.Writer) (invoke.Verb, error) {
 	for {
 		fmt.Fprintf(out, "Pick a verb [1-%d]: ", len(verbs))
 		line, err := in.ReadString('\n')
 		line = strings.TrimSpace(line)
 		if err != nil && line == "" {
-			return Verb{}, fmt.Errorf("input ended before a verb was chosen")
+			return invoke.Verb{}, fmt.Errorf("input ended before a verb was chosen")
 		}
 		if n, e := strconv.Atoi(line); e == nil && n >= 1 && n <= len(verbs) {
 			return verbs[n-1], nil
@@ -133,7 +135,7 @@ type runOpts struct {
 
 // runVerb describes, collects arguments, invokes and prints one step. It
 // returns the output path ("" for verbs that produce no file).
-func runVerb(ctx context.Context, env *Env, be Backend, input string, v Verb, o runOpts) (string, error) {
+func runVerb(ctx context.Context, env *Env, be invoke.Backend, input string, v invoke.Verb, o runOpts) (string, error) {
 	d, err := be.Describe(ctx, v.App, v.Name)
 	if err != nil {
 		return "", err
@@ -150,12 +152,16 @@ func runVerb(ctx context.Context, env *Env, be Backend, input string, v Verb, o 
 	if err != nil {
 		return "", err
 	}
-	req := InvokeRequest{App: v.App, Verb: v.Name, Input: input, Args: args, Output: o.output}
-	if req.Output == "" && v.Effect != EffectRead {
+	rawArgs, err := invoke.EncodeArgs(args)
+	if err != nil {
+		return "", err
+	}
+	req := invoke.Request{App: v.App, Verb: v.Name, Input: input, Args: rawArgs, Output: o.output}
+	if req.Output == "" && v.Effect != invoke.EffectRead {
 		req.Output = deriveOutput(input, v.Name, args)
 	}
 	req.Ticket = o.inTicket
-	if o.pickOutput != nil && v.Effect != EffectRead {
+	if o.pickOutput != nil && v.Effect != invoke.EffectRead {
 		pr, err := o.pickOutput(req.Output)
 		if err != nil {
 			return "", err
@@ -178,7 +184,7 @@ func runVerb(ctx context.Context, env *Env, be Backend, input string, v Verb, o 
 		return "", err
 	}
 	if !res.OK {
-		return "", &InvokeError{Verb: v.Name, Msg: res.Error, Detail: res.Detail}
+		return "", &invoke.Error{Verb: v.Name, Msg: res.Error, Detail: res.Detail}
 	}
 	fmt.Fprintf(env.Out, "OK  %s\n", v.Name)
 	if res.Output != "" {
@@ -265,7 +271,7 @@ func cmdOpen(env *Env, args []string) int {
 		fmt.Fprintf(env.Err, "aurora: no verbs accept %s\n", mime)
 		return 1
 	}
-	var chosen Verb
+	var chosen invoke.Verb
 	if *verb != "" {
 		chosen, err = ResolveVerb(verbs, *verb, *app)
 	} else {

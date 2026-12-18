@@ -337,10 +337,23 @@ func TestALaunchedWindowPublishesItsOwnSurfaceAndNothingElse(t *testing.T) {
 		t.Fatalf("ui.act@v1: %v", err)
 	}
 	var receipt struct {
-		Receipt map[string]any `json:"receipt"`
+		OK      bool `json:"ok"`
+		Receipt struct {
+			Action string `json:"action"`
+			Effect string `json:"effect"`
+		} `json:"receipt"`
+		Result struct {
+			Receipt struct {
+				Detail string `json:"detail"`
+			} `json:"receipt"`
+		} `json:"result"`
 	}
-	if err := json.Unmarshal(actReply.Payload, &receipt); err != nil || receipt.Receipt["detail"] != "received" {
-		t.Fatalf("ui.act@v1 did not relay the window receipt: %s (%v)", actReply.Payload, err)
+	if err := json.Unmarshal(actReply.Payload, &receipt); err != nil {
+		t.Fatalf("ui.act@v1 returned an unreadable receipt: %s (%v)", actReply.Payload, err)
+	}
+	if !receipt.OK || receipt.Receipt.Action != "open@v1" || receipt.Receipt.Effect != "read" ||
+		receipt.Result.Receipt.Detail != "received" {
+		t.Fatalf("ui.act@v1 did not wrap the window result in a controller receipt: %s", actReply.Payload)
 	}
 
 	// The app's own account: it reached the socket, its own publish was

@@ -3,6 +3,7 @@ package invoke
 import (
 	"context"
 	"encoding/json"
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,7 +25,7 @@ func devInput(t *testing.T) string {
 func TestDeviceGrantMintedAndRevoked(t *testing.T) {
 	inv, fk, _, _, _ := setup(t)
 	in := devInput(t)
-	res, e := inv.Invoke(t.Context(), Request{App: "org.aurora.devprobe", Verb: "gpu@v1", Input: in, Output: in + ".out"})
+	res, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.devprobe", Verb: "gpu@v1", Input: in, Output: in + ".out"})
 	if e != nil {
 		t.Fatal(e, e.Detail)
 	}
@@ -50,7 +51,7 @@ func TestDeviceGrantMintedAndRevoked(t *testing.T) {
 // A verb that lists no device gets none, although the manifest declares two.
 func TestDeclaredDeviceIsNotGrantedUnlessVerbAsks(t *testing.T) {
 	inv, fk, _, _, _ := setup(t)
-	res, e := inv.Invoke(t.Context(), Request{App: "org.aurora.devprobe", Verb: "plain@v1", Input: devInput(t), Output: filepath.Join(t.TempDir(), "o.png")})
+	res, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.devprobe", Verb: "plain@v1", Input: devInput(t), Output: filepath.Join(t.TempDir(), "o.png")})
 	if e != nil {
 		t.Fatal(e, e.Detail)
 	}
@@ -68,7 +69,7 @@ func TestDeclaredDeviceIsNotGrantedUnlessVerbAsks(t *testing.T) {
 func TestDeviceGrantFailureIsNotRun(t *testing.T) {
 	inv, fk, _, _, _ := setup(t)
 	fk.GrantErr = os.ErrPermission
-	_, e := inv.Invoke(t.Context(), Request{App: "org.aurora.devprobe", Verb: "display@v1", Input: devInput(t), Output: filepath.Join(t.TempDir(), "o.png")})
+	_, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.devprobe", Verb: "display@v1", Input: devInput(t), Output: filepath.Join(t.TempDir(), "o.png")})
 	if e == nil {
 		t.Fatal("expected the grant failure to fail the invoke")
 	}
@@ -115,7 +116,7 @@ func TestDeviceGrantIsAnnouncedByItsMinterWhileTheDomainHoldsIt(t *testing.T) {
 		announced = busLog(t, probe, prov.TopicHeld)
 		return writeOut(a, in)
 	}
-	res, e := iv.Invoke(t.Context(), Request{App: "org.aurora.devprobe", Verb: "display@v1", Input: devInput(t), Output: filepath.Join(t.TempDir(), "o.png")})
+	res, e := iv.Invoke(t.Context(), contract.Request{App: "org.aurora.devprobe", Verb: "display@v1", Input: devInput(t), Output: filepath.Join(t.TempDir(), "o.png")})
 	if e != nil {
 		t.Fatal(e, e.Detail)
 	}
@@ -150,7 +151,7 @@ func TestDeviceGrantIsAnnouncedByItsMinterWhileTheDomainHoldsIt(t *testing.T) {
 	}
 
 	// no device grant, nothing said
-	if _, e := iv.Invoke(t.Context(), Request{App: "org.aurora.devprobe", Verb: "plain@v1", Input: devInput(t), Output: filepath.Join(t.TempDir(), "o2.png")}); e != nil {
+	if _, e := iv.Invoke(t.Context(), contract.Request{App: "org.aurora.devprobe", Verb: "plain@v1", Input: devInput(t), Output: filepath.Join(t.TempDir(), "o2.png")}); e != nil {
 		t.Fatal(e, e.Detail)
 	}
 	if n := len(busLog(t, probe, prov.TopicHeld)); n != 1 {

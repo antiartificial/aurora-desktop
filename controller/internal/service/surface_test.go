@@ -149,12 +149,12 @@ func TestWindowSurfaceGrants(t *testing.T) {
 			Paths:   []manifest.PathCap{{Path: "~/Docs", Access: "read"}, {Path: "/tmp", Access: "write"}},
 			Devices: []string{"gpu", "camera"},
 			UI:      []string{"read"},
-			// Network hosts are not composed into a grant, so they are not a
-			// descriptor grant either; heldCapabilities leaves them out too.
+			// Network hosts are enforced by the launch domain's host-side proxy
+			// and are included in the operator-facing declared grants.
 			Network: []string{"example.com"},
 		})
 	got := windowSurface(app).Grants
-	want := "device:camera,device:gpu,path:/tmp,path:~/Docs,ui:read"
+	want := "device:camera,device:gpu,net:example.com,path:/tmp,path:~/Docs,ui:read"
 	if strings.Join(got, ",") != want {
 		t.Fatalf("top-level grants: got %v, want %s", got, want)
 	}
@@ -167,7 +167,7 @@ func TestWindowSurfaceGrants(t *testing.T) {
 	wantRaw, err := surface.Descriptor{
 		App:    "org.example.atlas",
 		Title:  "Atlas",
-		Grants: []string{"device:camera", "device:gpu", "path:/tmp", "path:~/Docs", "ui:read"},
+		Grants: []string{"device:camera", "device:gpu", "net:example.com", "path:/tmp", "path:~/Docs", "ui:read"},
 		Actions: []surface.Action{
 			{ID: "open@v1", Label: "open@v1", Effect: surface.EffectRead},
 		},

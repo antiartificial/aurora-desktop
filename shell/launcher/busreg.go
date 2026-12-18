@@ -14,6 +14,7 @@ import (
 
 	"github.com/antiartificial/aurora/bus/client"
 	"github.com/antiartificial/aurora/bus/proto"
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 // DefaultSocket mirrors busd's own default.
@@ -37,7 +38,7 @@ type busBackend struct {
 
 // DialBackend returns a Backend that talks to busd. It connects lazily, on
 // the first call, so `aurora -h` and argument errors never need a bus.
-func DialBackend(socket string, timeout time.Duration) Backend {
+func DialBackend(socket string, timeout time.Duration) invoke.Backend {
 	return &busBackend{socket: socket, timeout: timeout}
 }
 
@@ -49,7 +50,7 @@ func (b *busBackend) conn() (*client.Client, error) {
 	}
 	c, err := client.Dial(b.socket)
 	if err != nil {
-		return nil, fmt.Errorf("%w (socket %s)", ErrBusDown, b.socket)
+		return nil, fmt.Errorf("%w (socket %s)", invoke.ErrBusDown, b.socket)
 	}
 	b.c = c
 	return c, nil
@@ -87,7 +88,7 @@ func (b *busBackend) callWithin(ctx context.Context, timeout time.Duration, verb
 		var re *client.RemoteError
 		errors.As(err, &re)
 		if re != nil && re.Code == "no_such_service" {
-			return ErrRegistryAbsent
+			return invoke.ErrRegistryAbsent
 		}
 		if re != nil {
 			// The registry answers failures as an error envelope whose payload
@@ -97,10 +98,10 @@ func (b *busBackend) callWithin(ctx context.Context, timeout time.Duration, verb
 			if body.Error == "" {
 				body.Error = re.Message
 			}
-			return &InvokeError{Verb: verb, Msg: re.Code + ": " + body.Error, Detail: body.Detail}
+			return &invoke.Error{Verb: verb, Msg: re.Code + ": " + body.Error, Detail: body.Detail}
 		}
 		if errors.Is(err, client.ErrClosed) {
-			return fmt.Errorf("%w (connection closed)", ErrBusDown)
+			return fmt.Errorf("%w (connection closed)", invoke.ErrBusDown)
 		}
 		return fmt.Errorf("%s: %w", verb, err)
 	}
@@ -110,34 +111,34 @@ func (b *busBackend) callWithin(ctx context.Context, timeout time.Duration, verb
 	return nil
 }
 
-func (b *busBackend) Apps(ctx context.Context) ([]App, error) {
+func (b *busBackend) Apps(ctx context.Context) ([]invoke.App, error) {
 	var out struct {
-		Apps []App `json:"apps"`
+		Apps []invoke.App `json:"apps"`
 	}
 	err := b.call(ctx, "registry.apps@v1", struct{}{}, &out)
 	return out.Apps, err
 }
 
-func (b *busBackend) Verbs(ctx context.Context, accepts string) ([]Verb, error) {
+func (b *busBackend) Verbs(ctx context.Context, accepts string) ([]invoke.Verb, error) {
 	req := map[string]string{}
 	if accepts != "" {
 		req["accepts"] = accepts
 	}
 	var out struct {
-		Verbs []Verb `json:"verbs"`
+		Verbs []invoke.Verb `json:"verbs"`
 	}
 	err := b.call(ctx, "registry.verbs@v1", req, &out)
 	return out.Verbs, err
 }
 
-func (b *busBackend) Describe(ctx context.Context, app, verb string) (Description, error) {
-	var d Description
+func (b *busBackend) Describe(ctx context.Context, app, verb string) (invoke.Description, error) {
+	var d invoke.Description
 	err := b.call(ctx, "registry.describe@v1", map[string]string{"app": app, "verb": verb}, &d)
 	return d, err
 }
 
-func (b *busBackend) Invoke(ctx context.Context, r InvokeRequest) (InvokeResult, error) {
-	var out InvokeResult
+func (b *busBackend) Invoke(ctx context.Context, r invoke.Request) (invoke.Result, error) {
+	var out invoke.Result
 	timeout := b.timeout
 	if r.MayBlock {
 		timeout += approvalGrace
@@ -146,7 +147,7 @@ func (b *busBackend) Invoke(ctx context.Context, r InvokeRequest) (InvokeResult,
 	return out, err
 }
 
-func (b *busBackend) Watch(ctx context.Context, fn func(ProvEvent)) error {
+func (b *busBackend) Watch(ctx context.Context, fn func(invoke.ProvEvent)) error {
 	c, err := b.conn()
 	if err != nil {
 		return err
@@ -163,7 +164,7 @@ func (b *busBackend) Watch(ctx context.Context, fn func(ProvEvent)) error {
 			return nil
 		case e, ok := <-c.Events():
 			if !ok {
-				return fmt.Errorf("%w (connection closed)", ErrBusDown)
+				return fmt.Errorf("%w (connection closed)", invoke.ErrBusDown)
 			}
 			fn(parseProv(e))
 		}
@@ -174,7 +175,7 @@ func (b *busBackend) Watch(ctx context.Context, fn func(ProvEvent)) error {
 // not pin its shape, so this accepts: app, verb, inputs (array) or
 // input (string), and output or file (the controller uses file), and a time under time/ts/created (RFC3339). The envelope's
 // hybrid-clock timestamp is the fallback for the time.
-func parseProv(e proto.Envelope) ProvEvent {
+func parseProv(e proto.Envelope) invoke.ProvEvent {
 	var p struct {
 		App    string   `json:"app"`
 		Verb   string   `json:"verb"`
@@ -187,7 +188,7 @@ func parseProv(e proto.Envelope) ProvEvent {
 		At     string   `json:"created"`
 	}
 	_ = json.Unmarshal(e.Payload, &p)
-	ev := ProvEvent{App: p.App, Verb: p.Verb, Output: p.Output, Inputs: p.Inputs}
+	ev := invoke.ProvEvent{App: p.App, Verb: p.Verb, Output: p.Output, Inputs: p.Inputs}
 	if ev.Output == "" {
 		ev.Output = p.File
 	}
@@ -227,7 +228,7 @@ func (b *busBackend) Decide(ctx context.Context, id, decision string) error {
 func (b *busBackend) WatchApprovals(ctx context.Context) (<-chan ApprovalRequest, error) {
 	c, err := client.Dial(b.socket)
 	if err != nil {
-		return nil, fmt.Errorf("%w (socket %s)", ErrBusDown, b.socket)
+		return nil, fmt.Errorf("%w (socket %s)", invoke.ErrBusDown, b.socket)
 	}
 	sctx, cancel := context.WithTimeout(ctx, b.timeout)
 	err = c.Subscribe(sctx, "approval.requested")

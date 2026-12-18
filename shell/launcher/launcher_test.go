@@ -14,35 +14,37 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 type fakeBackend struct {
-	verbs   []Verb
-	desc    map[string]Description
-	invokes []InvokeRequest
+	verbs   []invoke.Verb
+	desc    map[string]invoke.Description
+	invokes []invoke.Request
 	err     error // returned by every call
 	fail    string
-	events  []ProvEvent
+	events  []invoke.ProvEvent
 }
 
-func (f *fakeBackend) Apps(context.Context) ([]App, error) { return nil, f.err }
-func (f *fakeBackend) Verbs(_ context.Context, accepts string) ([]Verb, error) {
+func (f *fakeBackend) Apps(context.Context) ([]invoke.App, error) { return nil, f.err }
+func (f *fakeBackend) Verbs(_ context.Context, accepts string) ([]invoke.Verb, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
 	return f.verbs, nil // deliberately unfiltered: the launcher must filter too
 }
-func (f *fakeBackend) Describe(_ context.Context, app, verb string) (Description, error) {
+func (f *fakeBackend) Describe(_ context.Context, app, verb string) (invoke.Description, error) {
 	return f.desc[verb], f.err
 }
-func (f *fakeBackend) Invoke(_ context.Context, r InvokeRequest) (InvokeResult, error) {
+func (f *fakeBackend) Invoke(_ context.Context, r invoke.Request) (invoke.Result, error) {
 	f.invokes = append(f.invokes, r)
 	if f.fail != "" {
-		return InvokeResult{Error: f.fail, Detail: "boom"}, nil
+		return invoke.Result{Error: f.fail, Detail: "boom"}, nil
 	}
-	return InvokeResult{OK: true, Output: r.Output}, nil
+	return invoke.Result{OK: true, Output: r.Output}, nil
 }
-func (f *fakeBackend) Watch(_ context.Context, fn func(ProvEvent)) error {
+func (f *fakeBackend) Watch(_ context.Context, fn func(invoke.ProvEvent)) error {
 	for _, e := range f.events {
 		fn(e)
 	}
@@ -54,14 +56,14 @@ func raw(s string) json.RawMessage { return json.RawMessage(s) }
 
 func newFake() *fakeBackend {
 	return &fakeBackend{
-		verbs: []Verb{
+		verbs: []invoke.Verb{
 			{Name: "resize@v1", App: "org.aurora.lumen", Effect: "write", Accepts: []string{"image/png", "image/jpeg"}, Summary: "Resize"},
 			{Name: "export@v1", App: "org.aurora.lumen", Effect: "write", Accepts: []string{"image/png"}, Summary: "Export"},
 			{Name: "wipe@v1", App: "org.aurora.shred", Effect: "destructive", Accepts: []string{"image/*"}, Summary: "Shred"},
 			{Name: "post@v1", App: "org.aurora.net", Effect: "external", Accepts: []string{"image/png"}, Summary: "Upload"},
 			{Name: "wc@v1", App: "org.aurora.text", Effect: "read", Accepts: []string{"text/plain"}, Summary: "Count"},
 		},
-		desc: map[string]Description{
+		desc: map[string]invoke.Description{
 			"resize@v1": {Input: map[string]json.RawMessage{"width": raw(`"int"`), "height": raw(`"int?"`)}},
 			"export@v1": {Input: map[string]json.RawMessage{"format": raw(`"string"`), "quality": raw(`{"type":"int","default":90}`)}},
 		},
@@ -71,7 +73,7 @@ func newFake() *fakeBackend {
 func harness(be *fakeBackend, stdin string) (*Env, *bytes.Buffer, *bytes.Buffer) {
 	var out, errb bytes.Buffer
 	return &Env{
-		Backend: func(string, time.Duration) Backend { return be },
+		Backend: func(string, time.Duration) invoke.Backend { return be },
 		In:      bufio.NewReader(strings.NewReader(stdin)),
 		Out:     &out, Err: &errb,
 	}, &out, &errb
@@ -117,7 +119,7 @@ func TestDetectMIME(t *testing.T) {
 }
 
 func TestFilterByMIME(t *testing.T) {
-	names := func(vs []Verb) string {
+	names := func(vs []invoke.Verb) string {
 		var n []string
 		for _, v := range vs {
 			n = append(n, v.Name)
@@ -148,7 +150,7 @@ func TestOpenNonInteractive(t *testing.T) {
 		t.Fatalf("invokes: %+v", be.invokes)
 	}
 	r := be.invokes[0]
-	if r.Verb != "resize@v1" || r.Input != p || r.Output != "/tmp/o.png" || r.Args["width"] != int64(800) {
+	if r.Verb != "resize@v1" || r.Input != p || r.Output != "/tmp/o.png" || string(r.Args["width"]) != "800" {
 		t.Errorf("bad request %+v", r)
 	}
 	if strings.Contains(out.String(), "Pick a verb") || strings.Contains(out.String(), "(int):") {
@@ -167,7 +169,7 @@ func TestOpenInteractivePick(t *testing.T) {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errb)
 	}
 	r := be.invokes[0]
-	if r.Verb != "resize@v1" || r.Args["width"] != int64(640) {
+	if r.Verb != "resize@v1" || string(r.Args["width"]) != "640" {
 		t.Errorf("bad request %+v", r)
 	}
 	if _, has := r.Args["height"]; has {
@@ -230,7 +232,7 @@ func TestChainFeedsOutputToInput(t *testing.T) {
 	if b.Input != a.Output || a.Output == "" {
 		t.Errorf("step 2 input %q != step 1 output %q", b.Input, a.Output)
 	}
-	if a.Input != p || b.Verb != "export@v1" || b.Args["format"] != "avif" || b.Args["quality"] != int64(70) {
+	if a.Input != p || b.Verb != "export@v1" || string(b.Args["format"]) != `"avif"` || string(b.Args["quality"]) != "70" {
 		t.Errorf("bad chain %+v %+v", a, b)
 	}
 	if !strings.HasSuffix(b.Output, ".avif") {
@@ -261,8 +263,8 @@ func TestRegistryAbsent(t *testing.T) {
 		err  error
 		want []string
 	}{
-		{ErrRegistryAbsent, []string{"registry", "controllerd"}},
-		{ErrBusDown, []string{"busd", "controllerd"}},
+		{invoke.ErrRegistryAbsent, []string{"registry", "controllerd"}},
+		{invoke.ErrBusDown, []string{"busd", "controllerd"}},
 	} {
 		be := newFake()
 		be.err = tc.err
@@ -278,7 +280,7 @@ func TestRegistryAbsent(t *testing.T) {
 			}
 		}
 	}
-	if !errors.Is(ErrBusDown, ErrBusDown) {
+	if !errors.Is(invoke.ErrBusDown, invoke.ErrBusDown) {
 		t.Fatal("sentinel")
 	}
 }
@@ -307,7 +309,7 @@ func TestDestructiveMarked(t *testing.T) {
 
 func TestWatchFormat(t *testing.T) {
 	be := newFake()
-	be.events = []ProvEvent{{Time: "2026-01-02T03:04:05Z", App: "org.aurora.lumen", Verb: "resize@v1", Output: "/o.png", Inputs: []string{"/i.png"}}}
+	be.events = []invoke.ProvEvent{{Time: "2026-01-02T03:04:05Z", App: "org.aurora.lumen", Verb: "resize@v1", Output: "/o.png", Inputs: []string{"/i.png"}}}
 	env, out, _ := harness(be, "")
 	if code := Run(env, []string{"watch", "--count", "1"}); code != 0 {
 		t.Fatal(code)

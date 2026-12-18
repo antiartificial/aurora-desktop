@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/antiartificial/aurora/contracts/invoke"
 	"github.com/antiartificial/aurora/contracts/plumb"
 )
 
@@ -26,7 +27,7 @@ func (p *plumbFake) Plumb(_ context.Context, r plumb.Request) (plumb.Reply, erro
 func runPlumb(t *testing.T, p *plumbFake, args ...string) (int, string, string) {
 	t.Helper()
 	env, out, errb := harness(p.fakeBackend, "")
-	env.Backend = func(string, time.Duration) Backend { return p }
+	env.Backend = func(string, time.Duration) invoke.Backend { return p }
 	code := Run(env, append([]string{"plumb"}, args...))
 	return code, out.String(), errb.String()
 }

@@ -11,11 +11,13 @@ import (
 	"os/signal"
 	"strings"
 	"time"
+
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 // Env carries the process-level dependencies, injected by main or by tests.
 type Env struct {
-	Backend func(socket string, timeout time.Duration) Backend
+	Backend func(socket string, timeout time.Duration) invoke.Backend
 	In      *bufio.Reader
 	Out     io.Writer
 	Err     io.Writer
@@ -239,7 +241,7 @@ func cmdWatch(env *Env, args []string) int {
 	}
 	fmt.Fprintln(env.Out, "watching provenance.created (Ctrl-C to stop)")
 	n := 0
-	err := be.Watch(ctx, func(e ProvEvent) {
+	err := be.Watch(ctx, func(e invoke.ProvEvent) {
 		fmt.Fprintln(env.Out, FormatProv(e))
 		if n++; *count > 0 && n >= *count {
 			cancel()
@@ -252,7 +254,7 @@ func cmdWatch(env *Env, args []string) int {
 }
 
 // FormatProv renders one provenance event on a single line.
-func FormatProv(e ProvEvent) string {
+func FormatProv(e invoke.ProvEvent) string {
 	t := e.Time
 	if p, err := time.Parse(time.RFC3339Nano, t); err == nil {
 		t = p.Local().Format("15:04:05")

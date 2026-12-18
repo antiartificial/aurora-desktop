@@ -1,6 +1,7 @@
 package invoke
 
 import (
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -35,7 +36,7 @@ func TestAmbientGrantInsideDeclaredCapability(t *testing.T) {
 	in := putPNG(t, pics, "in.png")
 	sub := filepath.Join(pics, "sub")
 	os.MkdirAll(sub, 0o755)
-	res, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(sub, "o.png")})
+	res, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(sub, "o.png")})
 	if e != nil {
 		t.Fatal(e, e.Detail)
 	}
@@ -53,7 +54,7 @@ func TestGestureGrantOutsideDeclaredCapability(t *testing.T) {
 	homeWith(t, inv)
 	dir := t.TempDir() // not under the fake home
 	in := putPNG(t, dir, "in.png")
-	res, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "o.png")})
+	res, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "o.png")})
 	if e != nil {
 		t.Fatal(e, e.Detail)
 	}
@@ -93,7 +94,7 @@ func TestNoGestureGrantsRefusesThenAllows(t *testing.T) {
 	homeWith(t, inv)
 	dir := t.TempDir()
 	in := putPNG(t, dir, "in.png")
-	req := Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "o.png")}
+	req := contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "o.png")}
 
 	inv.NoGestureGrants = true
 	res, e := inv.Invoke(t.Context(), req)
@@ -119,7 +120,7 @@ func TestNoGestureGrantsAllowsDeclaredPaths(t *testing.T) {
 	_, pics := homeWith(t, inv)
 	inv.NoGestureGrants = true
 	in := putPNG(t, pics, "in.png")
-	if _, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(pics, "o.png")}); e != nil {
+	if _, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(pics, "o.png")}); e != nil {
 		t.Fatal(e, e.Detail)
 	}
 }
@@ -128,7 +129,7 @@ func TestReadVerbNeverGetsRWGrant(t *testing.T) {
 	inv, fk, dir, _, _ := setup(t)
 	fk.OnRun = func([]string, []byte) domain.Result { return domain.Result{} }
 	in := putPNG(t, dir, "in.png")
-	res, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "size@v1", Input: in})
+	res, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "size@v1", Input: in})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -136,7 +137,7 @@ func TestReadVerbNeverGetsRWGrant(t *testing.T) {
 		t.Fatalf("grants %+v", res.Grants)
 	}
 	// Asking for an output is refused before any grant exists.
-	_, e = inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "size@v1", Input: in, Output: filepath.Join(dir, "x.png")})
+	_, e = inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "size@v1", Input: in, Output: filepath.Join(dir, "x.png")})
 	if e == nil || e.Code != "bad_request" {
 		t.Fatalf("read verb with output: %+v", e)
 	}
@@ -155,7 +156,7 @@ func TestDestructiveGestureWithoutApproverIsRefused(t *testing.T) {
 	homeWith(t, inv)
 	in := putPNG(t, dir, "in.png")
 	out := filepath.Join(dir, "o.png")
-	_, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "delete@v1", Input: in, Output: out})
+	_, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "delete@v1", Input: in, Output: out})
 	if e == nil || e.Code != "approval_unavailable" {
 		t.Fatalf("want approval_unavailable, got %+v", e)
 	}
@@ -170,7 +171,7 @@ func TestProvenanceXattrRecordCarriesGrants(t *testing.T) {
 	var written prov.Record
 	inv.SetProvenance = func(_ string, r prov.Record) error { written = r; return nil }
 	in := putPNG(t, dir, "in.png")
-	if _, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "o.png")}); e != nil {
+	if _, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "o.png")}); e != nil {
 		t.Fatal(e)
 	}
 	if len(written.Grants) != 2 || written.Grants[0].Source != "gesture" || written.Grants[1].Mode != "rw" {

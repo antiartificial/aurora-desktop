@@ -34,10 +34,23 @@ const (
 // ApprovalRequest is the approval.requested payload: everything a prompt
 // needs to show what is about to happen, exactly as the controller will run it.
 type ApprovalRequest struct {
-	RequestID  string `json:"request_id"`
-	App        string `json:"app"`
-	Domain     string `json:"domain,omitempty"` // bus identity of the app's domain, if the adapter reported one
-	DomainName string `json:"domain_name"`
+	// Purpose selects a first-class trusted prompt. Empty is the ordinary verb approval.
+	Purpose string `json:"purpose,omitempty"`
+	// ManifestDigest is the exact candidate SHA-256 shown in the signed trusted review only.
+	ManifestDigest string `json:"-"`
+	// Changes and ManifestDigest are populated only for trusted catalog reviews and are included
+	// in the exact request bytes signed by the compositor.
+	Changes      []string `json:"changes,omitempty"`
+	ChangeLabels []string `json:"change_labels,omitempty"`
+	ChangePage   int      `json:"change_page,omitempty"`
+	ChangePages  int      `json:"change_pages,omitempty"`
+	RequestID    string   `json:"request_id"`
+	// GatewayCallID links this prompt to one agent gateway invocation. It is
+	// correlation metadata only; the controller never uses it for authorization.
+	GatewayCallID string `json:"gateway_call_id,omitempty"`
+	App           string `json:"app"`
+	Domain        string `json:"domain,omitempty"` // bus identity of the app's domain, if the adapter reported one
+	DomainName    string `json:"domain_name"`
 	// DomainAttested is true only when Domain was read from an
 	// approval.preflight event busd stamped from inside the domain (bus route;
 	// the compositor route does that check itself). Otherwise Domain is the
@@ -146,13 +159,41 @@ func needsApproval(effect manifest.Effect, grants []prov.Grant) bool {
 // external/destructive. Otherwise it records the route: ambient when no
 // approval was needed, else it blocks until allow, deny, timeout, or ctx end.
 // Nothing has been granted, created or spent when it returns an error.
-func (iv *Invoker) approve(ctx context.Context, app *apps.App, verb manifest.Verb, name string, argsJSON json.RawMessage, grants []prov.Grant) (*prov.Approval, *Error) {
-	return iv.approveIn(ctx, app, DomainName(app.ID()), verb, name, argsJSON, grants)
+func (iv *Invoker) approve(ctx context.Context, app *apps.App, verb manifest.Verb, name string, argsJSON json.RawMessage, grants []prov.Grant, gatewayCallID string) (*prov.Approval, *Error) {
+	return iv.approveIn(ctx, app, DomainName(app.ID()), verb, name, argsJSON, grants, gatewayCallID)
+}
+
+// ApproveSurfaceAction asks the trusted approval path before an agent dispatches
+// a mutating action to a launched window. Surface actions do not have manifest
+// verbs, so represent the selected target as a gesture grant solely for the
+// prompt; this grants no additional sandbox access.
+func (iv *Invoker) ApproveSurfaceAction(ctx context.Context, appID, domain, action, target, gatewayCallID string) *Error {
+	if gatewayCallID != "" && !gatewayCallIDPattern.MatchString(gatewayCallID) {
+		return fail("bad_request", "surface action has an invalid gateway call id", "")
+	}
+	if iv.Reg == nil {
+		return fail("no_such_app", "cannot approve an action for %s without a registry", "", appID)
+	}
+	app, ok := iv.Reg.App(appID)
+	if !ok {
+		return fail("no_such_app", "cannot approve an action for missing app %s", "", appID)
+	}
+	owner, running := iv.LaunchOwner(domain)
+	if !running || owner != appID {
+		return fail("not_permitted", "cannot approve an action for a window not owned by %s", "", appID)
+	}
+	if target == "" {
+		target = "the current selection"
+	}
+	g := prov.Grant{Path: "action " + action + " on " + target, Mode: "confirm", Source: prov.SourceGesture}
+	v := manifest.Verb{Effect: manifest.EffectDestructive}
+	_, e := iv.approveIn(ctx, app, domain, v, action, json.RawMessage(`{}`), []prov.Grant{g}, gatewayCallID)
+	return e
 }
 
 // approveIn is approve for the domain dname, which is not always the app's verb domain: a window runs in
 // its own (LaunchDomainName) and a prompt about it must name, and be pre-flighted from, that one.
-func (iv *Invoker) approveIn(ctx context.Context, app *apps.App, dname string, verb manifest.Verb, name string, argsJSON json.RawMessage, grants []prov.Grant) (*prov.Approval, *Error) {
+func (iv *Invoker) approveIn(ctx context.Context, app *apps.App, dname string, verb manifest.Verb, name string, argsJSON json.RawMessage, grants []prov.Grant, gatewayCallID string) (*prov.Approval, *Error) {
 	if verb.Effect != manifest.EffectExternal && verb.Effect != manifest.EffectDestructive {
 		return nil, nil
 	}
@@ -164,7 +205,7 @@ func (iv *Invoker) approveIn(ctx context.Context, app *apps.App, dname string, v
 	if ap == nil {
 		return nil, fail("approval_unavailable", "%s is %s and needs approval, but this controller has no approval channel", "refusing to run unapproved; nothing was run", name, verb.Effect)
 	}
-	req := ApprovalRequest{App: app.ID(), DomainName: dname, Verb: name, Effect: verb.Effect, Grants: grants, Args: argsJSON}
+	req := ApprovalRequest{App: app.ID(), DomainName: dname, Verb: name, Effect: verb.Effect, Grants: grants, Args: argsJSON, GatewayCallID: gatewayCallID}
 	if ap.Preflight != nil && !ap.AutoApprove && iv.Runner.Available() == nil {
 		// The helper runs in the domain, so the domain must exist (and be
 		// registered with busd, below) before the prompt rather than at execute.

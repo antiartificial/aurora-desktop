@@ -2,6 +2,7 @@ package invoke
 
 import (
 	"errors"
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"os"
 	"path/filepath"
 	"sync"
@@ -38,7 +39,7 @@ func invokeDemo(t *testing.T, iv *Invoker, dir string) (*Result, *Error) {
 	t.Helper()
 	in := filepath.Join(dir, "in.png")
 	os.WriteFile(in, png, 0o644)
-	return iv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "out.png")})
+	return iv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "out.png")})
 }
 
 func TestRegistersDomainWithAdapterIdentityAndSocket(t *testing.T) {

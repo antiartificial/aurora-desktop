@@ -2,6 +2,7 @@ package invoke
 
 import (
 	"fmt"
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,7 +110,7 @@ func TestClassifiedPathIsTheGrantedPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	// both input and output are named through a symlinked directory
-	res, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: link + "/in.png", Output: link + "/out.png"})
+	res, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: link + "/in.png", Output: link + "/out.png"})
 	if e != nil {
 		t.Fatal(e, e.Detail)
 	}
@@ -140,7 +141,7 @@ func TestOutputFilePreparedAndSymlinkRefused(t *testing.T) {
 	os.WriteFile(victim, []byte("keep"), 0o644)
 	out := filepath.Join(dir, "out.png")
 	os.Symlink(victim, out)
-	_, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out})
+	_, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out})
 	if e == nil || e.Code != "bad_output" {
 		t.Fatalf("symlinked output accepted: %+v", e)
 	}
@@ -150,7 +151,7 @@ func TestOutputFilePreparedAndSymlinkRefused(t *testing.T) {
 	// a failed invoke removes an output file it created, but keeps a pre-existing one
 	fk.OnRun = func([]string, []byte) domain.Result { return domain.Result{Exit: 1} }
 	fresh := filepath.Join(dir, "fresh.png")
-	if _, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: fresh}); e == nil {
+	if _, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: fresh}); e == nil {
 		t.Fatal("want failure")
 	}
 	if _, err := os.Stat(fresh); err == nil {
@@ -158,7 +159,7 @@ func TestOutputFilePreparedAndSymlinkRefused(t *testing.T) {
 	}
 	old := filepath.Join(dir, "old.png")
 	os.WriteFile(old, []byte("old"), 0o644)
-	inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: old})
+	inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: old})
 	if _, err := os.Stat(old); err != nil {
 		t.Fatal("pre-existing output removed")
 	}

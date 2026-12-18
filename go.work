@@ -6,6 +6,7 @@ use (
 	./apps/lumen
 	./apps/magick
 	./bus
+	./contracts/invoke
 	./contracts/manifest
 	./contracts/object
 	./contracts/plumb

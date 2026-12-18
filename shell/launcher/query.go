@@ -41,6 +41,7 @@ import (
 
 	"github.com/antiartificial/aurora/bus/client"
 	"github.com/antiartificial/aurora/bus/proto"
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 const (
@@ -55,7 +56,7 @@ var queryNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 const queryCaveats = `  Only files whose provenance.created event indexd saw are here. Files made outside Aurora, before indexd first ran, or while it was down are
   invisible; deletions and renames are not tracked (the present/MISSING mark is an lstat taken when the answer was made).
-  Type comes from the file extension (indexd never opens files). App, verb, inputs and domain are the controller's published text, not verified here.`
+  Type comes from the file extension (indexd never opens files). invoke.App, verb, inputs and domain are the controller's published text, not verified here.`
 
 // QueryViewer is indexd's statement of whose view a reply is.
 type QueryViewer struct {
@@ -188,7 +189,7 @@ func (b *busBackend) callIndexFrom(ctx context.Context, timeout time.Duration, v
 			return "", fmt.Errorf("%s: %s: %s", verb, re.Code, re.Message)
 		}
 		if errors.Is(err, client.ErrClosed) {
-			return "", fmt.Errorf("%w (connection closed)", ErrBusDown)
+			return "", fmt.Errorf("%w (connection closed)", invoke.ErrBusDown)
 		}
 		return "", fmt.Errorf("%s: %w", verb, err)
 	}

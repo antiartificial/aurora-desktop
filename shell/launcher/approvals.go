@@ -10,12 +10,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 // ApprovalRequest is an approval.requested payload from the controller: the
 // real verb, grants and arguments of an invoke that is blocked waiting.
 type ApprovalRequest struct {
-	RequestID      string `json:"request_id"`
+	RequestID string `json:"request_id"`
+	// GatewayCallID correlates the controller prompt with one agent call.
+	GatewayCallID  string `json:"gateway_call_id,omitempty"`
 	App            string `json:"app"`
 	Domain         string `json:"domain"`
 	DomainName     string `json:"domain_name"`
@@ -198,7 +202,7 @@ func OpenTTY() (io.ReadWriter, error) {
 // startResponder subscribes and answers requests in the background until the
 // returned stop is called. It subscribes before returning, so a request
 // published right after cannot be missed.
-func startResponder(ctx context.Context, env *Env, be Backend, yes bool) (stop func(), err error) {
+func startResponder(ctx context.Context, env *Env, be invoke.Backend, yes bool) (stop func(), err error) {
 	ap, ok := be.(Approver)
 	if !ok {
 		return func() {}, fmt.Errorf("this backend cannot answer approvals")

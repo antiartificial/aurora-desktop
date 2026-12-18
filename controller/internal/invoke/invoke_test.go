@@ -2,6 +2,7 @@ package invoke
 
 import (
 	"encoding/json"
+	contract "github.com/antiartificial/aurora/contracts/invoke"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -55,7 +56,7 @@ func TestGrantRevokeSequence(t *testing.T) {
 	in := filepath.Join(dir, "in.png")
 	os.WriteFile(in, png, 0o644)
 	out := filepath.Join(dir, "out.png")
-	res, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out})
+	res, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out})
 	if e != nil {
 		t.Fatal(e, e.Detail)
 	}
@@ -89,7 +90,7 @@ func TestRevokeOnFailure(t *testing.T) {
 	fk.OnRun = func([]string, []byte) domain.Result { return domain.Result{Exit: 3, Stderr: []byte("boom")} }
 	in := filepath.Join(dir, "in.png")
 	os.WriteFile(in, png, 0o644)
-	_, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "o.png")})
+	_, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "o.png")})
 	if e == nil || e.Code != "app_failed" || e.Detail != "boom" {
 		t.Fatalf("err %+v", e)
 	}
@@ -106,7 +107,7 @@ func TestReadVerbGrantsInputOnly(t *testing.T) {
 	fk.OnRun = func([]string, []byte) domain.Result { return domain.Result{Stdout: []byte(`{"bytes":15}`)} }
 	in := filepath.Join(dir, "in.png")
 	os.WriteFile(in, png, 0o644)
-	res, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "size@v1", Input: in})
+	res, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "size@v1", Input: in})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -129,20 +130,20 @@ func TestCleanErrors(t *testing.T) {
 	out := filepath.Join(dir, "o.png")
 	cases := []struct {
 		name string
-		req  Request
+		req  contract.Request
 		code string
 	}{
-		{"missing app", Request{App: "no.such", Verb: "copy@v1", Input: in, Output: out}, "no_such_app"},
-		{"missing verb", Request{App: "org.aurora.demo", Verb: "nope@v1", Input: in, Output: out}, "no_such_verb"},
-		{"relative input", Request{App: "org.aurora.demo", Verb: "copy@v1", Input: "in.png", Output: out}, "bad_request"},
-		{"missing input", Request{App: "org.aurora.demo", Verb: "copy@v1", Input: dir + "/gone.png", Output: out}, "bad_input"},
-		{"no output", Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in}, "bad_request"},
-		{"wrong type", Request{App: "org.aurora.demo", Verb: "copy@v1", Input: txt, Output: out}, "unsupported_type"},
-		{"unknown arg", Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out,
+		{"missing app", contract.Request{App: "no.such", Verb: "copy@v1", Input: in, Output: out}, "no_such_app"},
+		{"missing verb", contract.Request{App: "org.aurora.demo", Verb: "nope@v1", Input: in, Output: out}, "no_such_verb"},
+		{"relative input", contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: "in.png", Output: out}, "bad_request"},
+		{"missing input", contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: dir + "/gone.png", Output: out}, "bad_input"},
+		{"no output", contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in}, "bad_request"},
+		{"wrong type", contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: txt, Output: out}, "unsupported_type"},
+		{"unknown arg", contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out,
 			Args: map[string]json.RawMessage{"zzz": json.RawMessage("1")}}, "bad_args"},
-		{"wrong arg type", Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out,
+		{"wrong arg type", contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out,
 			Args: map[string]json.RawMessage{"tag": json.RawMessage("1")}}, "bad_args"},
-		{"output==input", Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: in}, "bad_request"},
+		{"output==input", contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: in}, "bad_request"},
 	}
 	for _, c := range cases {
 		res, e := inv.Invoke(t.Context(), c.req)
@@ -163,7 +164,7 @@ func TestFallbackIsLoudAndUnisolated(t *testing.T) {
 	in := filepath.Join(dir, "in.png")
 	os.WriteFile(in, png, 0o644)
 	out := filepath.Join(dir, "o.png")
-	res, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out})
+	res, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out})
 	if e != nil {
 		t.Fatal(e, e.Detail)
 	}
@@ -177,7 +178,7 @@ func TestFallbackIsLoudAndUnisolated(t *testing.T) {
 		t.Fatal("direct run wrote nothing")
 	}
 	inv.RequireIsolation = true
-	if _, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out}); e == nil || e.Code != "isolation_unavailable" {
+	if _, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: out}); e == nil || e.Code != "isolation_unavailable" {
 		t.Fatalf("RequireIsolation: %+v", e)
 	}
 }
@@ -200,7 +201,7 @@ func TestReportedLandsInProvenance(t *testing.T) {
 	}
 	in := filepath.Join(dir, "in.png")
 	os.WriteFile(in, png, 0o644)
-	res, e := inv.Invoke(t.Context(), Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "out.png")})
+	res, e := inv.Invoke(t.Context(), contract.Request{App: "org.aurora.demo", Verb: "copy@v1", Input: in, Output: filepath.Join(dir, "out.png")})
 	if e != nil {
 		t.Fatal(e)
 	}

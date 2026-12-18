@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"github.com/antiartificial/aurora/contracts/invoke"
 )
 
 // PickRequest asks the powerbox for one grant. The launcher fixes everything
@@ -75,7 +77,7 @@ func findPowerbox() (string, error) {
 // pickOpen is `aurora open --pick`: the user picks the input in the powerbox
 // instead of naming it on the command line, and for a verb that writes, picks
 // where the output goes. The tickets ride along on the invoke request.
-func pickOpen(ctx context.Context, env *Env, be Backend, verbName, app, output string, supplied map[string]string) int {
+func pickOpen(ctx context.Context, env *Env, be invoke.Backend, verbName, app, output string, supplied map[string]string) int {
 	pick := env.Pick
 	if pick == nil {
 		pick = ExecPicker
@@ -84,7 +86,7 @@ func pickOpen(ctx context.Context, env *Env, be Backend, verbName, app, output s
 	if err != nil {
 		return fail(env, err)
 	}
-	var chosen Verb
+	var chosen invoke.Verb
 	if verbName != "" {
 		chosen, err = ResolveVerb(verbs, verbName, app)
 	} else if len(verbs) == 0 {
@@ -105,7 +107,7 @@ func pickOpen(ctx context.Context, env *Env, be Backend, verbName, app, output s
 		return fail(env, err)
 	}
 	fmt.Fprintf(env.Out, "%s  (%s)\n", in.Path, mime)
-	if len(FilterByMIME([]Verb{chosen}, mime)) == 0 {
+	if len(FilterByMIME([]invoke.Verb{chosen}, mime)) == 0 {
 		fmt.Fprintf(env.Err, "aurora: %s does not accept %s\n", chosen.Name, mime)
 		return 1
 	}

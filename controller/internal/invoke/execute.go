@@ -14,9 +14,9 @@ import (
 // Inside the domain the grants are exactly the planned ones (input ro, the
 // output file rw, see planGrants), revoked afterwards. Without domain tooling it runs the app
 // directly on the host, says so loudly, and reports isolated=false.
-func (iv *Invoker) execute(ctx context.Context, app *apps.App, exe string, argv []string, stdin []byte, grants []prov.Grant, ident *domIdent) (domain.Result, bool, *Error) {
+func (iv *Invoker) execute(ctx context.Context, app *apps.App, exe string, argv []string, stdin []byte, grants []prov.Grant, ident *domIdent, requireIsolation bool) (domain.Result, bool, *Error) {
 	if err := iv.Runner.Available(); err != nil {
-		if iv.RequireIsolation {
+		if requireIsolation {
 			return domain.Result{}, false, fail("isolation_unavailable", "domain tooling unavailable and isolation is required", err.Error())
 		}
 		iv.logf("WARNING: running %s UNISOLATED on the host (no domain): %v", app.ID(), err)
