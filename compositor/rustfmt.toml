@@ -1,0 +1,26 @@
+# Aurora's compositor is hand-formatted, not rustfmt-formatted. This file does
+# not make `cargo fmt` a no-op -- nothing can, short of reformatting the crate
+# once on purpose. What it does is bound the damage when someone runs it by
+# accident, which has already happened once: a `cargo fmt` meant for four files
+# rewrote 98, mixing formatting noise into other people's uncommitted work.
+#
+# The values are measured, not chosen. Against the 67 files and 22,591 lines of
+# compositor/src at the time of writing:
+#
+#   rustfmt defaults            1712 changed lines  (7.6%)
+#   max_width=100 + Max          875                (3.9%)
+#   max_width=120 + Max          620                (2.7%)
+#   max_width=140 + Max          351                (1.6%)   <- this file
+#
+# max_width tracks how the crate is actually written: the 99th percentile line
+# is 144 columns, the 95th is 105. Going wider than ~140 would start UNWRAPPING
+# lines the author broke deliberately, which is damage in the other direction.
+#
+# use_small_heuristics = "Max" is the big one: the defaults break a function
+# call at 60 columns, and almost nothing here is written that narrow.
+#
+# Re-measure before changing these. The probe is six lines of shell: format the
+# HEAD version of every file with a candidate config and count changed lines.
+max_width = 140
+use_small_heuristics = "Max"
+style_edition = "2024"
