@@ -173,6 +173,20 @@ BMessage to JSON: int8/16/32/64 to integer, float/double to number, bool, string
 
 Not done: latency is unmeasured; concurrent callers are serialised (a slow handler blocks every bus caller; by design, not measured); segments and caps are not carried; the bridge was exercised with our `BLooper`, not Haiku's own.
 
+## Getting the Haiku source
+
+The Haiku source is referenced in place, read-only, and never copied (decisions 0004 and 0008). Which source is `kits/haiku-src.lock`: it names the repo, the branch, the commit, and the subtrees that are compiled. The checkout belongs at `kits/upstream`, as a pinned git submodule, the same arrangement as `ginux/upstream`:
+
+```
+git clone https://github.com/antiartificial/aurora-desktop.git
+cd aurora-desktop
+git submodule update --init kits/upstream
+```
+
+That is the default `HAIKU_SRC`, resolved relative to the source tree, so a fresh clone needs no local configuration. To build against a working copy somewhere else instead, pass `-DHAIKU_SRC=/path/to/Vitruvian` or set `HAIKU_SRC` in the environment; the build then warns if that checkout is not the pinned commit, or if the subtrees it compiles have uncommitted changes. It warns rather than fails on purpose -- see the reasoning in `haiku-src.lock`.
+
+**`kits/upstream` does not exist yet.** The pinned commit `3145eee8` has never been pushed to `github.com/antiartificial/Vitruvian`: the remote has no `test/gbm-with-fixes` branch and does not have the object, so no submodule can be pinned to it. Until that branch is pushed, `haiku-compat/` and the real-kit targets need `-DHAIKU_SRC=` or `$HAIKU_SRC` pointing at a local checkout.
+
 ## Real Haiku kit code in the running stack (`haiku-compat/`)
 
 `build/haiku-compat/haiku_ledger_real` is the ledger bus service on Haiku's OWN `BMessage`, `BHandler`, `BLooper` and `BMessenger` (Vitruvian `src/kits/app/*.cpp`, MIT, compiled in place and never copied). It uses no `BApplication`: a `BLooper` plus a `BHandler` and the bridge. Same handler source as `haiku_ledger` (`demo/ledger_handler.h`), same bridge source (`src/bus/`, compiled twice, once per kit). `demo/bus_demo_real.sh` drives it with the Go `bus` CLI (ctest `bus_demo_real`).

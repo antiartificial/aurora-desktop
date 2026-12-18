@@ -3,12 +3,16 @@
 # never copied. See README.md. Usage: cmake -S . -B build -G Ninja && cmake --build build && build/test_flat
 cmake_minimum_required(VERSION 3.20)
 project(haiku_compat C CXX)
-# An absolute default, overridable with -DHAIKU_SRC=... or the HAIKU_SRC environment variable, so
-# a checkout somewhere else can build at all. The default is one machine's path and always was.
+# The default is the pinned submodule at kits/upstream, resolved from this file's own location, so
+# a fresh clone plus `git submodule update --init kits/upstream` builds with no local configuration
+# and no machine-specific path. Still overridable with -DHAIKU_SRC=... or the HAIKU_SRC environment
+# variable: both trees are developed side by side, and pointing the build at a live working copy
+# somewhere else has to keep working.
 if(NOT HAIKU_SRC AND DEFINED ENV{HAIKU_SRC})
 	set(HAIKU_SRC "$ENV{HAIKU_SRC}")
 endif()
-set(HAIKU_SRC "/home/arti/projects/Vitruvian" CACHE PATH "Vitruvian/Haiku checkout (read-only)")
+cmake_path(SET AURORA_HAIKU_SRC_DEFAULT NORMALIZE "${CMAKE_CURRENT_LIST_DIR}/../upstream")
+set(HAIKU_SRC "${AURORA_HAIKU_SRC_DEFAULT}" CACHE PATH "Vitruvian/Haiku checkout (read-only)")
 include(${CMAKE_CURRENT_LIST_DIR}/CheckHaikuSrc.cmake)
 aurora_check_haiku_src("${HAIKU_SRC}" "${CMAKE_CURRENT_LIST_DIR}/../haiku-src.lock")
 set(K ${HAIKU_SRC}/src/kits)

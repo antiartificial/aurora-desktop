@@ -16,10 +16,27 @@
 # Haiku code, and a changed Interface Kit is exactly the kind of change their pixel assertions
 # are there to catch.
 
+# Where the checkout belongs in this tree: the git submodule that makes the dependency
+# reproducible, mirroring ginux/upstream. Once that submodule exists, the superproject's gitlink
+# for this path IS the pin -- a commit recorded by git, in the superproject's own history -- and
+# `COMMIT=` below is the same fact written a second time, in a file nothing enforces. The gitlink
+# wins: the check reads it when it is there, falls back to `COMMIT=` when it is not, and warns
+# naming which of the two is stale if both exist and disagree. Delete `COMMIT=` when the submodule
+# lands; the lines that git cannot state (which repo, which branch, which subtrees are compiled,
+# and why this check only warns) stay here, because that is what this file is for.
+SUBMODULE=kits/upstream
+
 REPO=github.com/antiartificial/Vitruvian
 BRANCH=test/gbm-with-fixes
 COMMIT=3145eee8bb77113d6506d487eadd8ad5be2bfedf
 DATE=2026-04-04
+
+# NOT YET A SUBMODULE. `kits/upstream` does not exist: commit 3145eee8 has never been pushed to
+# github.com/antiartificial/Vitruvian (verified 2026-12-18 -- the remote has no
+# `test/gbm-with-fixes` branch, and fetching the bare SHA answers "not our ref"; neither does
+# VitruvianOS/Vitruvian upstream). The commit lives only in the author's local clone, on a local
+# branch. A submodule cannot be pinned to a commit no one can fetch, so adding it is blocked on
+# pushing that branch. Until then, build this with -DHAIKU_SRC=/path/to/Vitruvian or $HAIKU_SRC.
 
 # What is compiled from it. The dirty-tree check covers exactly these paths, and nothing else:
 # the checkout normally carries CMake build output at its top level, and warning about that
