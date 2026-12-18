@@ -117,11 +117,18 @@ func TestContractReadsEveryFieldItClaims(t *testing.T) {
 	}
 }
 
-// TestEffectVocabularyIsOneVocabulary checks the three Go spellings of the
-// verb effect class agree: the manifest's typed one (where an app's author
-// writes it), the wire contract's (what the registry answers) and the
-// controller's own comparisons. contracts/invoke carries the matching check
-// for the compositor's Rust copy.
+// TestEffectVocabularyIsOneVocabulary checks the Go spellings of the verb
+// effect class agree. The first half is now a compile-time identity --
+// manifest.Effect is an ALIAS of invoke.Effect and the constants are
+// re-exports -- so it stands as a tripwire: it stops compiling, rather than
+// failing, if someone re-forks the vocabulary into two defined types.
+//
+// The second half is the part that can still break. Nothing makes the
+// controller's idea of which classes need approval match the contract's
+// Gated; they are separate code, and an agent and a person seeing different
+// verbs as risky is the bug this catches.
+//
+// contracts/invoke carries the matching check for the compositor's Rust copy.
 func TestEffectVocabularyIsOneVocabulary(t *testing.T) {
 	for _, c := range []struct {
 		m manifest.Effect

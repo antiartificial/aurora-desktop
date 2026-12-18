@@ -189,7 +189,7 @@ func TestReadsAreReadAndWritesAreWrite(t *testing.T) {
 	// separates a volume change from a delete.
 	writes := map[string]bool{"system.audio.set@v1": true, "system.audio.mute@v1": true}
 	for _, v := range systemVerbs {
-		want := manifest.EffectRead
+		var want manifest.Effect = manifest.EffectRead
 		if writes[v.Name] {
 			want = manifest.EffectWrite
 		}

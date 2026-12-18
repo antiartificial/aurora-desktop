@@ -28,11 +28,11 @@
 // surface counterpart. Merging the two sets would disarm the surface
 // validator. Do not.
 //
-// contracts/manifest declares the same four verb classes as a typed
-// manifest.Effect, because that is where an app's author writes them down.
-// These constants are the untyped wire spelling of the same vocabulary;
-// controller/internal/invoke carries a test that the two agree exactly.
-// compositor/src/trusted/socket.rs carries the Rust spelling.
+// Effect, below, is the one declaration of the four verb classes.
+// contracts/manifest aliases it, so the manifest's typed spelling and this
+// one are the same symbol rather than two that have to be kept in step.
+// compositor/src/trusted/socket.rs carries the Rust spelling, guarded by
+// TestRustMirrorAgrees.
 package invoke
 
 import (
@@ -42,9 +42,20 @@ import (
 	"fmt"
 )
 
+// Effect is a verb's effect class. It is declared here, not in
+// contracts/manifest, because the registry answers with it and both the CLI
+// and the agent gateway compare against it; the manifest is where an app's
+// author WRITES one, which is a narrower job than owning the type.
+type Effect string
+
 // Effect classes. Destructive and external are the ones that need approval
 // when they run on a grant their manifest did not declare: the controller
 // blocks them until someone answers.
+//
+// These are deliberately UNTYPED constants. The wire structs carry effect as
+// a plain string (it arrives as JSON), while manifests carry it as an Effect,
+// and an untyped constant is usable as either without a conversion at every
+// comparison.
 const (
 	EffectRead        = "read"
 	EffectWrite       = "write"

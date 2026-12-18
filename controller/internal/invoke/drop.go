@@ -256,7 +256,11 @@ func (iv *Invoker) Drop(ctx context.Context, req DropRequest) (*DropResult, *Err
 	}
 
 	// Approval (0020 step 6): a directory or read-write only. The grants shown are exactly what will be mounted.
-	needs, effect := false, manifest.EffectExternal
+	// effect is spelled with its type because the class constants are untyped
+	// (they serve both the typed manifest field and the plain string the wire
+	// carries), so := would infer string and manifest.Verb wants an Effect.
+	needs := false
+	var effect manifest.Effect = manifest.EffectExternal
 	var grants []prov.Grant
 	for _, it := range items {
 		grants = append(grants, prov.Grant{Path: it.path, Mode: req.Mode, Source: prov.SourcePowerbox})
