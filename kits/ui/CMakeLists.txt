@@ -21,6 +21,11 @@ add_library(aurora_ui_tk STATIC ui.cpp surface.cpp ${AURORA_UI_COMPONENT_SOURCES
 target_include_directories(aurora_ui_tk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(aurora_ui_tk PUBLIC aurora_ui)
 
+# Optional isolated thumbnail provider. Kept separate so the base UI toolkit remains bus-free.
+add_library(aurora_ui_preview_bus STATIC preview_provider_bus.cpp ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
+target_include_directories(aurora_ui_preview_bus PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ../include/bus ../include)
+target_link_libraries(aurora_ui_preview_bus PUBLIC aurora_ui_tk)
+
 # 8.7's check as a command: dump the component tree's roles, and fail if a root only says "control".
 add_executable(aurora-uitree tools/uitree.cpp)
 target_link_libraries(aurora-uitree PRIVATE aurora_ui_tk)
@@ -158,7 +163,7 @@ target_link_libraries(test_vstates PRIVATE aurora_ui_tk)
 add_test(NAME vstates COMMAND test_vstates)
 
 # 8.7: one test per component, wired in one place so the parallel passes never edited this file.
-foreach(component IN ITEMS splitbutton sidebar toolbar info_bar expander number_box
+foreach(component IN ITEMS splitbutton sidebar toolbar info_bar expander number_box slider
                           content_dialog teaching_tip)
     add_executable(test_${component} tests/test_${component}.cpp)
     target_link_libraries(test_${component} PRIVATE aurora_ui_tk)
@@ -197,7 +202,17 @@ add_executable(test_atlas_frame tests/test_atlas_frame.cpp)
 target_include_directories(test_atlas_frame PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_atlas_frame PRIVATE aurora_ui_tk)
 add_test(NAME atlas_frame COMMAND test_atlas_frame)
+
+# Per-folder Atlas persistence merges concurrent window edits without losing newer folder records.
+add_executable(test_folder_state tests/test_folder_state.cpp ../src/bus/Json.cpp)
+target_include_directories(test_folder_state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ../include/bus)
+add_test(NAME folder_state COMMAND test_folder_state)
 set_tests_properties(atlas_frame PROPERTIES TIMEOUT 60)
+
+# Atlas prepares user Trash directories without following symlinks.
+add_executable(test_trash_dirs tests/test_trash_dirs.cpp)
+target_include_directories(test_trash_dirs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME trash_dirs COMMAND test_trash_dirs)
 
 # Media preview is provided by an isolated service; the toolkit owns only the async contract and
 # generation filtering, so it cannot accidentally grow an in-process decoder.
@@ -205,12 +220,32 @@ add_executable(test_preview_provider tests/test_preview_provider.cpp)
 target_link_libraries(test_preview_provider PRIVATE aurora_ui_tk)
 add_test(NAME preview_provider COMMAND test_preview_provider)
 
+# What another app's manifest may declare as an Atlas list column. The clamps and refusals are a
+# trust boundary, so they are checked against a hand-written registry reply rather than only
+# against a live registry; no bus client is linked, which is the point of parsing being pure.
+add_executable(test_atlas_columns tests/test_atlas_columns.cpp demo/atlas_columns.cpp ../src/bus/Json.cpp)
+target_include_directories(test_atlas_columns PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ../include/bus)
+add_test(NAME atlas_columns COMMAND test_atlas_columns)
+
+# Atlas's disk thumbnail cache is bounded, version-keyed and safe to reuse after process restart.
+add_executable(test_media_cache tests/test_media_cache.cpp)
+target_include_directories(test_media_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME media_cache COMMAND test_media_cache)
+
 # Atlas links the bus client so its context menu can ask registry.plumb@v1 what can be done with
 # a file. aurora_ui_tk itself does NOT: a toolkit that needs a message bus to draw a button would
 # be the wrong shape.
-add_executable(atlas demo/atlas.cpp ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
+add_executable(atlas demo/atlas.cpp demo/atlas_columns.cpp ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
 target_include_directories(atlas PRIVATE ../include/bus ../include)
-target_link_libraries(atlas PRIVATE aurora_ui_tk)
+target_link_libraries(atlas PRIVATE aurora_ui_tk aurora_ui_preview_bus)
+
+# A headless walkthrough build with an opt-in delay before registry image-action lookups. The
+# delay seam is compiled only into this review binary so the normal Atlas executable has no
+# test-only environment behavior.
+add_executable(atlas-review demo/atlas.cpp demo/atlas_columns.cpp ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
+target_compile_definitions(atlas-review PRIVATE AURORA_ATLAS_REVIEW=1)
+target_include_directories(atlas-review PRIVATE ../include/bus ../include)
+target_link_libraries(atlas-review PRIVATE aurora_ui_tk aurora_ui_preview_bus)
 
 # aurora-launcher: the app inventory (decision 0025), started by the compositor's System row and
 # Super+Space. Same shape as Atlas: an aurora::ui window + a BusClient request/reply.
