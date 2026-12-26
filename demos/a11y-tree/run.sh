@@ -135,7 +135,8 @@ check "a page of the tab view ('Buttons') is a group, structural" eq "$($TREE ro
 check "the menu bar is NOT called text although it drew only text and lines ($($TREE role "$W/t1.json" bar))" bash -c "[ \"\$($TREE role "$W/t1.json" bar)\" != text/inferred ]"
 check "a BBox that drew a frame and a title is 'unknown' ($($TREE role "$W/t1.json" stylebox)), not guessed" eq "$($TREE role "$W/t1.json" stylebox)" "unknown/none"
 check "a button is 'control', never 'button': the server cannot tell a BButton from a BCheckBox" bash -c "[ \"\$($TREE role "$W/t1.json" press)\" = control/inferred ] && [ \"\$($TREE role "$W/t1.json" bold)\" = control/inferred ]"
-check "enabled and focused are null, not guessed ($($TREE state "$W/t1.json" press))" eq "$($TREE state "$W/t1.json" press)" "0 0 1 null null"
+check "a button (BControl) reports truthful enabled=1 and focused=0 ($($TREE state "$W/t1.json" press))" eq "$($TREE state "$W/t1.json" press)" "0 0 1 1 0"
+check "a non-control BStringView keeps enabled=null and focused=0 ($($TREE state "$W/t1.json" presses))" eq "$($TREE state "$W/t1.json" presses)" "0 0 0 null 0"
 
 step "4. geometry: a node's frame is where the control is. Cross-check 1: the kit's own report (CTL lines, ConvertToScreen minus the window)"
 off=
@@ -186,6 +187,7 @@ tj t4
 inp=$($TREE token "$W/t4.json" _input_ name)
 txt=$(ui text kitchensink 0 "$inp" 2>&1)
 check "'aurora ui text' on the text field (token $inp) reads '$txt'" eq "$txt" "ab"
+check "clicking the text field makes '_input_' report focused=1 ($($TREE state "$W/t4.json" _input_))" eq "$($TREE state "$W/t4.json" _input_ | cut -d' ' -f5)" "1"
 check "and the label the app derived from it reads '$($TREE texts "$W/t4.json" hello)'" eq "$($TREE texts "$W/t4.json" hello)" "Hello, ab!"
 check "the field's whole subtree reads '$(ui text kitchensink 0 "$($TREE token "$W/t4.json" name)" --deep 2>&1)' in reading order" eq "$(ui text kitchensink 0 "$($TREE token "$W/t4.json" name)" --deep 2>&1)" "Name: ab"
 shot c4

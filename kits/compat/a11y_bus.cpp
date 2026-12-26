@@ -20,6 +20,7 @@
  * Everything fails closed: if the bus cannot be asked, the answer is no.
  */
 #include "a11y_bus.h"
+#include "a11y_client_state.h"
 #include "appserver/server.h"
 
 #include <BusClient.h>
@@ -156,8 +157,8 @@ Json NodeJson(const UiNode& n, bool withText)
 	st.set("effectively_hidden", Json::MakeBool(n.effectively_hidden));
 	st.set("clipped", Json::MakeBool(n.clipped));
 	st.set("navigable", Json::MakeBool(n.navigable));
-	st.set("enabled", Json());	// null: the server is never told
-	st.set("focused", Json());	// null: focus is client-side state, the server is never told
+	st.set("enabled", n.enabled.has_value() ? Json::MakeBool(*n.enabled) : Json());
+	st.set("focused", n.focused.has_value() ? Json::MakeBool(*n.focused) : Json());
 	o.set("state", st);
 	Json d = Json::MakeObject();
 	for (auto& kv : n.drew) d.set(kv.first, Json::MakeInt(kv.second));
@@ -271,6 +272,7 @@ void Handle(Service* s, const BusEnvelope& req)
 	viewer.set("identity", Json::MakeString(req.from)); viewer.set("kind", Json::MakeString(v.kind)); viewer.set("rule", Json::MakeString(v.rule));
 
 	std::vector<UiWindow> wins = ui_snapshot();
+	EnrichUiSnapshotFromClient(wins);
 	// A domain's own app only: windows of this process are all there is, but say so rather than rely on it.
 	const Json& p = req.payload;
 	Json out = Json::MakeObject();
@@ -378,5 +380,7 @@ void a11y_stop()
 }
 
 const char* a11y_identity() { return gSvc ? gSvc->self.c_str() : ""; }
+
+Json A11yNodeJson(const UiNode& n, bool withText) { return NodeJson(n, withText); }
 
 }	// namespace aurora

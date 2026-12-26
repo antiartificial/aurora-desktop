@@ -11,6 +11,7 @@
 #include <OS.h>
 #include <stdint.h>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,15 @@ struct Frame {
 };
 // Copy of the last finished frame of window `index` (creation order). False if there is none yet.
 bool last_frame(int index, Frame* out);
+struct PresentStats {
+	uint64_t presents = 0;
+	uint64_t full_presents = 0;
+	uint64_t partial_presents = 0;
+	bool last_was_full = false;
+	uint64_t last_present_ns = 0;	// duration of the last PresentWindow call
+	std::vector<int> last_rects;	// {x, y, w, h} quadruples in device pixels; empty when last_was_full
+};
+bool last_present_stats(int index, PresentStats* out);
 // Number of AS_* opcodes the server did not understand (and how many of those wanted a reply).
 int unhandled_opcodes(int* withReply);
 void inject_pointer(int window, float x, float y, int button);	// -1 move, 0 up, 1 down; window coords
@@ -61,6 +71,8 @@ struct UiNode {
 	bool hidden = false;		// hidden itself
 	bool effectively_hidden = false;	// hidden, or an ancestor is
 	bool navigable = false;		// B_NAVIGABLE: it takes keyboard focus
+	std::optional<bool> enabled;	// BControl::IsEnabled() from in-process client enrichment; nullopt if non-control or unavailable
+	std::optional<bool> focused;	// true iff this view is BWindow::CurrentFocus(); nullopt if window lock timed out
 	uint32_t flags = 0;
 	std::map<std::string, int> drew;	// how many drawing calls of each kind this view has made (the evidence for role)
 	std::vector<UiText> text;
@@ -68,6 +80,8 @@ struct UiNode {
 };
 struct UiWindow {
 	int index = 0;			// creation order, the same index last_frame() takes
+	port_id client_looper_port = -1;	// client BWindow's BLooper port
+	int32_t client_token = -1;		// client BWindow's BHandler token
 	std::string app;		// BApplication signature
 	std::string title, kind;	// kind: "window" | "modal" | "menu"
 	int width = 0, height = 0;	// content size in layout units

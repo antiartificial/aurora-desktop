@@ -38,6 +38,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <algorithm>
+#include <chrono>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -168,6 +169,9 @@ struct SWindow {
 	uint8 keyStates[16] = {0};	// bitmap of Haiku key codes held, as the "states" field of key messages
 	bool active = false;
 	std::map<int32, BRect> updRect;	// per view token: the window-coordinate rect (bounding box of the dirty region) being repainted
+	BRegion presentDirty;		// window coordinates damaged since the last PresentWindow
+	bool presentFull = true;	// true when the next PresentWindow must upload the full frame
+	PresentStats presentStats;
 	bool directDraw = false;	// pixels changed outside BeginUpdate/EndUpdate and not yet presented
 };
 
@@ -684,35 +688,111 @@ BPoint DrawText(SWindow* w, const DrawState& st, const char* s, int len, BPoint 
 
 // ------------------------------------------------------------------------------------------------ presenting
 
+void IncludePresentDirty(SWindow* w, BRect r)
+{
+	BRect all(0, 0, w->frame.IntegerWidth(), w->frame.IntegerHeight());
+	r = r & all;
+	if (!r.IsValid()) return;
+	w->presentDirty.Include(r);
+}
+
 void PresentWindow(SWindow* w)
 {
-	w->last.width = w->canvas.Width();
-	w->last.height = w->canvas.Height();
-	w->last.scale = w->canvas.Scale();
-	w->last.title = w->title;
-	w->last.argb.assign(w->canvas.Pixels(), w->canvas.Pixels() + (size_t)w->last.width * w->last.height);
-	w->haveLast = true;
+	const auto t0 = std::chrono::steady_clock::now();
 	if (IsMenu(w) && gWl && w->visible) {
 		int x = (int)lroundf(w->frame.left), y = (int)lroundf(w->frame.top), lw = (int)w->frame.IntegerWidth() + 1, lh = (int)w->frame.IntegerHeight() + 1;
-		if (w->wl && (x != w->popX || y != w->popY || lw != w->popW || lh != w->popH)) { au_wl_win_destroy(w->wl); w->wl = NULL; }	// moved or resized: a popup's geometry is fixed at creation
+		if (w->wl && (x != w->popX || y != w->popY || lw != w->popW || lh != w->popH)) {
+			au_wl_win_destroy(w->wl); w->wl = NULL; w->presentFull = true;
+		}	// moved or resized: a popup's geometry is fixed at creation
 		if (!w->wl) {
 			if (SWindow* parent = PopupParent(w)) {
 					if (gTrace) fprintf(stderr, "appserver[%s]: popup parent=%s menu=%d active=%d\n",
 						w->title.c_str(), parent->title.c_str(), IsMenu(parent), parent->active);
 					w->wl = au_wl_popup_create_grabbed(gWl, parent->wl, x - (int)lroundf(parent->frame.left), y - (int)lroundf(parent->frame.top), lw, lh, WlEvent, w);
-					if (w->wl) au_wl_win_set_key_fn(w->wl, WlKey);
+					if (w->wl) { au_wl_win_set_key_fn(w->wl, WlKey); w->presentFull = true; }
 				w->popX = x; w->popY = y; w->popW = lw; w->popH = lh;
 			}
 		}
 	}
-	if (w->wl)
-		au_wl_win_present(w->wl, w->canvas.Pixels(), w->canvas.Width(), w->canvas.Height(), (int)ceil(w->canvas.Scale()));
-	if (const char* dir = getenv("AURORA_APPSERVER_DUMP")) {
+
+	const int px_w = w->canvas.Width();
+	const int px_h = w->canvas.Height();
+	const uint32_t* src = w->canvas.Pixels();
+	const size_t totalPx = (size_t)px_w * (size_t)px_h;
+	const char* dumpDir = getenv("AURORA_APPSERVER_DUMP");
+
+	bool full = w->presentFull || !w->haveLast || w->last.width != px_w || w->last.height != px_h
+		|| w->last.argb.size() != totalPx || w->presentDirty.CountRects() > 32;
+	std::vector<int> rects;
+	if (!full) {
+		const double scale = w->canvas.Scale();
+		const int32 n = w->presentDirty.CountRects();
+		rects.reserve((size_t)n * 4);
+		for (int32 i = 0; i < n; i++) {
+			BRect rr = w->presentDirty.RectAt(i);
+			int x0 = std::max(0, (int)floor(rr.left * scale));
+			int y0 = std::max(0, (int)floor(rr.top * scale));
+			int x1 = std::min(px_w, (int)ceil((rr.right + 1.0) * scale));
+			int y1 = std::min(px_h, (int)ceil((rr.bottom + 1.0) * scale));
+			if (x1 > x0 && y1 > y0) {
+				rects.push_back(x0);
+				rects.push_back(y0);
+				rects.push_back(x1 - x0);
+				rects.push_back(y1 - y0);
+			}
+		}
+		if (rects.empty()) {
+			w->presentDirty.MakeEmpty();
+			w->presentFull = false;
+			return;
+		}
+	}
+
+	w->last.width = px_w;
+	w->last.height = px_h;
+	w->last.scale = w->canvas.Scale();
+	w->last.title = w->title;
+	if (full || dumpDir != NULL) {
+		w->last.argb.assign(src, src + totalPx);
+	} else {
+		uint32_t* dst = w->last.argb.data();
+		const size_t nrects = rects.size() / 4;
+		for (size_t i = 0; i < nrects; i++) {
+			const int x = rects[i * 4];
+			const int y = rects[i * 4 + 1];
+			const int rw = rects[i * 4 + 2];
+			const int rh = rects[i * 4 + 3];
+			for (int row = y; row < y + rh; row++) {
+				memcpy(dst + (size_t)row * (size_t)px_w + (size_t)x,
+					src + (size_t)row * (size_t)px_w + (size_t)x,
+					(size_t)rw * sizeof(uint32_t));
+			}
+		}
+	}
+	w->haveLast = true;
+
+	if (w->wl) {
+		const int nrects = full ? 0 : (int)(rects.size() / 4);
+		au_wl_win_present_damage(w->wl, src, px_w, px_h, (int)ceil(w->canvas.Scale()),
+			full ? NULL : rects.data(), nrects);
+	}
+	w->presentDirty.MakeEmpty();
+	w->presentFull = false;
+
+	const auto t1 = std::chrono::steady_clock::now();
+	w->presentStats.presents++;
+	if (full) w->presentStats.full_presents++;
+	else w->presentStats.partial_presents++;
+	w->presentStats.last_was_full = full;
+	w->presentStats.last_present_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+	w->presentStats.last_rects = full ? std::vector<int>() : std::move(rects);
+
+	if (dumpDir != NULL) {
 		// window-N.ppm is always the last frame; with AURORA_APPSERVER_DUMP_SEQ=1 every frame is also kept as window-N-K.ppm
 		static std::map<int, int> seq;
 		char path[512], path2[512]; path2[0] = 0;
-		snprintf(path, sizeof(path), "%s/window-%d.ppm", dir, w->index);
-		if (getenv("AURORA_APPSERVER_DUMP_SEQ")) snprintf(path2, sizeof(path2), "%s/window-%d-%03d.ppm", dir, w->index, seq[w->index]++);
+		snprintf(path, sizeof(path), "%s/window-%d.ppm", dumpDir, w->index);
+		if (getenv("AURORA_APPSERVER_DUMP_SEQ")) snprintf(path2, sizeof(path2), "%s/window-%d-%03d.ppm", dumpDir, w->index, seq[w->index]++);
 		for (const char* p : std::initializer_list<const char*>{path, path2}) {
 			if (!p[0]) continue;
 			if (FILE* f = fopen(p, "wb")) {
@@ -779,6 +859,7 @@ void Show(SWindow* w, bool show)
 				PostInternal(w, AU_EV_POINTER_BUTTON, 1, 0);
 			}).detach();
 		}
+		w->presentFull = true;
 		InvalidateWindowRect(w, BRect(0, 0, w->frame.IntegerWidth(), w->frame.IntegerHeight()));
 	}
 }
@@ -791,6 +872,8 @@ void BeginUpdate(SWindow* w)
 	struct Item { SView* v; BRect r; };
 	std::vector<Item> items;
 	w->updRect.clear();
+	for (int32 k = 0; k < w->dirty.CountRects(); k++)
+		IncludePresentDirty(w, w->dirty.RectAt(k));
 	for (size_t i = 0; i < order.size(); i++) {
 		SView* v = order[i];
 		BRect vis = VisibleRect(v);
@@ -847,7 +930,7 @@ BRect ToWindow(const SView* v, BRect r)
 	return BRect(a.x, a.y, b.x, b.y);
 }
 
-void SetupClip(SWindow* w, SView* v)
+void SetupClip(SWindow* w, SView* v, const BRect* damageHint = NULL)
 {
 	if (EffectivelyHidden(v)) { w->canvas.SetClip(DRect{0, 0, 0, 0}); return; }	// a view on a hidden tab page draws nothing (BAbstractSpinner repaints its focus ring when the window deactivates)
 	if (!w->inUpdate) w->directDraw = true;	// drawing outside an update (BTextView's caret): present it, see WindowThread
@@ -856,6 +939,7 @@ void SetupClip(SWindow* w, SView* v)
 	if (w->inUpdate) { auto it = w->updRect.find(v->token); c = it != w->updRect.end() ? (c & it->second) : BRect(); }	// app_server clips an update to the region it asked for: BMenu fills its whole background and relies on that
 	if (v->st.hasClip) c = c & v->st.clip.OffsetByCopy(WindowOffset(v));
 	if (!c.IsValid()) { w->canvas.SetClip(DRect{0, 0, 0, 0}); return; }
+	IncludePresentDirty(w, damageHint ? (c & *damageHint) : c);
 	w->canvas.SetClip(w->canvas.ToDevice(FRect{c.left, c.top, c.right, c.bottom}));
 }
 
@@ -1008,6 +1092,8 @@ void ApplyWindowResize(SWindow* w, int lw, int lh)
 	BMessage::Private(&m).SendMessage(w->clientLooperPort, w->app->team, w->clientToken, 0, false, reply);
 	w->dirty.MakeEmpty();
 	w->dirty.Include(BRect(0, 0, lw - 1, lh - 1));
+	w->presentDirty.MakeEmpty();
+	w->presentFull = true;
 	RequestUpdate(w);
 }
 
@@ -1378,7 +1464,11 @@ void WindowDispatch(SWindow* w, int32 code, LinkReceiver& link)
 			// invalidate the whole visible area (correct, not minimal).
 			float dx, dy; link.Read<float>(&dx); link.Read<float>(&dy);
 			v->scroll.x += dx; v->scroll.y += dy;
-			if (w->visible) InvalidateWindowRect(w, VisibleRect(v));
+			if (w->visible) {
+				BRect vis = VisibleRect(v);
+				IncludePresentDirty(w, vis);
+				InvalidateWindowRect(w, vis);
+			}
 			return;
 		}
 		case AS_VIEW_SET_ORIGIN: { float x, y; link.Read<float>(&x); link.Read<float>(&y); v->st.origin = BPoint(x, y); return; }
@@ -1419,8 +1509,8 @@ void WindowDispatch(SWindow* w, int32 code, LinkReceiver& link)
 		case AS_VIEW_COPY_BITS:
 		{
 			BRect s, d; link.Read<BRect>(&s); if (link.Read<BRect>(&d) != B_OK) return;
-			SetupClip(w, v);
 			BRect ws = ToWindow(v, s), wd = ToWindow(v, d);
+			SetupClip(w, v, &wd);
 			w->canvas.CopyBits(FRect{ws.left, ws.top, ws.right, ws.bottom}, FRect{wd.left, wd.top, wd.right, wd.bottom});
 			return;
 		}
@@ -1525,8 +1615,8 @@ void WindowDispatch(SWindow* w, int32 code, LinkReceiver& link)
 		case AS_VIEW_INVERT_RECT:
 		{
 			BRect r; if (link.Read<BRect>(&r) != B_OK) return;
-			SetupClip(w, v);
 			BRect wr = ToWindow(v, r);
+			SetupClip(w, v, &wr);
 			w->canvas.InvertRect(FRect{wr.left, wr.top, wr.right, wr.bottom});
 			return;
 		}
@@ -1901,6 +1991,14 @@ bool last_frame(int index, Frame* out)
 	return true;
 }
 
+bool last_present_stats(int index, PresentStats* out)
+{
+	std::lock_guard<std::recursive_mutex> g(gMu);
+	if (index < 0 || index >= (int)gWindows.size() || !gWindows[index]->haveLast) return false;
+	*out = gWindows[index]->presentStats;
+	return true;
+}
+
 int unhandled_opcodes(int* withReply)
 {
 	std::lock_guard<std::recursive_mutex> g(gMu);
@@ -1942,7 +2040,10 @@ std::vector<UiWindow> ui_snapshot()
 	for (SWindow* w : gWindows) {
 		if (w->quit || !w->top) continue;
 		UiWindow uw;
-		uw.index = w->index; uw.app = w->app ? w->app->sig : ""; uw.title = w->title;
+		uw.index = w->index;
+		uw.client_looper_port = w->clientLooperPort;
+		uw.client_token = w->clientToken;
+		uw.app = w->app ? w->app->sig : ""; uw.title = w->title;
 		uw.kind = IsMenu(w) ? "menu" : IsModal(w) ? "modal" : "window";
 		uw.width = (int)w->frame.IntegerWidth() + 1; uw.height = (int)w->frame.IntegerHeight() + 1;
 		uw.visible = w->visible; uw.active = w->active;
