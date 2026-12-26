@@ -28,6 +28,11 @@ func TestVerbWithoutVersionRejected(t *testing.T) {
 	}
 }
 
+func TestDottedVerbNameAccepted(t *testing.T) {
+	src := strings.Replace(baseTOML, "look@v1", "icon.rasterise@v1", 1)
+	mustLoad(t, src)
+}
+
 func TestUnknownEffectRejected(t *testing.T) {
 	wantErr(t, strings.Replace(baseTOML, `effect = "read"`, `effect = "delete"`, 1), `unknown effect class "delete"`)
 	wantErr(t, strings.Replace(baseTOML, `effect = "read"`, `effect = ""`, 1), "unknown effect class")

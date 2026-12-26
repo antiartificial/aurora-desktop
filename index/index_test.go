@@ -287,6 +287,32 @@ func TestServiceOverBus(t *testing.T) {
 	if len(used) != 1 || used[0] != "/x/c.png" {
 		t.Errorf("used_in %v", used)
 	}
+	m, err = call("index.describe@v1", map[string]any{"paths": []string{"/x/c.png", "/x/missing.png"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var described []struct {
+		Path   string `json:"path"`
+		Known  bool   `json:"known"`
+		App    string `json:"app"`
+		Verb   string `json:"verb"`
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal(m["descriptions"], &described); err != nil || len(described) != 2 {
+		t.Fatalf("describe response: %s (%v)", m["descriptions"], err)
+	}
+	if d := described[0]; !d.Known || d.Path != "/x/c.png" || d.App == "" || d.Verb == "" || !strings.Contains(d.Source, "not independently verified") {
+		t.Errorf("indexed description missing provenance boundary: %+v", d)
+	}
+	if d := described[1]; d.Known || d.Path != "/x/missing.png" {
+		t.Errorf("missing path should be explicitly unknown: %+v", d)
+	}
+	if _, err := call("index.describe@v1", map[string]any{"paths": []string{"/x/a/../c.png"}}); err == nil {
+		t.Error("unclean describe path succeeded")
+	}
+	if _, err := call("index.describe@v1", map[string]any{"paths": make([]string, 257)}); err == nil {
+		t.Error("oversized describe batch succeeded")
+	}
 	m, _ = call("index.queries@v1", struct{}{})
 	if !jsonHas(m["queries"], `"error":"line 1: unknown key`) {
 		t.Errorf("broken query not reported: %s", m["queries"])

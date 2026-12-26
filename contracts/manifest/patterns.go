@@ -6,18 +6,20 @@ import (
 )
 
 var (
-	idRe      = regexp.MustCompile(`^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$`)
-	semverRe  = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
-	hashRe    = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-	verbRe    = regexp.MustCompile(`^[a-z][a-z0-9_]*@v[1-9][0-9]*$`)
-	topicRe   = regexp.MustCompile(`^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)*$`)
-	keyNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
-	deviceRe  = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
-	hostRe    = regexp.MustCompile(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
-	portRe    = regexp.MustCompile(`^[0-9]{1,5}$`)
-	tokenRe   = `[a-z0-9][a-z0-9!#$&^_.+-]{0,126}`
-	mimeRe    = regexp.MustCompile(`^` + tokenRe + `/` + tokenRe + `$`)
-	mimeWild  = regexp.MustCompile(`^(` + tokenRe + `/\*|\*/\*)$`)
+	idRe            = regexp.MustCompile(`^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$`)
+	semverRe        = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
+	hashRe          = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	verbRe          = regexp.MustCompile(`^[a-z][a-z0-9_.]*@v[1-9][0-9]*$`)
+	topicRe         = regexp.MustCompile(`^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)*$`)
+	keyNameRe       = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+	atlasColumnIDRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,47}$`)
+	deviceRe        = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	a11yRe          = regexp.MustCompile(`^ui\.[a-z][a-z0-9_-]{0,31}$`)
+	hostRe          = regexp.MustCompile(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+	portRe          = regexp.MustCompile(`^[0-9]{1,5}$`)
+	tokenRe         = `[a-z0-9][a-z0-9!#$&^_.+-]{0,126}`
+	mimeRe          = regexp.MustCompile(`^` + tokenRe + `/` + tokenRe + `$`)
+	mimeWild        = regexp.MustCompile(`^(` + tokenRe + `/\*|\*/\*)$`)
 )
 
 func validMIME(s string) bool       { return mimeRe.MatchString(s) }

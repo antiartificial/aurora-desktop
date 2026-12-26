@@ -29,7 +29,19 @@ void main() {
     vec2 dd = half_ - abs(wp);
     float spp = focal / t;                                // screen px per card px
     float cov = clamp(min(dd.x, dd.y) * spp + 0.5, 0.0, 1.0);
-    if (cov <= 0.0) discard;
+    // A soft, offset silhouette under the front card lifts it from the deck.
+    // The offset and longer vertical falloff make the shadow strongest below,
+    // with only a faint trace near the top edge.
+    float shadow = 0.0;
+    if (sel > 0.5) {
+        float px_per_unit = max(spp, 0.001);
+        vec2 shadow_point = wp + vec2(0.0, 14.0 / px_per_unit);
+        vec2 outside = max(abs(shadow_point) - half_, 0.0) * px_per_unit;
+        float falloff = exp(-0.5 * (outside.x * outside.x / (22.0 * 22.0) + outside.y * outside.y / (38.0 * 38.0)));
+        float bottom_bias = 1.0 - smoothstep(-half_.y - 8.0 / px_per_unit, half_.y + 8.0 / px_per_unit, wp.y);
+        shadow = 0.34 * falloff * bottom_bias * (1.0 - cov);
+    }
+    if (cov <= 0.0 && shadow <= 0.002) discard;
     vec2 uv = wp / csize + 0.5;
     float m = max(t / focal, 1.0) / 3.0;                  // minification: 3x3 box taps
     vec4 c = vec4(0.0);
@@ -40,7 +52,8 @@ void main() {
     }
     c = c / 9.0;
     c.rgb *= shade;
-    vec4 o = c * cov;
+    vec4 o = vec4(0.0, 0.0, 0.0, shadow);
+    if (cov > 0.0) o = c * cov + o * (1.0 - c.a * cov);
     if (sel > 0.5) {
         float b = 1.0 - smoothstep(2.0, 4.0, min(dd.x, dd.y) * spp);
         o = mix(o, vec4(accent, 1.0) * cov, b);

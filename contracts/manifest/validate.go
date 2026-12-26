@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -32,7 +33,36 @@ func (m *Manifest) Validate() Errors {
 	v.settings()
 	v.replicants()
 	v.migrations()
+	v.extensions()
 	return v.errs
+}
+
+func (v *validator) extensions() {
+	seen := map[string]bool{}
+	for i, c := range v.m.Extensions.Atlas.Columns {
+		f := fmt.Sprintf("extends.atlas.column[%d]", i)
+		if !atlasColumnIDRe.MatchString(c.ID) {
+			v.add(f+".id", "extends.atlas.column", i, "id", "%q must be lowercase letters, digits and hyphens, starting with a letter", c.ID)
+		}
+		if seen[c.ID] {
+			v.add(f+".id", "extends.atlas.column", i, "id", "duplicate column id %q", c.ID)
+		}
+		seen[c.ID] = true
+		if msg := validGroup(c.Title); msg != "" {
+			v.add(f+".title", "extends.atlas.column", i, "title", "%q %s", c.Title, msg)
+		}
+		switch c.Type {
+		case "string", "bytes", "time", "number":
+		default:
+			v.add(f+".type", "extends.atlas.column", i, "type", "%q must be string, bytes, time or number", c.Type)
+		}
+		if math.IsNaN(c.Width) || math.IsInf(c.Width, 0) || c.Width < 64 || c.Width > 512 {
+			v.add(f+".width", "extends.atlas.column", i, "width", "%g must be between 64 and 512 logical pixels", c.Width)
+		}
+		if !verbRe.MatchString(c.Verb) {
+			v.add(f+".verb", "extends.atlas.column", i, "verb", "%q must name a versioned read-only provider verb", c.Verb)
+		}
+	}
 }
 
 func (v *validator) app() {
@@ -56,6 +86,30 @@ func (v *validator) app() {
 		v.add("app.exec", "app", 0, "exec", "%q is only valid with windowed = true; a non-windowed app is invoked through its verbs", a.Exec)
 	case strings.ContainsRune(a.Exec, 0):
 		v.add("app.exec", "app", 0, "exec", "contains a NUL byte")
+	}
+	if len(a.ExecArgs) > 32 {
+		v.add("app.exec_args", "app", 0, "exec_args", "has %d arguments; the limit is 32", len(a.ExecArgs))
+	}
+	argBytes := 0
+	for i, arg := range a.ExecArgs {
+		argBytes += len(arg)
+		if strings.ContainsRune(arg, 0) {
+			v.add("app.exec_args", "app", 0, "exec_args", "argument %d contains a NUL byte", i)
+		}
+	}
+	if argBytes > 4096 {
+		v.add("app.exec_args", "app", 0, "exec_args", "uses %d bytes; the limit is 4096", argBytes)
+	}
+	if len(a.ExecArgs) > 0 && !a.Windowed {
+		v.add("app.exec_args", "app", 0, "exec_args", "is only valid when windowed = true")
+	}
+	if a.A11yService != "" {
+		if !a.Windowed {
+			v.add("app.a11y_service", "app", 0, "a11y_service", "is only valid when windowed = true")
+		}
+		if !a11yRe.MatchString(a.A11yService) {
+			v.add("app.a11y_service", "app", 0, "a11y_service", "%q must be a ui.* service name", a.A11yService)
+		}
 	}
 	if a.Category != "" || v.m.lines.has("app", 0, "category") {
 		if !KnownCategory(a.Category) {
@@ -83,6 +137,10 @@ func (v *validator) runtimes() {
 
 func (v *validator) capabilities() {
 	c := v.m.Capabilities
+	if c.PersistentConfig && !v.m.App.Windowed {
+		v.add("capabilities.persistent_config", "capabilities", 0, "persistent_config",
+			"requires app.windowed = true")
+	}
 	for i, p := range c.Paths {
 		f := fmt.Sprintf("capabilities.paths[%d]", i)
 		if msg := validPath(p.Path); msg != "" {

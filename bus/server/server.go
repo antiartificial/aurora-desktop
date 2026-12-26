@@ -52,8 +52,9 @@ type conn struct {
 	nc          net.Conn
 	cred        Cred
 	domain      string
-	viaDomain   bool // arrived on a per-domain socket (identity from the socket)
-	surfaceOnly bool // registered as a window: control verbs are restricted
+	viaDomain   bool   // arrived on a per-domain socket (identity from the socket)
+	surfaceOnly bool   // registered as a window: control verbs are restricted
+	uiService   string // one manifest-authorized accessibility endpoint for this window
 	since       time.Time
 	out         *outbox
 	att         *attestState // nil unless attested at accept

@@ -26,7 +26,8 @@ type domainSock struct {
 	nsOn           bool // namespace attestation enabled (see ns.go)
 	uidOn          bool // the peer's SO_PEERCRED uid must equal uid
 	uid            uint32
-	surfaceOnly    bool // registered as a launched window: control verbs are restricted
+	surfaceOnly    bool   // registered as a launched window: control verbs are restricted
+	uiService      string // optional exact accessibility service authorized by the controller
 	nsMu           sync.Mutex
 	runs           []*nsRun // live sandbox runs the daemon was told of
 }
@@ -49,10 +50,23 @@ func (s *Server) AddDomainCgroup(identity, path, cgroup string) error {
 	return s.addDomainLocked(identity, path, cgroup, false, false)
 }
 
+// AddWindowDomain registers a launched window and, when non-empty, the one
+// accessibility service its validated manifest opted into. The service name
+// is supplied by the session controller, never by the window connection.
+func (s *Server) AddWindowDomain(identity, path, cgroup, uiService string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addDomainLockedWithUI(identity, path, cgroup, true, true, uiService)
+}
+
 // addDomainLocked is the one registration path. surfaceOnly marks a launched
 // window: every connection on the socket is then a surface-only peer, and
 // busd refuses it the control verbs no window needs (see control.go).
 func (s *Server) addDomainLocked(identity, path, cgroup string, ns, surfaceOnly bool) error {
+	return s.addDomainLockedWithUI(identity, path, cgroup, ns, surfaceOnly, "")
+}
+
+func (s *Server) addDomainLockedWithUI(identity, path, cgroup string, ns, surfaceOnly bool, uiService string) error {
 	if !identityRE.MatchString(identity) {
 		return fmt.Errorf("identity %q must look like domain:<name>:<hex id> (see `domain exec-id`)", identity)
 	}
@@ -61,6 +75,22 @@ func (s *Server) addDomainLocked(identity, path, cgroup string, ns, surfaceOnly 
 	}
 	if s.closed {
 		return errors.New("daemon is closed")
+	}
+	if old := s.doms[identity]; old != nil {
+		if old.path == path && old.cgroup == cgroup && old.nsOn == ns && old.surfaceOnly == surfaceOnly {
+			// A controller restart can re-register a still-live window. Permit
+			// adding its manifest-authorized UI service if the earlier controller
+			// registered the window before that binding existed; never replace an
+			// already bound service.
+			if old.uiService == "" {
+				old.uiService = uiService
+				return nil
+			}
+			if uiService == "" || uiService == old.uiService {
+				return nil
+			}
+		}
+		return fmt.Errorf("domain %s is already registered", identity)
 	}
 	if cgroup != "" {
 		if err := checkCgroup(cgroup); err != nil {
@@ -72,9 +102,6 @@ func (s *Server) addDomainLocked(identity, path, cgroup string, ns, surfaceOnly 
 			}
 		}
 	}
-	if s.doms[identity] != nil {
-		return fmt.Errorf("domain %s is already registered", identity)
-	}
 	for _, d := range s.doms {
 		if d.path == path {
 			return fmt.Errorf("socket %s already belongs to %s", path, d.identity)
@@ -84,7 +111,7 @@ func (s *Server) addDomainLocked(identity, path, cgroup string, ns, surfaceOnly 
 	if err != nil {
 		return err
 	}
-	d := &domainSock{identity: identity, path: path, cgroup: cgroup, ln: ln, nsOn: ns, surfaceOnly: surfaceOnly}
+	d := &domainSock{identity: identity, path: path, cgroup: cgroup, ln: ln, nsOn: ns, surfaceOnly: surfaceOnly, uiService: uiService}
 	s.doms[identity] = d
 	switch {
 	case cgroup != "" && ns && s.cfg.AttestDomains != AttestOff:
@@ -191,8 +218,12 @@ func (s *Server) acceptLoop(ln net.Listener, identity string, d *domainSock) err
 		if identity == "" {
 			name = s.cfg.Resolver(cred)
 		}
+		uiService := ""
+		if d != nil {
+			uiService = d.uiService
+		}
 		s.nextConn++
-		c := &conn{id: s.nextConn, nc: nc, cred: cred, domain: name, viaDomain: identity != "", surfaceOnly: identity != "" && d.surfaceOnly, since: time.Now(), out: newOutbox(), att: att}
+		c := &conn{id: s.nextConn, nc: nc, cred: cred, domain: name, viaDomain: identity != "", surfaceOnly: identity != "" && d.surfaceOnly, uiService: uiService, since: time.Now(), out: newOutbox(), att: att}
 		s.conns[c.id] = c
 		s.wg.Add(2)
 		s.mu.Unlock()

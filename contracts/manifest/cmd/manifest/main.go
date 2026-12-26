@@ -162,4 +162,7 @@ func show(w io.Writer, m *manifest.Manifest) {
 	for _, mg := range m.Migrations {
 		fmt.Fprintf(w, "migration %s -> %s\n", mg.From, mg.To)
 	}
+	for _, c := range m.Extensions.Atlas.Columns {
+		fmt.Fprintf(w, "atlas-column %-16s %-8s %5.0fpx via %s\n", c.ID, c.Type, c.Width, c.Verb)
+	}
 }

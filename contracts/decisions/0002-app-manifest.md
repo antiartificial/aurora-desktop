@@ -28,6 +28,12 @@ One manifest file drives permissions, the launcher, agent tools, settings UI, wi
 **Versioning.** Manifests carry versions and migrations. Verb major versions are part of the verb name (see 0001).
 
 **Consent.** An update that changes requested capabilities or effect classes requires fresh consent.
+For a windowed app, changing `windowed`, `exec`, or the fixed `exec_args` also requires fresh
+consent because it changes what process the launcher starts or how it starts it.
+The schema v0 extensions `app.a11y_service` and `capabilities.persistent_config` also require
+fresh consent when enabled: the former exposes the app's drawn UI tree to session readers, and the
+latter shares its controller-managed configuration across isolated window launches. Removing either
+option is a narrowing and does not require fresh consent.
 
 **Enforcement limit.** For a native app, the manifest is a contract. For a wrapped CLI tool, it is not verifiable by the registry alone. The real effect class of ffmpeg is "write wherever the arguments point", and the declaration cannot show otherwise. The declaration becomes enforceable because Phase 5 runs wrapped tools in domains granted exactly their declared inputs and outputs. A tool that reaches past its manifest fails. This record does not claim the manifest enforces anything for wrapped tools on its own.
 

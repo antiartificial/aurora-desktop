@@ -112,7 +112,15 @@ query is listed as broken rather than skipped. The name is the file name.
 ## Bus surface
 
 Service `index`: `index.queries@v1`, `index.run@v1 {name}` (returns `as_of_seq`),
-`index.show@v1 {file}`, `index.next@v1 {name, after, wait_ms}`. Every reply
+`index.show@v1 {file}`, `index.describe@v1 {paths}` (1–256 unique clean absolute paths),
+`index.next@v1 {name, after, wait_ms}`. `index.describe@v1` returns one ordered description per
+requested path, with `known:false` for an unindexed or caller-invisible path. A visible result
+contains the indexed app, verb, sequence, and domain-attestation claim; `domain_attested` is always
+present so false remains distinct from missing data. `verification` is `unavailable` for an unknown
+path and otherwise labels the event as a controller claim, not an independently verified fact.
+Visibility follows
+the same newest-writer rule as `index.show@v1`, so an older visible record is hidden if another
+domain later overwrote that path. Every reply
 carries `viewer` (the identity indexd filtered for, its kind, the rule) and the
 notes. A watcher runs, then polls `index.next@v1` with `after` = the `as_of_seq`
 it was given and then each reply's `as_of_seq`; the cursor is indexd's own

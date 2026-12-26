@@ -37,7 +37,7 @@ There is no `button`, `checkbox` or `radio`. A button draws rounded rects and a 
 
 ### Where it is served, and the JSON
 
-By the application itself, on the bus, as a service it registers when launched with `AURORA_A11Y_SERVICE=<name>` (the launcher sets it; without it the app never joins the bus for this and the code path never runs). This is the `haiku_ledger` pattern: a `BApplication` that is a bus service, over the existing `BusClient`; no second channel. Three verbs, `kits/interface/a11y_bus.cpp`:
+By the application itself, on the bus, as a service it registers when launched with `AURORA_A11Y_SERVICE=<name>` (the controller sets it from the optional manifest `app.a11y_service` field; without it the app never joins the bus for this and the code path never runs). This is the `haiku_ledger` pattern: a `BApplication` that is a bus service, over the existing `BusClient`; no second channel. Three verbs, `kits/interface/a11y_bus.cpp`:
 
 - `tree@v1 {window?, root?, depth?, text?}`: every window, or one, or the subtree under a view; `depth` -1 is all, 0 is just the start; `text:false` leaves the text out.
 - `node@v1 {window, token}`: one view, its children as tokens.
@@ -98,7 +98,7 @@ Three weaker points that are properties of the tree, not the gate, and each was 
 ## Not proven here
 
 - The compositor's capability indicator (0016) matches exact names as the bus carries them. This grant's resource is `ui:read:<identity>`, which a `ui:read` entry in `[indicator] classes` will not match. A prefix match is a compositor change not made here.
-- A real controller invoke of an app that then reads its own tree. The controller half is proved against a fake runner and a real busd; the demo mints with `bus.mint@v1` from the session, which is what `capbus.Mint` sends. No app was launched by the controller with `AURORA_A11Y_SERVICE` set: the launcher does not set it yet.
+- A real controller invoke of an app that then reads its own tree. The controller half is proved against a fake runner and a real busd; the demo mints with `bus.mint@v1` from the session, which is what `capbus.Mint` sends. A manifest opt-in now sets `AURORA_A11Y_SERVICE` for controller-launched apps; the end-to-end controller launch/read path still needs a live proof.
 - Any consumer other than the CLI: no MCP tool, no Rust reader.
 - Fractional scale, a resized window, and a window moved by the compositor were not exercised against the tree.
 - The attested identity of a domain depends on 0014/bus attestation, which the demo ran in `require` mode; with it off the socket is the identity.

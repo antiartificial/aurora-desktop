@@ -164,6 +164,26 @@ func (ix *Index) Latest(vis func(*Entry) bool) []*Entry {
 	return out
 }
 
+// Describe returns the newest visible event for each exact path in paths. A
+// hidden newest event is returned as absent; an older visible writer must not
+// remain discoverable after another domain overwrites the same path.
+func (ix *Index) Describe(paths []string, vis func(*Entry) bool) map[string]*Entry {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	out := make(map[string]*Entry, len(paths))
+	for _, file := range paths {
+		versions := ix.byFile[file]
+		if len(versions) == 0 {
+			continue
+		}
+		latest := versions[len(versions)-1]
+		if vis == nil || vis(latest) {
+			out[file] = latest
+		}
+	}
+	return out
+}
+
 // Versions returns every indexed write of file that vis accepts (nil: all),
 // oldest first, and whether the file's NEWEST write is among them.
 func (ix *Index) Versions(file string, vis func(*Entry) bool) (vs []*Entry, latestVisible bool) {

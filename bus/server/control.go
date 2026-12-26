@@ -95,8 +95,8 @@ func (s *Server) ctlRegister(c *conn, raw json.RawMessage) (any, error) {
 	if err := json.Unmarshal(raw, &p); err != nil || !nameRE.MatchString(p.Name) || p.Name == proto.BusTarget {
 		return nil, fmt.Errorf("register needs {\"name\":\"...\"} using [A-Za-z0-9_.-], not %q", proto.BusTarget)
 	}
-	if c.surfaceOnly && p.Name != surfaceActionServiceName(c.domain) {
-		return nil, cerr("forbidden", "a launched window may register only its own surface action endpoint")
+	if c.surfaceOnly && p.Name != surfaceActionServiceName(c.domain) && p.Name != c.uiService {
+		return nil, cerr("forbidden", "a launched window may register only its own surface action endpoint and its manifest-authorized accessibility service")
 	}
 	if owner := s.services[p.Name]; owner != nil {
 		return nil, fmt.Errorf("service %q is already registered by %s", p.Name, owner.domain)
@@ -255,6 +255,7 @@ func (s *Server) ctlDomain(c *conn, verb string, raw json.RawMessage) (any, erro
 	}
 	var p struct {
 		Identity, Path, Cgroup string
+		UIService              string `json:"ui_service,omitempty"`
 		NS                     bool
 		Surface                bool
 		UID                    *uint32
@@ -265,8 +266,11 @@ func (s *Server) ctlDomain(c *conn, verb string, raw json.RawMessage) (any, erro
 	if verb == "bus.domain.remove@v1" {
 		return map[string]string{"removed": p.Identity}, s.removeDomainLocked(p.Identity)
 	}
+	if p.UIService != "" && (!p.Surface || !strings.HasPrefix(p.UIService, "ui.") || !nameRE.MatchString(p.UIService)) {
+		return nil, errors.New("ui_service must be a valid ui.* service on a surface-only window")
+	}
 	// AddDomain takes s.mu, which control's caller already holds.
-	err := s.addDomainLocked(p.Identity, p.Path, p.Cgroup, p.NS, p.Surface)
+	err := s.addDomainLockedWithUI(p.Identity, p.Path, p.Cgroup, p.NS, p.Surface, p.UIService)
 	if err == nil && p.UID != nil {
 		if err = s.setDomainUIDLocked(p.Identity, *p.UID); err != nil {
 			s.removeDomainLocked(p.Identity)

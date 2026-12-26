@@ -42,6 +42,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -358,6 +359,45 @@ func (s *Service) handle(r proto.Envelope) {
 		}
 		base["versions"] = hits
 		base["used_in"] = s.Idx.UsedIn(p.File, who.Sees)
+		reply(base)
+	case "index.describe@v1":
+		var p struct {
+			Paths []string `json:"paths"`
+		}
+		if json.Unmarshal(r.Payload, &p) != nil || len(p.Paths) == 0 || len(p.Paths) > 256 {
+			bad("bad_request", "want {\"paths\": [1..256 clean absolute paths]}")
+			return
+		}
+		seen := make(map[string]bool, len(p.Paths))
+		for _, file := range p.Paths {
+			if !filepath.IsAbs(file) || filepath.Clean(file) != file || len(file) > 4096 || seen[file] {
+				bad("bad_request", "paths must be unique clean absolute paths no longer than 4096 bytes")
+				return
+			}
+			seen[file] = true
+		}
+		entries := s.Idx.Describe(p.Paths, who.Sees)
+		type description struct {
+			Path           string `json:"path"`
+			Known          bool   `json:"known"`
+			App            string `json:"app,omitempty"`
+			Verb           string `json:"verb,omitempty"`
+			Seq            int    `json:"seq,omitempty"`
+			DomainAttested bool   `json:"domain_attested"`
+			Verification   string `json:"verification"`
+			Source         string `json:"source"`
+		}
+		out := make([]description, 0, len(p.Paths))
+		for _, file := range p.Paths {
+			d := description{Path: file, Verification: "unavailable",
+				Source: "controller provenance event; record fields are claims, not independently verified"}
+			if e := entries[file]; e != nil {
+				d.Known, d.App, d.Verb, d.Seq, d.DomainAttested = true, e.App, e.Verb, e.Seq, e.DomainAttested
+				d.Verification = "controller-claim; not independently verified"
+			}
+			out = append(out, d)
+		}
+		base["descriptions"] = out
 		reply(base)
 	default:
 		bad("unknown_verb", "unknown verb "+r.Verb)

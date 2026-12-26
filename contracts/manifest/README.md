@@ -13,15 +13,21 @@ Unknown keys are a parse error. The field names are this package's v0 choices: 0
 
 | Section | TOML | Fields |
 | --- | --- | --- |
-| 1 Identity | `[app]` | `id`, `name`, `version`, `image_hash` |
+| 1 Identity | `[app]` | `id`, `name`, `version`, `image_hash`, `windowed`, `exec`, `exec_args`, optional `a11y_service` |
 | 2 Runtimes | `[[runtime]]` | `name`, `version` (exact pin) |
-| 3 Capabilities | `[capabilities]`, `[[capabilities.paths]]` | `paths` (`path`, `access` = read or write), `network` (hosts), `devices` |
+| 3 Capabilities | `[capabilities]`, `[[capabilities.paths]]` | `paths` (`path`, `access` = read or write), `network` (hosts), `devices`, `persistent_config` (share the app's controller-managed config across window launches) |
 | 4 Types | `[types]` | `opens`, `creates` (MIME) |
 | 5 Verbs | `[[verb]]` | `name`, `effect`, `capabilities`, `input`, `output`, `summary`, `accepts` |
 | 6 Events | `[[event]]` | `name`, `payload` |
 | 7 Settings | `[[setting]]` | `key`, `type`, `default`, `description` |
 | 8 Replicants | `[[replicant]]` | `name`, `title` |
 | 9 Migrations | `[[migration]]` | `from`, `to`, `description` |
+| Atlas columns | `[[extends.atlas.column]]` | `id`, `title`, `type`, `width`, `verb` |
+
+Atlas column declarations contribute provider-backed metadata only. IDs are stable within an app;
+types are `string`, `bytes`, `time`, or `number`; widths are 64–512 logical pixels; and `verb` is
+a versioned provider verb. A declaration grants no filesystem or bus access. Atlas and the provider
+must independently enforce caller identity, current path authority, batching, and unknown results.
 
 Verb `capabilities` entries reference app-level requests as `path:<path>`, `net:<host>` or `device:<name>`. `devices` is enforced for two classes, `gpu` (the DRM render nodes) and `wayland` (the compositor socket), and only for a verb that lists `device:<class>`; declaring one grants nothing, and any other class fails the invoke (decision 0014). `input`, `output` and event `payload` map field names to a type: `string`, `int`, `float`, `bool`, `path`, `bytes`, or a MIME type or pattern, with an optional `?` suffix for optional.
 
@@ -43,7 +49,7 @@ Errors name the field and the source line, for example `line 27: verb[0] (resize
 
 ## Consent diff
 
-`manifest diff old new` implements 0002's consent rule: an update that changes requested capabilities or effect classes requires fresh consent. 0002 does not say how a change is detected (its open question 5), so this package decides, and chooses **broadening only**:
+`manifest diff old new` implements 0002's consent rule: an update that changes requested capabilities or effect classes requires fresh consent. A windowed app's launch mode, executable, or fixed startup arguments also require fresh consent because they change what the launcher runs. 0002 does not say how a change is detected (its open question 5), so this package decides, and chooses **broadening only** for capabilities:
 
 Requires consent:
 - a path not covered by an old path (same path or a parent, with at least the same access), or a path whose access goes read to write;
@@ -51,9 +57,16 @@ Requires consent:
 - a newly requested device;
 - a verb whose effect class widens (read, write, then destructive or external); changing between destructive and external counts, because neither is narrower;
 - a new verb above `read` (a renamed major version is a new verb);
+- a change to a windowed app's `app.windowed`, `app.exec`, or `app.exec_args` launch configuration;
+- enabling `app.a11y_service`, which exposes the app's drawn UI tree to session readers;
+- enabling `capabilities.persistent_config`, which shares configuration across isolated window launches;
 - a different `app.id`.
 
-Does not require consent: version, image hash or other metadata changes; removing or narrowing a capability; narrowing an effect class; removing a verb; a new `read` verb.
+Does not require consent: version, image hash or other metadata changes; category or MIME type association changes; removing or narrowing a capability (including disabling persistent configuration or accessibility publication); narrowing an effect class; removing a verb; a new `read` verb.
+
+Session catalog refresh also defers changes to manifest sections not classified above until a
+fresh install/consent flow is available. The diff ignores parser source-line bookkeeping, which is
+not part of the manifest's semantic content.
 
 Exit status: 0 no consent needed, 3 consent required, 1 invalid input, 2 usage.
 

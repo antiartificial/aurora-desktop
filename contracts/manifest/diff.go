@@ -3,6 +3,7 @@ package manifest
 import (
 	"fmt"
 	"path"
+	"reflect"
 	"strings"
 )
 
@@ -64,15 +65,67 @@ func accessRank(a string) int {
 // narrowings never require consent.
 func Diff(old, new *Manifest) DiffResult {
 	var r DiffResult
+	atlasColumnsChanged := !reflect.DeepEqual(old.Extensions.Atlas.Columns, new.Extensions.Atlas.Columns)
 	if old.App.ID != new.App.ID {
 		r.add(true, "app id changed from %q to %q (a different app)", old.App.ID, new.App.ID)
 	}
 	if old.App.Version != new.App.Version {
 		r.add(false, "version %s -> %s", old.App.Version, new.App.Version)
 	}
-	if old.App.Windowed != new.App.Windowed || old.App.Exec != new.App.Exec {
+	argsChanged := len(old.App.ExecArgs) != len(new.App.ExecArgs)
+	if !argsChanged {
+		for i := range old.App.ExecArgs {
+			if old.App.ExecArgs[i] != new.App.ExecArgs[i] {
+				argsChanged = true
+				break
+			}
+		}
+	}
+	if old.App.Windowed != new.App.Windowed || old.App.Exec != new.App.Exec || argsChanged {
 		// What the system launches changed, and a windowed app is launched with a display grant (0012, 0022).
-		r.add(true, "launch target changed: windowed %v -> %v, exec %q -> %q", old.App.Windowed, new.App.Windowed, old.App.Exec, new.App.Exec)
+		r.add(true, "launch target changed: windowed %v -> %v, exec %q -> %q, startup arguments %q -> %q",
+			old.App.Windowed, new.App.Windowed, old.App.Exec, new.App.Exec,
+			old.App.ExecArgs, new.App.ExecArgs)
+	}
+	if old.App.A11yService != new.App.A11yService {
+		r.add(old.App.A11yService == "" && new.App.A11yService != "",
+			"accessibility service %q -> %q", old.App.A11yService, new.App.A11yService)
+	}
+	if !old.Capabilities.PersistentConfig && new.Capabilities.PersistentConfig {
+		r.add(true, "shared persistent configuration newly enabled")
+	}
+	// Fields outside the capability-specific comparisons below can still change
+	// app behavior, published metadata, or declared interaction surfaces. Treat
+	// those as requiring a fresh review rather than silently accepting them.
+	oldComparable := *old
+	newComparable := *new
+	oldComparable.App.Version = ""
+	newComparable.App.Version = ""
+	// These fields have their own classification above, or are presentation-only.
+	oldComparable.App.Name = ""
+	newComparable.App.Name = ""
+	oldComparable.App.ImageHash = ""
+	newComparable.App.ImageHash = ""
+	oldComparable.App.A11yService = newComparable.App.A11yService
+	oldComparable.App.Category = newComparable.App.Category
+	oldComparable.lines = nil
+	newComparable.lines = nil
+	oldComparable.Capabilities = Capabilities{}
+	newComparable.Capabilities = Capabilities{}
+	oldComparable.Types = Types{}
+	newComparable.Types = Types{}
+	// Atlas column declarations are presentation metadata. The consumer still
+	// enforces the provider verb's caller and path authority, so adding a column
+	// does not grant filesystem or bus access and must not masquerade as consent.
+	oldComparable.Extensions.Atlas.Columns = nil
+	newComparable.Extensions.Atlas.Columns = nil
+	oldComparable.Verbs = nil
+	newComparable.Verbs = nil
+	if !reflect.DeepEqual(oldComparable, newComparable) {
+		r.add(true, "manifest metadata or behavior changed")
+	}
+	if atlasColumnsChanged {
+		r.add(false, "Atlas metadata columns changed")
 	}
 	diffPaths(&r, old.Capabilities.Paths, new.Capabilities.Paths)
 	diffHosts(&r, old.Capabilities.Network, new.Capabilities.Network)
@@ -205,6 +258,13 @@ func diffVerbs(r *DiffResult, old, new []Verb) {
 			r.add(true, "verb %s effect class widened %s -> %s", n.Name, o.Effect, n.Effect)
 		default:
 			r.add(false, "verb %s effect class narrowed %s -> %s", n.Name, o.Effect, n.Effect)
+		}
+		if existed && o.RequireIsolation != n.RequireIsolation {
+			if o.RequireIsolation {
+				r.add(true, "verb %s no longer requires an isolated domain", n.Name)
+			} else {
+				r.add(false, "verb %s now requires an isolated domain", n.Name)
+			}
 		}
 	}
 	for _, o := range old {

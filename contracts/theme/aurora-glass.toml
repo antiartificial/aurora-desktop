@@ -152,11 +152,15 @@ accent = [0.72, 0.10, 0.12]  # Oklab, the selected card's border
 # the complete reference for what the compositor reads.
 
 [background]
-# shader | image | gradient | solid
-mode = "shader"
+# shader | image | gradient | solid | video
+mode = "gradient"
 # Used only by mode = "image". Cover-fit, centre-cropped, Lanczos3. Re-read when
 # its mtime changes; an unreadable path falls back to the gradient.
 image = ""
+# Optional looping video wallpaper (requires ffmpeg and ffprobe); mode = "video"
+# must be selected to enable playback. The Video speed control is also in Settings.
+video = ""
+video_speed = 0.25
 # Oklab tokens. "shader" and "gradient" run top -> bottom; accent is the bloom.
 top = [0.27, -0.015, -0.085]
 bottom = [0.15, 0.025, -0.045]
@@ -215,6 +219,8 @@ options = ""
 # Milliseconds before a held key repeats, and repeats per second.
 repeat_delay = 200
 repeat_rate = 25
+# Rapid wheel bursts accelerate compositor menu scrolling. Toggle in Settings → Scrolling.
+menu_scroll_acceleration = true
 
 [output]
 # Device pixels per logical pixel. 0 = follow the host (the winit window's
