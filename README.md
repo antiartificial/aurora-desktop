@@ -67,7 +67,7 @@ Every claim here has a demo that starts a real stack, asserts on decoded
 output, and exits non-zero when it is wrong. They are the regression suite.
 
 ```sh
-make demos          # all 22
+make demos          # all 23
 demos/full-stack/run.sh
 ```
 
@@ -76,6 +76,7 @@ demos/full-stack/run.sh
 | `demos/full-stack/run.sh` | a verb invoked, a domain built and destroyed, the output decoded and its provenance verified |
 | `demos/kitchen-sink/run.sh` | Haiku's **unmodified** Interface Kit, compiled in place, driven through real widgets |
 | `demos/drag-drop/run.sh` | files and rich text crossing in and out of Aurora, and a sandboxed app's paths **withheld** from the host |
+| `demos/file-export/run.sh` | single-file read-only export staged under `$XDG_RUNTIME_DIR/aurora/exports` with `access=staged`, `provenance.exported`, and missing-grant refusals |
 | `demos/ptrace-ancestry/run.sh` | the system demonstrating its own weakness: why a sandboxed process is easier to inject into than an ordinary one |
 | `demos/crash-survival/run.sh` | the compositor killed with `-9` and coming back with its scale, background, dock and font |
 | `demos/buffer-pool/run.sh` | a client's buffer pool refusing to show a frame the app never drew |
@@ -160,8 +161,8 @@ A research prototype that demonstrates mechanisms and measures their limits.
 It is not a security boundary against a same-user attacker, and it does not
 boot. Both are on purpose, for now.
 
-Current test surface: **426 compositor tests**, **67 kits CTest targets** carrying
-about 11,400 checks, **55 Go packages** across 16 modules, and **22 demos**.
+Current test surface: **432 compositor tests**, **73 kits CTest targets** carrying
+about 11,900 checks, **55 Go packages** across 16 modules, and **23 demos**.
 `make test` runs `make standalone`, the compositor suite, and the Go modules;
 `ctest --test-dir kits/build` runs the kits; `make demos` runs the demos.
 
