@@ -67,7 +67,7 @@ Every claim here has a demo that starts a real stack, asserts on decoded
 output, and exits non-zero when it is wrong. They are the regression suite.
 
 ```sh
-make demos          # all 21
+make demos          # all 22
 demos/full-stack/run.sh
 ```
 
@@ -80,6 +80,7 @@ demos/full-stack/run.sh
 | `demos/crash-survival/run.sh` | the compositor killed with `-9` and coming back with its scale, background, dock and font |
 | `demos/buffer-pool/run.sh` | a client's buffer pool refusing to show a frame the app never drew |
 | `demos/resize-storm/run.sh` | a drag costing 2 window reallocations instead of 43 |
+| `demos/wallpaper-occlusion/run.sh` | a translucent fullscreen surface leaves wallpaper motion running; an opaque fullscreen surface pauses and resumes it |
 
 ---
 
@@ -87,10 +88,11 @@ demos/full-stack/run.sh
 
 | | |
 |---|---|
-| **Atlas** | The file manager, being rebuilt to a written [design spec](docs/atlas-design.md) in reviewable stages. Stage 1 is in: an icon toolbar with the location in it, columns that drop rather than clip, right-aligned sizes, relative dates, zebra rows, and selection and focus that read as three different pictures. |
+| **Atlas** | A file manager with icon, list, and masonry views; async isolated media previews; recoverable Trash; and staged file operations. Stages 0–11 are implementation-complete; stages 0–1 are accepted, while live visual, interaction, security, and performance acceptance remains for stages 2–11. To extract a middle video frame, open Quick Look or the Preview pane, scrub to 50%, and choose **Preview frame**; any other timestamp works too. See the [design and acceptance checks](docs/atlas-design.md) and [roadmap](ROADMAP.md). |
 | **aurora-chooser** | The powerbox picker: a graphical file chooser drawn outside the program asking for the file, sharing Atlas's browsing model. |
 | **Lumen** | The image app, and the worked example of a manifest app: verbs in, verbs out, provenance on everything. |
 | **The Haiku apps** | Haiku's real Interface Kit as Wayland clients: browser, controls, kitchen sink, layout, list, menu, text, ledger. |
+| **Aurora Terminal** | First-party terminal UI with a bundled libvterm emulator and PTY session. Its child receives xterm-256color/truecolor capabilities matching the renderer and runs inside its own app domain. |
 | **ImageMagick, ffmpeg** | Third-party binaries as domain apps, their output checked by decoders that never ask the tool what it produced. |
 | **The agent gateway** | MCP tools generated from manifests, with effect-class policy. |
 | **Deskbar and dock** | Window list with close, bring-to-front and show-desktop; app launching; the capability indicator that lights when something holds a grant. |
@@ -158,9 +160,10 @@ A research prototype that demonstrates mechanisms and measures their limits.
 It is not a security boundary against a same-user attacker, and it does not
 boot. Both are on purpose, for now.
 
-Current test surface: **389 compositor tests**, **29 kits suites** carrying
-about 11,400 checks, **50 Go packages** across 13 modules, and **21 demos**.
-`make test` runs the first three; `make demos` the last.
+Current test surface: **426 compositor tests**, **67 kits CTest targets** carrying
+about 11,400 checks, **55 Go packages** across 16 modules, and **22 demos**.
+`make test` runs `make standalone`, the compositor suite, and the Go modules;
+`ctest --test-dir kits/build` runs the kits; `make demos` runs the demos.
 
 ### Open questions
 
@@ -184,7 +187,7 @@ gateway/      MCP tools from manifests, effect-class policy
 supervisor/   restart policy, bus-level health checks
 apps/         lumen, the Haiku apps, the ImageMagick and ffmpeg wrappers
 branding/     the icon, and `make icon` to install it
-contracts/    24 decision records and the theme contract
+contracts/    29 decision records and the theme contract
 docs/         the design specs, and the site
 ```
 
@@ -195,7 +198,7 @@ docs/         the design specs, and the site
 - [`docs/atlas-design.md`](docs/atlas-design.md) — the file manager, specified before it is built
 - [`docs/performance-architecture.md`](docs/performance-architecture.md) — the frame budget, measured
 - [`docs/visual-system.md`](docs/visual-system.md) — the glass design system
-- [`contracts/decisions/`](contracts/decisions/) — 24 records, each saying what it left undecided
+- [`contracts/decisions/`](contracts/decisions/) — 29 records, each saying what it left undecided
 
 ## Building
 
@@ -205,5 +208,6 @@ place**, with nothing vendored, so `kits/CMakeLists.txt` wants `HAIKU_SRC`
 pointing at a Haiku or [VitruvianOS](https://github.com/VitruvianOS/Vitruvian)
 checkout. Without it the rest still builds and the Haiku targets are skipped.
 
-Needs: Linux, `bwrap`, cgroup v2, an entry in `/etc/subuid`. Tested on openSUSE
-with an NVIDIA GPU under KWin.
+Needs: Linux, `bwrap`, cgroup v2, an entry in `/etc/subuid`. openSUSE with an
+NVIDIA GPU under KWin is the current validation host; Linux distribution
+differences such as certificate-store layout live behind `adapter/linux`.
