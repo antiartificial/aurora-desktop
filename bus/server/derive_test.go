@@ -253,3 +253,65 @@ func TestRevokeMiddleSparesParentAndSiblings(t *testing.T) {
 		t.Fatalf("derive from revoked: %v", err)
 	}
 }
+
+func TestDeriveStagedAccessTierAndLeaseRefusal(t *testing.T) {
+	ce := startCaps(t)
+	root := mintR(t, ce.a, "file:/domain/data/note.txt", "read,write,grant")
+	if got := inspectByID(t, ce.a)[root.ID]; got.Access != "mounted" || got.Lease {
+		t.Fatalf("root inspect = %+v, want access=mounted lease=false", got)
+	}
+
+	// Derive a read-only staged handle from the mounted root (decision 0029).
+	raw, err := ce.a.Control(ctx(t), "bus.derive@v1", map[string]any{
+		"handle": root.Handle, "rights": "read", "access": "staged",
+	})
+	if err != nil {
+		t.Fatalf("derive staged: %v", err)
+	}
+	var staged struct {
+		Handle, ID, Rights, Parent, Resource, Access string
+		Lease                                        bool
+	}
+	if err := json.Unmarshal(raw, &staged); err != nil {
+		t.Fatal(err)
+	}
+	if staged.Rights != "read" || staged.Access != "staged" || staged.Lease || staged.Parent != root.ID || staged.Resource != "file:/domain/data/note.txt" {
+		t.Fatalf("staged derive reply = %+v", staged)
+	}
+	ins := inspectByID(t, ce.a)[staged.ID]
+	if ins.Access != "staged" || ins.Lease || ins.Rights != "read" || ins.Parent != root.ID {
+		t.Fatalf("inspect staged = %+v, want access=staged lease=false rights=read", ins)
+	}
+
+	// A staged handle that carries grant still cannot be leased (never a lease, ADR 0029 + 0019)
+	// and cannot strengthen back to mounted or mediated on derivation.
+	rawGrant, err := ce.a.Control(ctx(t), "bus.mint@v1", map[string]any{
+		"resource": "file:/domain/data/note.txt", "rights": "read,grant", "access": "staged",
+	})
+	if err != nil {
+		t.Fatalf("mint staged: %v", err)
+	}
+	var stagedRoot struct {
+		Handle, ID, Access string
+		Lease              bool
+	}
+	json.Unmarshal(rawGrant, &stagedRoot)
+	if stagedRoot.Access != "staged" || stagedRoot.Lease {
+		t.Fatalf("mint staged reply = %+v", stagedRoot)
+	}
+	if insRow := inspectByID(t, ce.a)[stagedRoot.ID]; insRow.Access != "staged" || insRow.Lease {
+		t.Fatalf("inspect minted staged = %+v", insRow)
+	}
+	if _, err := ce.a.Control(ctx(t), "bus.lease@v1", map[string]any{"handle": stagedRoot.Handle, "rights": "read"}); code(err) != "lease_not_enforceable" {
+		t.Fatalf("lease over staged handle: got %v, want lease_not_enforceable", err)
+	}
+	if _, err := ce.a.Control(ctx(t), "bus.derive@v1", map[string]any{"handle": stagedRoot.Handle, "rights": "read", "access": "mounted"}); code(err) != "access_cannot_strengthen" {
+		t.Fatalf("strengthen staged->mounted: got %v, want access_cannot_strengthen", err)
+	}
+	if _, err := ce.a.Control(ctx(t), "bus.derive@v1", map[string]any{"handle": stagedRoot.Handle, "rights": "read", "access": "mediated"}); code(err) != "access_not_mediated" {
+		t.Fatalf("strengthen staged->mediated: got %v, want access_not_mediated", err)
+	}
+	if _, err := ce.a.Control(ctx(t), "bus.derive@v1", map[string]any{"handle": stagedRoot.Handle, "rights": "read", "access": "leased"}); code(err) != "bad_access" {
+		t.Fatalf("unknown access on derive: got %v, want bad_access", err)
+	}
+}

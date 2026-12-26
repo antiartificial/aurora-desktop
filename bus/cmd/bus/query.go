@@ -154,7 +154,7 @@ func cmdInspect(args []string) int {
 			exp = h.Expires.Format("15:04:05.000")
 		}
 		kind := h.Access
-		if h.Lease {
+		if h.Lease && h.Access != string(server.AccessStaged) {
 			kind += " lease"
 		}
 		fmt.Printf("  %s  resource=%s  rights=%s  access=%s  holder=%s  minter=%s  expires=%s\n", h.ID, h.Resource, h.Rights, kind, h.Holder, h.Minter, exp)

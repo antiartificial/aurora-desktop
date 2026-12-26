@@ -1,0 +1,35 @@
+{
+  "request": {
+    "v": 1,
+    "op": "export",
+    "domain": "win-text-1a2b3c4d-aabbcc",
+    "path": "/domain/data/note.txt",
+    "mode": "ro"
+  },
+  "reply": {
+    "v": 1,
+    "ok": true,
+    "app": "org.example.win",
+    "domain": "win-text-1a2b3c4d-aabbcc",
+    "verb": "registry.export@v1",
+    "effect": "external",
+    "export_id": "exp-0123456789abcdef01234567",
+    "staged_path": "/run/user/1000/aurora/exports/exp-0123456789abcdef01234567/note.txt",
+    "source_object": "file:/domain/data/note.txt",
+    "derived_rights": "read",
+    "access": "staged",
+    "ttl_seconds": 300,
+    "cap": "cap:0123456789abcdef"
+  },
+  "done_request": {
+    "v": 1,
+    "op": "export_done",
+    "export_id": "exp-0123456789abcdef01234567",
+    "unread_only": true
+  },
+  "done_reply": {
+    "v": 1,
+    "ok": true,
+    "removed": true
+  }
+}

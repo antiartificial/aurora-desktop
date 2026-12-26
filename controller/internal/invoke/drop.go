@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/antiartificial/aurora/contracts/manifest"
+	"github.com/antiartificial/aurora/controller/internal/capbus"
 	"github.com/antiartificial/aurora/controller/internal/prov"
 	"github.com/antiartificial/aurora/controller/ticket"
 )
@@ -87,6 +88,7 @@ type dropRec struct {
 	DropGrant
 	previewMu       sync.Mutex // serializes one drop's decoder and release, not unrelated drops
 	caps            *capSet
+	source          sourceCap
 	previewApproved map[string]bool // exact host file + isolated decoder, guarded by dropState.mu
 }
 
@@ -299,12 +301,21 @@ func (iv *Invoker) Drop(ctx context.Context, req DropRequest) (*DropResult, *Err
 			res.Refused = append(res.Refused, DropRefusal{it.path, "could not be mounted into the domain: " + err.Error()})
 			continue
 		}
-		g := prov.Grant{Path: it.path, Mode: req.Mode, Source: prov.SourcePowerbox}
+		g := prov.Grant{Path: it.path, Mode: req.Mode, Source: prov.SourcePowerbox, Grantable: true}
 		gs := []prov.Grant{g}
 		cs := iv.mintCapsTTL(gs, 0)
 		ident, _ := iv.domainIdentity(req.Domain, false)
 		iv.announceHeld(gs[0], ident, appID)
-		rec := &dropRec{DropGrant: DropGrant{ID: m.ID, Host: it.path, Guest: m.Guest, Mode: req.Mode, Dir: m.Dir, Source: prov.SourcePowerbox, Ticket: nonce, Cap: gs[0].Cap}, caps: cs, previewApproved: map[string]bool{}}
+		var srcHandle capbus.Handle
+		if len(cs.ids) == 1 && len(cs.tokens) == 1 {
+			srcHandle = capbus.Handle{Token: cs.tokens[0], ID: cs.ids[0]}
+		}
+		rec := &dropRec{
+			DropGrant:       DropGrant{ID: m.ID, Host: it.path, Guest: m.Guest, Mode: req.Mode, Dir: m.Dir, Source: prov.SourcePowerbox, Ticket: nonce, Cap: gs[0].Cap},
+			caps:            cs,
+			source:          sourceCap{resource: g.Resource(), rights: g.Rights(), handle: srcHandle},
+			previewApproved: map[string]bool{},
+		}
 		st.mu.Lock()
 		if st.closing[req.Domain] {
 			st.mu.Unlock()

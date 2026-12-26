@@ -288,6 +288,8 @@ func (s *Service) dispatch(req proto.Envelope) (out any, e *invoke.Error) {
 		if e = decode(req, &q); e == nil {
 			out, e = invokeResult(s.Inv.Invoke(context.Background(), q))
 		}
+	case "registry.export@v1":
+		return s.export(req)
 	case "registry.media.preview@v1":
 		return s.mediaPreview(req)
 	case "registry.media.release@v1":

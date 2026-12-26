@@ -189,9 +189,9 @@ check "the text the guest app owns arrived in the host app" grepq "$RUN/host-tar
 check "so did the HTML" grepq "$RUN/host-target.log" "<i>out of Aurora</i>"
 check "the guest app saw the drop complete, not a cancel" bash -c "grep -q dropped '$RUN/guest-source.log' && grep -q finished '$RUN/guest-source.log' && ! grep -q cancelled '$RUN/guest-source.log'"
 
-step "drag a FILE out of an app in a domain" "an in-domain path is never handed to the host: it would name nothing there"
+step "drag a FILE out of an app in a domain" "an in-domain path is never handed to the host; single-file export stages via registry.export@v1 (ADR 0029, see demos/file-export/run.sh)"
 if [ -z "$CG" ]; then
-  skip "no cgroup subtree on this machine (the same step runs in compositor/tests/dnd.rs)"
+  skip "no cgroup subtree on this machine (the same step runs in compositor/tests/dnd.rs; see demos/file-export/run.sh for full export staging)"
 else
   XDG_RUNTIME_DIR=$GRT WAYLAND_DISPLAY=$GD sh -c 'echo $$ > "$0/cgroup.procs" && exec "$@"' "$CG" \
      "$EX/dndclient" source --size 400x300 "text/uri-list|file:///run/aurora/drops/1/dropped-note.txt
@@ -215,11 +215,12 @@ else
   waitf "the host app to see the drag" grepq "$RUN/host-target2.log" enter
   DHENTER=$(grep -m1 '^enter' "$RUN/host-target2.log")
   printf '   the host app was offered: %s\n' "${DHENTER#enter * }"
-  check "the host was offered the HTML and NOT the path" has "$DHENTER" "types=text/html"
+  check "the plain-text path twin is withheld from the host" bash -c "! grep -q 'text/plain' <<<\"\$1\"" _ "$DHENTER"
+  check "the HTML representation is offered to the host" has "$DHENTER" "text/html"
   hostask "release"
   waitf "the host app to read the data" grepq "$RUN/host-target2.log" finished
   sed -n 's/^data /   got: /p' "$RUN/host-target2.log"
-  check "no in-domain path reached the host" bash -c "! grep -q '/run/aurora/drops' '$RUN/host-target2.log'"
+  check "no in-domain path reached the host (unapproved export closes pipe empty)" bash -c "! grep -q '/run/aurora/drops' '$RUN/host-target2.log'"
 fi
 
 step "one rich copy, four representations, both ways" "the PASTING side picks from exactly what was offered; nothing is converted or invented"

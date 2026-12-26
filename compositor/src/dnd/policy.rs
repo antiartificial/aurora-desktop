@@ -54,6 +54,15 @@ pub fn for_host(offered: &[String], confined: bool) -> Vec<String> {
     if confined { for_confined(offered) } else { offered.to_vec() }
 }
 
+/// The types a confined guest drag may offer the HOST when a single-file read-only export
+/// is available through the controller (decision 0029): what `for_confined` allows, plus
+/// `text/uri-list` whose bytes Aurora replaces with a controller-staged path at `send`.
+/// Relatives (`x-special/gnome-copied-files`, `text/x-moz-url`, ...) and the plain-text
+/// twin stay withheld so no in-domain path leaks to the host.
+pub fn for_host_export(offered: &[String]) -> Vec<String> {
+    for_grant(offered)
+}
+
 /// The types of `offered` that a confined client may be shown.
 ///
 /// File-naming types are withheld. So is plain text when a file type is present: a file drag's
@@ -107,6 +116,20 @@ mod tests {
         assert_eq!(for_host(&files, false), files);
         let text = v(&["text/plain;charset=utf-8", "text/html"]);
         assert_eq!(for_host(&text, true), text);
+    }
+
+    #[test]
+    fn a_host_export_keeps_only_uri_list_and_non_path_types() {
+        let offered = v(&[
+            "text/uri-list",
+            "text/plain;charset=utf-8",
+            "x-special/gnome-copied-files",
+            "text/x-moz-url",
+            "image/png",
+        ]);
+        assert_eq!(for_host_export(&offered), v(&["text/uri-list", "image/png"]));
+        assert_eq!(for_host_export(&v(&["text/uri-list"])), v(&["text/uri-list"]));
+        assert!(for_host_export(&v(&["x-special/gnome-copied-files", "text/plain"])).is_empty());
     }
 
     #[test]

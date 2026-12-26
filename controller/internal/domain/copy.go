@@ -134,6 +134,143 @@ func openDirectory(path string) (*os.File, error) {
 	return f, nil
 }
 
+// OpenDirNoFollow opens path as a pinned directory descriptor without following
+// any symlink component along path.
+func OpenDirNoFollow(path string) (*os.File, error) {
+	return openDirectory(path)
+}
+
+// OpenRegularNoFollow opens an absolute path without following any symlink
+// component, refusing directories (EISDIR) and non-regular files (EINVAL).
+func OpenRegularNoFollow(path string) (*os.File, error) {
+	f, err := openWithoutSymlinks(path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EISDIR}
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}
+	}
+	return f, nil
+}
+
+// OpenRegularAtNoFollow opens a regular file at rel beneath the pinned
+// directory root without following any symlink component. It uses O_NONBLOCK
+// so a FIFO or special file cannot block the caller, and rejects directories
+// (EISDIR) and non-regular files (EINVAL) via fstat on the opened descriptor.
+func OpenRegularAtNoFollow(root *os.File, rel string) (*os.File, error) {
+	clean := filepath.Clean(rel)
+	if root == nil || rel == "" || filepath.IsAbs(rel) || clean == "." || clean == ".." ||
+		strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return nil, &os.PathError{Op: "openat", Path: rel, Err: syscall.EINVAL}
+	}
+	parts := strings.Split(clean, string(filepath.Separator))
+	parentFD := int(root.Fd())
+	ownedFD := -1
+	for _, component := range parts[:len(parts)-1] {
+		fd, err := syscall.Openat(parentFD, component,
+			syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err == syscall.ENOTDIR {
+			// On Linux, O_DIRECTORY|O_NOFOLLOW on a symlink returns ENOTDIR rather
+			// than ELOOP. Probe the entry with O_PATH|O_NOFOLLOW so callers can
+			// distinguish a symlink traversal attempt from a plain non-directory.
+			if metaFD, merr := syscall.Openat(parentFD, component, linuxOPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0); merr == nil {
+				meta := os.NewFile(uintptr(metaFD), component)
+				if info, serr := meta.Stat(); serr == nil && info.Mode()&os.ModeSymlink != 0 {
+					err = syscall.ELOOP
+				}
+				_ = meta.Close()
+			}
+		}
+		if ownedFD >= 0 {
+			_ = syscall.Close(ownedFD)
+		}
+		if err != nil {
+			return nil, err
+		}
+		ownedFD, parentFD = fd, fd
+	}
+	fd, err := syscall.Openat(parentFD, parts[len(parts)-1],
+		syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if ownedFD >= 0 {
+		_ = syscall.Close(ownedFD)
+	}
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), clean)
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, &os.PathError{Op: "openat", Path: rel, Err: syscall.EISDIR}
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, &os.PathError{Op: "openat", Path: rel, Err: syscall.EINVAL}
+	}
+	return f, nil
+}
+
+func validSingleEntry(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsRune(name, filepath.Separator) && !strings.ContainsRune(name, '\x00')
+}
+
+// CreateDirAt creates a new single-component directory beneath parent with perm
+// and opens it pinned with O_NOFOLLOW|O_DIRECTORY.
+func CreateDirAt(parent *os.File, name string, perm fs.FileMode) (*os.File, error) {
+	if parent == nil || !validSingleEntry(name) {
+		return nil, &os.PathError{Op: "mkdirat", Path: name, Err: syscall.EINVAL}
+	}
+	if err := syscall.Mkdirat(int(parent.Fd()), name, uint32(perm.Perm())); err != nil {
+		return nil, err
+	}
+	fd, err := syscall.Openat(int(parent.Fd()), name,
+		syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		_ = removeTreeAt(parent, name)
+		return nil, err
+	}
+	dir := os.NewFile(uintptr(fd), name)
+	if err := dir.Chmod(perm.Perm()); err != nil {
+		_ = dir.Close()
+		_ = removeTreeAt(parent, name)
+		return nil, err
+	}
+	return dir, nil
+}
+
+// CopyOpenedRegularToDir copies an already-opened regular file into a pinned
+// destination directory under a single-component filename without following
+// symlinks or truncating any existing inode.
+func CopyOpenedRegularToDir(in *os.File, target *os.File, name string, perm fs.FileMode) error {
+	if in == nil || target == nil || !validSingleEntry(name) {
+		return &os.PathError{Op: "copy", Path: name, Err: syscall.EINVAL}
+	}
+	return copyOpenedFileAt(in, target, name, perm)
+}
+
+// RemoveTreeAt removes one entry relative to a pinned directory without
+// following symlinks.
+func RemoveTreeAt(parent *os.File, name string) error {
+	if parent == nil || !validSingleEntry(name) {
+		return &os.PathError{Op: "unlinkat", Path: name, Err: syscall.EINVAL}
+	}
+	return removeTreeAt(parent, name)
+}
+
 // openFileAt walks a path below an already-open directory without following
 // symlinks. It is used to verify entries inside a staged tree without
 // re-resolving that tree through a pathname that may have been renamed.
@@ -149,6 +286,18 @@ func openFileAt(root *os.File, rel string) (*os.File, error) {
 	for _, component := range parts[:len(parts)-1] {
 		fd, err := syscall.Openat(parentFD, component,
 			syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err == syscall.ENOTDIR {
+			// On Linux, O_DIRECTORY|O_NOFOLLOW on a symlink returns ENOTDIR rather
+			// than ELOOP. Probe the entry with O_PATH|O_NOFOLLOW so callers can
+			// distinguish a symlink traversal attempt from a plain non-directory.
+			if metaFD, merr := syscall.Openat(parentFD, component, linuxOPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0); merr == nil {
+				meta := os.NewFile(uintptr(metaFD), component)
+				if info, serr := meta.Stat(); serr == nil && info.Mode()&os.ModeSymlink != 0 {
+					err = syscall.ELOOP
+				}
+				_ = meta.Close()
+			}
+		}
 		if ownedFD >= 0 {
 			_ = syscall.Close(ownedFD)
 		}

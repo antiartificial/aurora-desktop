@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/antiartificial/aurora/contracts/object"
 	"github.com/antiartificial/aurora/controller/internal/apps"
 	"github.com/antiartificial/aurora/controller/internal/prov"
 )
@@ -69,6 +70,8 @@ type launched struct {
 	// surface from one publishing another app's.
 	identity string
 	attested bool
+	caps     *capSet
+	dataCap  sourceCap
 	cancel   context.CancelFunc
 	done     chan struct{}
 	exit     int
@@ -86,12 +89,13 @@ type launchState struct {
 	stop     context.CancelFunc
 	running  map[string]*launched // domain name -> launch
 	failures map[string]launchFailure
+	exports  *exportState
 	wg       sync.WaitGroup
 }
 
 func (iv *Invoker) launches() *launchState {
 	iv.launchOnce.Do(func() {
-		s := &launchState{running: map[string]*launched{}, failures: map[string]launchFailure{}}
+		s := &launchState{running: map[string]*launched{}, failures: map[string]launchFailure{}, exports: newExportState()}
 		s.ctx, s.stop = context.WithCancel(context.Background())
 		iv.lstate = s
 	})
@@ -280,7 +284,20 @@ func (iv *Invoker) launch(ctx context.Context, app *apps.App) (*LaunchResult, *E
 	}
 	grants := iv.launchGrants(app)
 	cs := iv.mintCapsTTL(grants, 0)
+	l.caps = cs
 	undo = append(undo, func() { cs.release(iv.logf) })
+	// Windowed apps own /domain/data and are export-capable by default
+	// (decision 0029): mint a domain-data root handle carrying read,write,grant
+	// so registry.export@v1 can enforce grant and derive a read-only staged handle.
+	l.dataCap = iv.mintSourceCap("file:/domain/data", object.Read|object.Write|object.Grant, 0, prov.AccessMounted)
+	if l.dataCap.handle.ID != "" {
+		dataCapID := l.dataCap.handle.ID
+		undo = append(undo, func() {
+			if err := iv.Caps.Revoke(dataCapID); err != nil {
+				iv.logf("WARNING: revoke of domain data handle %s failed: %v", dataCapID, err)
+			}
+		})
+	}
 	ident := domIdent{}
 	ident.ID, ident.Attested = iv.domainIdentity(name, true, app.Manifest.App.A11yService)
 	l.identity, l.attested = ident.ID, ident.Attested
@@ -591,4 +608,5 @@ func (iv *Invoker) stopLaunches() {
 	case <-time.After(10 * time.Second):
 		iv.logf("WARNING: some windows did not end within 10s of shutdown; their domains may remain (domain list)")
 	}
+	iv.closeExports()
 }

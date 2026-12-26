@@ -7,6 +7,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/antiartificial/aurora/contracts/object"
 )
 
 // Every shape of grant the controller composes is labelled for what revoking
@@ -51,5 +53,32 @@ func TestAccessLabelSurvivesIntoTheStoredRecord(t *testing.T) {
 	}
 	if !strings.Contains(AccessNote(""), "before decision 0019") {
 		t.Fatal(AccessNote(""))
+	}
+}
+
+func TestStagedAccessNoteAndGrantRights(t *testing.T) {
+	if strings.Contains(strings.ToLower(AccessStaged+AccessNote(AccessStaged)), "lease") {
+		t.Fatalf("staged access note must never mention a lease: %q", AccessNote(AccessStaged))
+	}
+	if !strings.Contains(AccessNote(AccessStaged), "bounded lifetime") {
+		t.Fatalf("staged access note = %q", AccessNote(AccessStaged))
+	}
+	cases := []struct {
+		name string
+		g    Grant
+		want object.Rights
+	}{
+		{"device", Grant{Path: "device:gpu", Mode: ModeUse, Device: "gpu"}, object.Use},
+		{"ui", Grant{Path: "ui:read", Mode: ModeUse, UI: "read", UIFor: "domain:x:1"}, object.Use},
+		{"host", Grant{Host: "example.com"}, object.Use},
+		{"file ro", Grant{Path: "/a", Mode: "ro"}, object.Read},
+		{"file rw", Grant{Path: "/a", Mode: "rw"}, object.Read | object.Write},
+		{"file ro grantable", Grant{Path: "/a", Mode: "ro", Grantable: true}, object.Read | object.Grant},
+		{"file rw grantable", Grant{Path: "/a", Mode: "rw", Grantable: true}, object.Read | object.Write | object.Grant},
+	}
+	for _, tc := range cases {
+		if got := tc.g.Rights(); got != tc.want {
+			t.Errorf("%s: Rights() = %s, want %s", tc.name, got, tc.want)
+		}
 	}
 }

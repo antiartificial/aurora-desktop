@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"syscall"
+
+	"github.com/antiartificial/aurora/contracts/object"
 )
 
 // Attr is the xattr that carries the record on the output file.
@@ -12,6 +14,10 @@ const Attr = "user.aurora.provenance"
 
 // Topic is the bus topic a record is published on.
 const Topic = "provenance.created"
+
+// TopicExported is the non-ephemeral bus topic published whenever a file is
+// exported out of a domain (decision 0029).
+const TopicExported = "provenance.exported"
 
 // TopicHeld is published, by the connection that minted a device grant's handle, once the grant is composed into
 // a domain's namespace and before the payload runs: {"cap","resource","domain"}. The compositor's capability
@@ -112,6 +118,30 @@ type Grant struct {
 	// answer for a mounted grant is not the one a revoked handle suggests.
 	// Empty on records written before 0019, which say nothing either way.
 	Access string `json:"access,omitempty"`
+	// Grantable marks a grant that authorizes deriving weaker handles (such as
+	// single-file read-only export, decision 0029), adding object.Grant to Rights().
+	Grantable bool `json:"grantable,omitempty"`
+}
+
+// Rights returns the capability rights this grant carries over its object
+// (decisions 0018, 0029). Device, UI, and host grants carry Use; file grants
+// carry Read (ro) or Read|Write (rw), plus Grant only when export-authorized.
+func (g Grant) Rights() object.Rights {
+	var r object.Rights
+	switch {
+	case g.Device != "" || g.UI != "" || g.Host != "":
+		r = object.Use
+	case g.Mode == "rw":
+		r = object.Read | object.Write
+	case g.Mode == "ro":
+		r = object.Read
+	case g.Mode == ModeUse:
+		r = object.Use
+	}
+	if g.Grantable && r != 0 {
+		r |= object.Grant
+	}
+	return r
 }
 
 // What revoking a grant's handle can take back (decision 0019). The names say
@@ -124,6 +154,10 @@ const (
 	// device node) for the life of the domain. The handle's expiry and
 	// revocation are bookkeeping; a holder's open fd survives both.
 	AccessMounted = "mounted"
+	// AccessStaged: a copy staged outside the domain with a bounded lifetime
+	// (decision 0029). Strictly weaker than mounted: once read by the host,
+	// revoking the handle cannot take the bytes back.
+	AccessStaged = "staged"
 	// AccessUnclassified: the controller does not claim either way.
 	AccessUnclassified = "unclassified"
 )
@@ -145,10 +179,30 @@ func AccessNote(access string) string {
 	switch access {
 	case AccessMounted:
 		return "mounted: revoking the handle does not withdraw access the app already holds (decision 0019)"
+	case AccessStaged:
+		return "staged: copied out of the domain with a bounded lifetime; once read by the host, revoking the handle cannot take it back (decision 0029)"
 	case "":
 		return "access kind not recorded (written before decision 0019): revocation may not have withdrawn access"
 	}
 	return access + ": revocation is not claimed to withdraw access already held"
+}
+
+// ExportRecord is the provenance event published on TopicExported whenever a
+// file leaves a domain (decision 0029).
+type ExportRecord struct {
+	App            string `json:"app"`
+	Domain         string `json:"domain"`
+	DomainAttested bool   `json:"domain_attested,omitempty"`
+	Verb           string `json:"verb"`
+	Effect         string `json:"effect"`
+	SourceObject   string `json:"source_object"`
+	DerivedRights  string `json:"derived_rights"`
+	ExportID       string `json:"export_id"`
+	TTLSeconds     int    `json:"ttl_seconds"`
+	Cap            string `json:"cap,omitempty"`
+	SourceCap      string `json:"source_cap,omitempty"`
+	Access         string `json:"access,omitempty"`
+	TS             string `json:"ts"`
 }
 
 // Record says where a file came from.

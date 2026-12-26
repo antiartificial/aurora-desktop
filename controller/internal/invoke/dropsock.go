@@ -127,8 +127,10 @@ func (s *DropServer) handle(ctx context.Context, c net.Conn) {
 		return
 	}
 	c.SetReadDeadline(time.Time{})
-	var req DropRequest
-	if err := json.Unmarshal(line, &req); err != nil {
+	var hdr struct {
+		Op string `json:"op"`
+	}
+	if err := json.Unmarshal(line, &hdr); err != nil {
 		refuseConn(c, "bad_request", "unreadable request: "+err.Error())
 		return
 	}
@@ -147,8 +149,13 @@ func (s *DropServer) handle(ctx context.Context, c net.Conn) {
 		c.Read(b[:])
 		cancel()
 	}()
-	switch req.Op {
+	switch hdr.Op {
 	case "", "drop":
+		var req DropRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			refuseConn(c, "bad_request", "unreadable request: "+err.Error())
+			return
+		}
 		res, e := s.Inv.Drop(rctx, req)
 		if e != nil {
 			s.logf("drop: refused for %s: %s (%s)", req.Domain, e.Msg, e.Detail)
@@ -160,12 +167,45 @@ func (s *DropServer) handle(ctx context.Context, c net.Conn) {
 			*DropResult
 		}{1, res})
 	case "release":
+		var req DropRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			refuseConn(c, "bad_request", "unreadable request: "+err.Error())
+			return
+		}
 		if e := s.Inv.ReleaseDrop(req.Domain, req.ID); e != nil {
 			reply(c, map[string]any{"v": 1, "ok": false, "code": e.Code, "error": e.Msg, "detail": e.Detail})
 			return
 		}
 		reply(c, map[string]any{"v": 1, "ok": true})
+	case "export":
+		var req ExportRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			refuseConn(c, "bad_request", "unreadable export request: "+err.Error())
+			return
+		}
+		res, e := s.Inv.Export(rctx, req)
+		if e != nil {
+			s.logf("export: refused for %s: %s (%s)", req.Domain, e.Msg, e.Detail)
+			reply(c, map[string]any{"v": 1, "ok": false, "code": e.Code, "error": e.Msg, "detail": e.Detail})
+			return
+		}
+		reply(c, struct {
+			V int `json:"v"`
+			*ExportResult
+		}{1, res})
+	case "export_done":
+		var req ExportDoneRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			refuseConn(c, "bad_request", "unreadable export_done request: "+err.Error())
+			return
+		}
+		removed, e := s.Inv.ReleaseExport(req.ExportID, req.UnreadOnly)
+		if e != nil {
+			reply(c, map[string]any{"v": 1, "ok": false, "code": e.Code, "error": e.Msg, "detail": e.Detail})
+			return
+		}
+		reply(c, map[string]any{"v": 1, "ok": true, "removed": removed})
 	default:
-		refuseConn(c, "bad_request", fmt.Sprintf("unknown op %q", req.Op))
+		refuseConn(c, "bad_request", fmt.Sprintf("unknown op %q", hdr.Op))
 	}
 }

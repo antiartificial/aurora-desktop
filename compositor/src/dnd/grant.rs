@@ -116,6 +116,126 @@ pub fn rewritten_list(g: &Grant) -> Vec<u8> {
     g.guest.iter().map(|p| format!("{}\r\n", super::uri::to_uri(p))).collect::<String>().into_bytes()
 }
 
+#[derive(Deserialize, Debug)]
+struct ExportReply {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    domain: String,
+    #[serde(default)]
+    export_id: String,
+    #[serde(default)]
+    staged_path: String,
+    #[serde(default)]
+    derived_rights: String,
+    #[serde(default)]
+    access: String,
+}
+
+/// What the controller staged for a single-file read-only export (decision 0029).
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct Exported {
+    pub export_id: String,
+    pub staged_path: String,
+}
+
+/// Where the controller stages exported files (`$XDG_RUNTIME_DIR/aurora/exports/`).
+pub fn export_root() -> Result<String, String> {
+    let rt = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR is not set".to_string())?;
+    let trimmed = rt.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("XDG_RUNTIME_DIR is empty".into());
+    }
+    Ok(format!("{trimmed}/aurora/exports/"))
+}
+
+/// The request line for `op: "export"` (pinned by `controller/testdata/export-wire.json`).
+pub fn export_request_line(domain: &str, guest_path: &str) -> String {
+    serde_json::json!({"v": 1, "op": "export", "domain": domain, "path": guest_path, "mode": "ro"}).to_string()
+}
+
+/// The request line for `op: "export_done"` (pinned by `controller/testdata/export-wire.json`).
+pub fn export_done_line(export_id: &str, unread_only: bool) -> String {
+    serde_json::json!({"v": 1, "op": "export_done", "export_id": export_id, "unread_only": unread_only}).to_string()
+}
+
+/// Judge a controller export reply. The staged path must sit under `export_prefix`
+/// (`$XDG_RUNTIME_DIR/aurora/exports/`) with no `..`, NUL, or newline; any violation
+/// refuses the export whole.
+pub fn parse_export_reply(line: &str, domain: &str, export_prefix: &str) -> Result<Exported, String> {
+    let r: ExportReply = serde_json::from_str(line).map_err(|e| format!("unreadable export reply from the controller: {e}"))?;
+    if !r.ok {
+        let why = if r.error.is_empty() { "refused".to_string() } else { r.error };
+        return Err(format!("the controller refused the export ({}): {why}", if r.code.is_empty() { "no code" } else { &r.code }));
+    }
+    if r.domain != domain {
+        return Err(format!("the controller answered for domain {:?}, not {domain:?}", r.domain));
+    }
+    if r.export_id.is_empty()
+        || r.export_id.contains("..")
+        || r.export_id.contains('/')
+        || r.export_id.contains('\0')
+        || r.export_id.contains('\n')
+        || r.export_id.contains('\r')
+    {
+        return Err(format!("invalid export_id {:?}", r.export_id.chars().take(80).collect::<String>()));
+    }
+    let path_ok = r.staged_path.starts_with(export_prefix)
+        && r.staged_path.len() > export_prefix.len()
+        && !r.staged_path.contains("..")
+        && !r.staged_path.contains('\0')
+        && !r.staged_path.contains('\n')
+        && !r.staged_path.contains('\r');
+    if !path_ok {
+        return Err(format!(
+            "the controller named a staged path outside {export_prefix}: {:?}",
+            r.staged_path.chars().take(80).collect::<String>()
+        ));
+    }
+    if !r.derived_rights.is_empty() && r.derived_rights != "read" {
+        return Err(format!("the controller returned unexpected derived_rights {:?}", r.derived_rights));
+    }
+    if !r.access.is_empty() && r.access != "staged" {
+        return Err(format!("the controller returned unexpected access {:?}", r.access));
+    }
+    Ok(Exported { export_id: r.export_id, staged_path: r.staged_path })
+}
+
+/// Ask the controller to stage one guest file read-only for export to the host. Blocking; call off the main loop.
+pub fn export_ask(socket: &Path, allow: &Allowlist, domain: &str, guest_path: &str) -> Result<Exported, String> {
+    let prefix = export_root()?;
+    let s = UnixStream::connect(socket).map_err(|e| format!("cannot reach the controller at {}: {e}", socket.display()))?;
+    let (uid, pid) = peer_cred(&s).map_err(|e| format!("no peer credentials: {e}"))?;
+    let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
+    peer_ok(allow, uid, pid, cg.as_deref()).map_err(|e| format!("not talking to {}: {e}", socket.display()))?;
+    s.set_read_timeout(Some(REPLY_WITHIN)).ok();
+    s.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    let mut w = &s;
+    writeln!(w, "{}", export_request_line(domain, guest_path)).map_err(|e| format!("cannot send export to the controller: {e}"))?;
+    let mut line = String::new();
+    BufReader::new(s.take(MAX_REPLY)).read_line(&mut line).map_err(|e| format!("no export reply from the controller: {e}"))?;
+    parse_export_reply(line.trim_end(), domain, &prefix)
+}
+
+/// Notify the controller that a drag-out finished or was cancelled so an unread staged copy can be removed at once.
+pub fn export_done(socket: &Path, allow: &Allowlist, export_id: &str, unread_only: bool) -> Result<(), String> {
+    let s = UnixStream::connect(socket).map_err(|e| format!("cannot reach the controller at {}: {e}", socket.display()))?;
+    let (uid, pid) = peer_cred(&s).map_err(|e| format!("no peer credentials: {e}"))?;
+    let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
+    peer_ok(allow, uid, pid, cg.as_deref()).map_err(|e| format!("not talking to {}: {e}", socket.display()))?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    s.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    let mut w = &s;
+    writeln!(w, "{}", export_done_line(export_id, unread_only)).map_err(|e| format!("cannot send export_done to the controller: {e}"))?;
+    let mut line = String::new();
+    let _ = BufReader::new(s.take(MAX_REPLY)).read_line(&mut line);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +299,46 @@ mod tests {
         assert!(peer_ok(&allow, 1001, 5, Some(host)).is_err());
         assert!(peer_ok(&allow, 1000, 5, Some(dom)).is_err());
         assert!(peer_ok(&allow, 1000, 5, None).is_err());
+    }
+
+    #[test]
+    fn the_export_wire_fixture_matches_request_reply_and_done() {
+        let fix: serde_json::Value = serde_json::from_str(include_str!("../../../controller/testdata/export-wire.json")).unwrap();
+        let got_req: serde_json::Value = serde_json::from_str(&export_request_line("win-text-1a2b3c4d-aabbcc", "/domain/data/note.txt")).unwrap();
+        assert_eq!(&got_req, &fix["request"], "controller/testdata/export-wire.json and compositor disagree about export request");
+
+        let got_done: serde_json::Value = serde_json::from_str(&export_done_line("exp-0123456789abcdef01234567", true)).unwrap();
+        assert_eq!(&got_done, &fix["done_request"], "controller/testdata/export-wire.json and compositor disagree about export_done");
+
+        let got_rep = parse_export_reply(&fix["reply"].to_string(), "win-text-1a2b3c4d-aabbcc", "/run/user/1000/aurora/exports/").unwrap();
+        assert_eq!(got_rep.export_id, "exp-0123456789abcdef01234567");
+        assert_eq!(got_rep.staged_path, "/run/user/1000/aurora/exports/exp-0123456789abcdef01234567/note.txt");
+    }
+
+    #[test]
+    fn an_export_reply_outside_exports_root_or_with_traversal_is_refused() {
+        let prefix = "/run/user/1000/aurora/exports/";
+        let d = "win-x";
+        let mk = |path: &str, dom: &str, id: &str| {
+            serde_json::json!({
+                "v": 1, "ok": true, "domain": dom, "export_id": id,
+                "staged_path": path, "derived_rights": "read", "access": "staged"
+            })
+            .to_string()
+        };
+        assert!(parse_export_reply(&mk("/run/user/1000/aurora/exports/exp-1/a.txt", d, "exp-1"), d, prefix).is_ok());
+        for (name, line) in [
+            ("outside exports root", mk("/etc/passwd", d, "exp-1")),
+            ("host home path", mk("/home/arti/photo.png", d, "exp-1")),
+            ("traversal dotdot", mk("/run/user/1000/aurora/exports/exp-1/../../bus.sock", d, "exp-1")),
+            ("newline smuggling", mk("/run/user/1000/aurora/exports/exp-1/a\nfile:///etc/shadow", d, "exp-1")),
+            ("nul byte", mk("/run/user/1000/aurora/exports/exp-1/a\0b", d, "exp-1")),
+            ("wrong domain", mk("/run/user/1000/aurora/exports/exp-1/a.txt", "win-other", "exp-1")),
+            ("empty export id", mk("/run/user/1000/aurora/exports/exp-1/a.txt", d, "")),
+            ("slash in export id", mk("/run/user/1000/aurora/exports/exp-1/a.txt", d, "../bad")),
+            ("refusal", serde_json::json!({"ok": false, "code": "cap_no_grant", "error": "no grant"}).to_string()),
+        ] {
+            assert!(parse_export_reply(&line, d, prefix).is_err(), "{name} was accepted");
+        }
     }
 }

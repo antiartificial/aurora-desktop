@@ -49,9 +49,12 @@
 //! places outside every domain) drags its paths out unchanged.
 
 use std::any::Any;
-use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use smithay::backend::input::{ButtonState, InputTime};
 use smithay::input::dnd::{DndAction, Source, SourceMetadata};
@@ -71,8 +74,19 @@ use wayland_client::{
 };
 
 use super::host::{BTN_LEFT, DragClient};
-use super::{ForeignSurface, HostDnd, policy};
+use super::{ForeignSurface, HostDnd, grant, policy, uri};
 use crate::Aurora;
+use crate::trusted::socket::Allowlist;
+
+/// Maximum URI-list size read from a confined guest on drag-out (decision 0029).
+/// Only the URI list bytes are ever read by the compositor, never the guest file itself.
+const MAX_EXPORT_URI_LIST: usize = 16 * 1024;
+
+#[derive(Default)]
+struct ExportTracker {
+    finished: bool,
+    ids: Vec<String>,
+}
 
 /// A guest drag, wrapped so it can be taken away from Smithay's grab without being cancelled.
 pub struct GuestDrag {
@@ -88,8 +102,16 @@ pub struct GuestDrag {
     handed: AtomicBool,
     /// The drag ended inside Aurora (dropped on a guest window, or cancelled) before any hand-off.
     over: AtomicBool,
-    /// The client that started it is not provably outside a domain: it may not hand out paths.
+    /// The client that started it is not provably outside a domain: it may not hand out raw paths.
     confined: bool,
+    /// The domain the kernel placed the dragging client in, when confined and attested.
+    domain: Option<String>,
+    /// The controller's drop/export socket, if present when the drag started.
+    export_socket: Option<PathBuf>,
+    /// Peer allowlist for talking to the controller socket.
+    allow: Allowlist,
+    /// Export IDs staged during this drag, notified via `export_done` on finish/cancel.
+    exports: Arc<Mutex<ExportTracker>>,
     /// Whether the reason THIS drag could not be handed to the host has been logged. Per drag, so
     /// the second file drag out of a domain says so too, and a drag that keeps moving outside the
     /// window does not say it over and over.
@@ -124,6 +146,32 @@ impl GuestDrag {
     /// Can this drag still be handed to the host?
     fn open(&self) -> bool {
         !self.handed() && !self.over.load(Ordering::SeqCst) && self.inner.alive()
+    }
+
+    /// Can a confined drag ask the controller to stage a single-file read-only export?
+    fn can_export(&self) -> bool {
+        self.confined && self.domain.is_some() && self.export_socket.is_some()
+    }
+
+    /// Notify the controller off-thread when the drag finishes or cancels so unread staged copies go away.
+    fn finish_exports(&self) {
+        let ids = {
+            let mut tr = self.exports.lock().unwrap();
+            tr.finished = true;
+            std::mem::take(&mut tr.ids)
+        };
+        let Some(socket) = self.export_socket.clone() else { return };
+        if ids.is_empty() {
+            return;
+        }
+        let allow = self.allow.clone();
+        std::thread::spawn(move || {
+            for id in ids {
+                if let Err(e) = grant::export_done(&socket, &allow, &id, true) {
+                    eprintln!("aurora-compositor: dnd: export_done for {id} failed: {e}");
+                }
+            }
+        });
     }
 }
 
@@ -187,11 +235,24 @@ impl Source for Wrapped {
 
 /// Wrap a guest's drag source and remember it, so the pointer leaving the window can hand it over.
 /// Called for every guest drag; with no host bridge it only ever forwards.
-pub fn wrap<S: Source>(state: &mut Aurora, source: S, confined: bool) -> Wrapped {
+pub fn wrap<S: Source>(state: &mut Aurora, source: S, confined: bool, domain: Option<String>) -> Wrapped {
     // `Source` is `'static`, so a Wayland source can be recognised as one; anything else (an
     // Xwayland or client-local drag) keeps the trait's behaviour.
     let wl = (&source as &dyn Any).downcast_ref::<WlDataSource>().cloned();
-    let g = Arc::new(GuestDrag { inner: Box::new(source), wl, handed: AtomicBool::new(false), over: AtomicBool::new(false), confined, noted: AtomicBool::new(false) });
+    let export_socket = state.drop_socket.clone().filter(|p| p.exists());
+    let allow = state.trusted.allow.clone();
+    let g = Arc::new(GuestDrag {
+        inner: Box::new(source),
+        wl,
+        handed: AtomicBool::new(false),
+        over: AtomicBool::new(false),
+        confined,
+        domain,
+        export_socket,
+        allow,
+        exports: Arc::new(Mutex::new(ExportTracker::default())),
+        noted: AtomicBool::new(false),
+    });
     state.guest_drag = Some(g.clone());
     Wrapped(g)
 }
@@ -269,7 +330,11 @@ fn hand_off(state: &mut Aurora, hd: &mut HostDnd, g: &Arc<GuestDrag>, serial: u3
     if all.is_empty() {
         return false;
     }
-    let mimes = policy::for_host(&all, g.confined);
+    // Non-blocking hand-off (decision 0029, Fact 2): never prompt or run IPC before start_drag.
+    // When confined with a known domain and controller socket, offer text/uri-list (Copy only)
+    // and stage the single file at `send` time; otherwise withhold all path-bearing types.
+    let exporting = g.can_export() && all.iter().any(|m| policy::is_uri_list(m));
+    let mimes = if exporting { policy::for_host_export(&all) } else { policy::for_host(&all, g.confined) };
     if mimes.is_empty() {
         if !g.noted.swap(true, Ordering::SeqCst) {
             eprintln!(
@@ -297,7 +362,8 @@ fn hand_off(state: &mut Aurora, hd: &mut HostDnd, g: &Arc<GuestDrag>, serial: u3
         source.offer(m.clone());
     }
     if source.version() >= 3 {
-        source.set_actions(g.wl_actions());
+        let actions = if exporting { WlDndAction::Copy } else { g.wl_actions() };
+        source.set_actions(actions);
     }
     let icon = icon::make(&hd.feeder, &qh);
     hd.feeder.device.start_drag(Some(&source), &origin, icon.as_ref().map(|i| &i.surface), serial);
@@ -334,8 +400,17 @@ impl Dispatch<HostSource, Arc<GuestDrag>> for DragClient {
         use wl_data_source::Event::*;
         match e {
             Target { mime_type } => g.target(mime_type),
-            // Straight through: the host target's pipe goes to the guest app, which writes into it.
-            Send { mime_type, fd } => g.inner.send(&mime_type, fd),
+            Send { mime_type, fd } => {
+                // Confined file drags never pass raw guest paths to the host: read only the
+                // bounded URI list bytes, ask the controller to stage one file read-only, and
+                // write the staged file:// URI to the host pipe (decision 0029).
+                if g.confined && policy::names_files(&mime_type) {
+                    export_send(g, &mime_type, fd);
+                } else {
+                    // Straight through: the host target's pipe goes to the guest app, which writes into it.
+                    g.inner.send(&mime_type, fd);
+                }
+            }
             Action { dnd_action: WEnum::Value(a) } => {
                 for (flag, act) in [(WlDndAction::Copy, DndAction::Copy), (WlDndAction::Move, DndAction::Move), (WlDndAction::Ask, DndAction::Ask)] {
                     if a.contains(flag) {
@@ -347,13 +422,150 @@ impl Dispatch<HostSource, Arc<GuestDrag>> for DragClient {
             DndFinished => {
                 g.inner.finished();
                 s.out_over = true;
+                g.finish_exports();
             }
             Cancelled => {
                 g.inner.cancel();
                 s.out_over = true;
+                g.finish_exports();
             }
             _ => {}
         }
+    }
+}
+
+/// Handle a confined client's `text/uri-list` send to the host via the controller's export flow.
+/// Reads ONLY the URI-list bytes (bounded to 16 KiB) and never opens or reads the guest file itself.
+fn export_send(g: &Arc<GuestDrag>, mime_type: &str, host_fd: OwnedFd) {
+    if !policy::is_uri_list(mime_type) {
+        eprintln!("aurora-compositor: dnd: refusing confined host send of path-bearing type {mime_type:?}");
+        return;
+    }
+    let (Some(domain), Some(socket)) = (g.domain.clone(), g.export_socket.clone()) else {
+        eprintln!("aurora-compositor: dnd: refusing confined file export: missing domain or controller socket");
+        return;
+    };
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 fills two fds; both are owned from here on.
+    let (r, w) = unsafe {
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            eprintln!("aurora-compositor: dnd: cannot make a pipe for the guest URI list; export refused");
+            return;
+        }
+        (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+    };
+    // Ask the guest source for the URI list bytes on the Wayland thread.
+    g.inner.send(mime_type, w);
+    let allow = g.allow.clone();
+    let exports = g.exports.clone();
+    std::thread::spawn(move || {
+        match run_export_send(r, &domain, &socket, &allow) {
+            Ok(exp) => {
+                let uri_line = format!("{}\r\n", uri::to_uri(&exp.staged_path));
+                let _ = std::fs::File::from(host_fd).write_all(uri_line.as_bytes());
+                let already_finished = {
+                    let mut tr = exports.lock().unwrap();
+                    if tr.finished {
+                        true
+                    } else {
+                        tr.ids.push(exp.export_id.clone());
+                        false
+                    }
+                };
+                if already_finished {
+                    let _ = grant::export_done(&socket, &allow, &exp.export_id, true);
+                }
+                eprintln!("aurora-compositor: dnd: exported single file from domain {domain} as {}", exp.export_id);
+            }
+            Err(why) => {
+                // Closing host_fd without writing leaves the host with EOF and no leaked path.
+                eprintln!("aurora-compositor: dnd: export refused for domain {domain}: {why}");
+            }
+        }
+    });
+}
+
+fn run_export_send(list_fd: OwnedFd, domain: &str, socket: &std::path::Path, allow: &Allowlist) -> Result<grant::Exported, String> {
+    let bytes = read_uri_list_bounded(list_fd, MAX_EXPORT_URI_LIST)?;
+    let guest_path = parse_single_export_uri(&bytes)?;
+    grant::export_ask(socket, allow, domain, &guest_path)
+}
+
+fn read_uri_list_bounded(fd: OwnedFd, max: usize) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + uri::READ_WITHIN;
+    let raw = fd.as_raw_fd();
+    // SAFETY: fcntl on an fd we own.
+    unsafe {
+        let fl = libc::fcntl(raw, libc::F_GETFL);
+        libc::fcntl(raw, libc::F_SETFL, fl | libc::O_NONBLOCK);
+    }
+    let mut f = std::fs::File::from(fd);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                let take = n.min(max + 1 - out.len());
+                out.extend_from_slice(&buf[..take]);
+                if out.len() > max {
+                    return Err(format!("the guest URI list is longer than {max} bytes"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let left = deadline.checked_duration_since(Instant::now()).ok_or_else(|| "timed out reading guest URI list".to_string())?;
+                let mut p = libc::pollfd { fd: raw, events: libc::POLLIN, revents: 0 };
+                // SAFETY: one valid pollfd.
+                unsafe { libc::poll(&mut p, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("cannot read guest URI list: {e}")),
+        }
+    }
+}
+
+/// Parse a guest `text/uri-list` for single-file export (decision 0029).
+/// Refuses anything other than exactly one `file://` URI, without touching the filesystem.
+fn parse_single_export_uri(bytes: &[u8]) -> Result<String, String> {
+    let paths = uri::parse_uri_list(bytes).map_err(|e| e.to_string())?;
+    if paths.len() != 1 {
+        return Err(format!("export accepts only a single file, got {} URIs (decision 0029)", paths.len()));
+    }
+    paths[0]
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| "exported guest path is not valid UTF-8".to_string())
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn single_file_uri_parses_and_multi_or_non_file_is_refused() {
+        assert_eq!(parse_single_export_uri(b"file:///domain/data/note.txt\r\n").unwrap(), "/domain/data/note.txt");
+        assert_eq!(
+            parse_single_export_uri(b"# comment\r\nfile:///domain/data/my%20file.txt\r\n").unwrap(),
+            "/domain/data/my file.txt"
+        );
+        assert!(parse_single_export_uri(b"file:///domain/data/a.txt\r\nfile:///domain/data/b.txt\r\n").is_err());
+        assert!(parse_single_export_uri(b"https://example.com/a.txt\r\n").is_err());
+        assert!(parse_single_export_uri(b"").is_err());
+    }
+
+    #[test]
+    fn bounded_uri_list_reader_enforces_16kib_limit() {
+        let mut fds = [0; 2];
+        let (r, mut w) = unsafe {
+            assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC), 0);
+            (OwnedFd::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1]))
+        };
+        let payload = vec![b'a'; MAX_EXPORT_URI_LIST + 1];
+        let h = std::thread::spawn(move || {
+            let _ = w.write_all(&payload);
+        });
+        assert!(read_uri_list_bounded(r, MAX_EXPORT_URI_LIST).is_err());
+        let _ = h.join();
     }
 }
 

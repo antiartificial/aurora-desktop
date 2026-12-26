@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/antiartificial/aurora/contracts/object"
 	"github.com/antiartificial/aurora/controller/internal/capbus"
 	"github.com/antiartificial/aurora/controller/internal/prov"
 )
@@ -14,12 +15,21 @@ import (
 // internal/capbus). nil on an Invoker means no handles are issued and the
 // record says so. Capability bookkeeping never fails an invoke.
 type CapBus interface {
-	Mint(resource string, ttl time.Duration, access string) (capbus.Handle, error)
+	Mint(resource string, rights object.Rights, ttl time.Duration, access string) (capbus.Handle, error)
+	Derive(token string, rights object.Rights, access string) (capbus.Handle, error)
 	Revoke(id string) error
 	Present(tokens []string) error
 	Publish(topic string, payload []byte, tokens []string) error
 	Epoch() (string, error)
 	Verify(rec prov.Record) prov.CapReport
+}
+
+// sourceCap retains the minted handle and rights for a domain root or live drop
+// so export can enforce object.Grant and derive read-only staged handles.
+type sourceCap struct {
+	resource string
+	rights   object.Rights
+	handle   capbus.Handle
 }
 
 // capGrace is added to the invoke timeout for a handle's TTL, so a run that
@@ -69,7 +79,7 @@ func (iv *Invoker) mintCapsTTL(grants []prov.Grant, ttl time.Duration) *capSet {
 		if grants[i].Access == prov.AccessMounted {
 			claim = prov.AccessMounted
 		}
-		h, err := iv.Caps.Mint(grants[i].Resource(), ttl, claim)
+		h, err := iv.Caps.Mint(grants[i].Resource(), grants[i].Rights(), ttl, claim)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s (%s): %w", grants[i].Path, grants[i].Mode, err))
 			continue
@@ -97,6 +107,23 @@ func (iv *Invoker) mintCapsTTL(grants []prov.Grant, ttl time.Duration) *capSet {
 		iv.logf("WARNING: %s", cs.note)
 	}
 	return cs
+}
+
+// mintSourceCap mints a retained capability handle with explicit rights for a
+// domain-owned root (such as file:/domain/data). Without a configured CapBus,
+// the rights are still recorded locally so Rights.Reduce stays enforced.
+func (iv *Invoker) mintSourceCap(resource string, rights object.Rights, ttl time.Duration, access string) sourceCap {
+	sc := sourceCap{resource: resource, rights: rights}
+	if iv.Caps == nil {
+		return sc
+	}
+	h, err := iv.Caps.Mint(resource, rights, ttl, access)
+	if err != nil {
+		iv.logf("WARNING: mint of %s (%s) failed: %v", resource, rights, err)
+		return sc
+	}
+	sc.handle = h
+	return sc
 }
 
 // release revokes every handle minted for the invoke. Failures are logged.

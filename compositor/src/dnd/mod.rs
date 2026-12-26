@@ -368,7 +368,7 @@ pub fn is_confined(state: &Aurora, s: &WlSurface) -> bool {
 }
 
 /// The domain the kernel placed this surface's client in, if any.
-fn domain_of(state: &Aurora, s: &WlSurface) -> Option<String> {
+pub fn domain_of(state: &Aurora, s: &WlSurface) -> Option<String> {
     state.display_handle.get_client(s.id()).ok().and_then(|c| c.get_data::<crate::state::ClientState>().and_then(|d| d.domain.as_ref().map(|d| d.name.clone())))
 }
 

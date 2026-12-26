@@ -78,6 +78,10 @@ const (
 	// something it does not control checks the daemon's table per request.
 	// Revocation is enforced.
 	AccessMediated Access = "mediated"
+	// AccessStaged: a copy staged out of a domain with a bounded lifetime
+	// (decision 0029). Strictly weaker than mounted: once the host reads the
+	// copy, revoking the handle cannot take it back, and it is never a lease.
+	AccessStaged Access = "staged"
 	// AccessUnclassified: the daemon cannot say. Reported as such rather than
 	// guessed, because a guess in the strong direction is the failure 0019
 	// exists to prevent, and a guess in the weak direction would mislabel
@@ -87,11 +91,11 @@ const (
 
 // classifyAccess decides a handle's Access from its resource and what the
 // minter claimed. The class decides: a minter may weaken the label (say
-// "mounted" of anything) but cannot strengthen it, so the only way to hold a
-// "mediated" handle is to name a service or session object. The daemon does
-// not otherwise parse resource names; this reads only the class prefix, and a
-// legacy spelling that does not parse is unclassified, not mounted-by-default,
-// since "ui:" and "host:" are neither.
+// "mounted" or "staged" of anything) but cannot strengthen it, so the only way
+// to hold a "mediated" handle is to name a service or session object. The
+// daemon does not otherwise parse resource names; this reads only the class
+// prefix, and a legacy spelling that does not parse is unclassified, not
+// mounted-by-default, since "ui:" and "host:" are neither.
 func classifyAccess(resource, claimed string) (Access, error) {
 	byClass := AccessUnclassified
 	if ref, err := object.Parse(resource); err == nil {
@@ -107,13 +111,15 @@ func classifyAccess(resource, claimed string) (Access, error) {
 		return byClass, nil
 	case AccessMounted:
 		return AccessMounted, nil
+	case AccessStaged:
+		return AccessStaged, nil
 	case AccessMediated:
 		if byClass != AccessMediated {
 			return "", cerr("access_not_mediated", "%q is not a service or session object: access to it is %s, and a minter cannot declare it enforceable", resource, byClass)
 		}
 		return AccessMediated, nil
 	}
-	return "", cerr("bad_access", `access must be "mounted" or "mediated"`)
+	return "", cerr("bad_access", `access must be "mounted", "mediated", or "staged"`)
 }
 
 // codedErr is an error with a typed code for the client.
@@ -246,8 +252,11 @@ func (s *Server) ctlMint(c *conn, raw json.RawMessage) (any, error) {
 // child's minter, so it can revoke what it derived without being able to
 // touch the parent.
 func (s *Server) ctlDerive(c *conn, raw json.RawMessage) (any, error) {
-	var p struct{ Handle, Rights string }
-	if err := json.Unmarshal(raw, &p); err != nil || p.Handle == "" || p.Rights == "" {
+	var p struct {
+		Handle, Rights, Access string
+		TTLMS                  int64 `json:"ttl_ms"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil || p.Handle == "" || p.Rights == "" || p.TTLMS < 0 {
 		return nil, errors.New(`derive needs {"handle":"...","rights":"read"}`)
 	}
 	// check is first so a domain that does not hold the parent learns nothing
@@ -272,9 +281,34 @@ func (s *Server) ctlDerive(c *conn, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, cerr("rights_exceed_parent", "%v", err)
 	}
+	access := parent.access
+	if p.Access != "" {
+		switch Access(p.Access) {
+		case AccessStaged:
+			access = AccessStaged
+		case parent.access:
+			access = parent.access
+		case AccessMounted:
+			if parent.access == AccessStaged {
+				return nil, cerr("access_cannot_strengthen", "derived handle cannot strengthen access from %s to %s", parent.access, p.Access)
+			}
+			access = AccessMounted
+		case AccessMediated:
+			return nil, cerr("access_not_mediated", "derived handle cannot strengthen access from %s to mediated", parent.access)
+		default:
+			return nil, cerr("bad_access", `access must be "mounted", "mediated", or "staged"`)
+		}
+	}
+	exp := parent.expires
+	if p.TTLMS > 0 {
+		wantExp := time.Now().Add(time.Duration(p.TTLMS) * time.Millisecond)
+		if exp.IsZero() || wantExp.Before(exp) {
+			exp = wantExp
+		}
+	}
 	h := &handle{
 		token: newToken(), resource: parent.resource, minter: c.domain, holder: c.domain,
-		expires: parent.expires, rights: got, parent: parent.id, access: parent.access,
+		expires: exp, rights: got, parent: parent.id, access: access,
 	}
 	h.id = buslog.CapID(h.token)
 	s.caps[h.token] = h
@@ -412,7 +446,8 @@ type InspectHandle struct {
 	Holder   string `json:"holder"`
 	Rights   string `json:"rights"`
 	// Access is what revoking the handle can withdraw: "mounted" (nothing: the
-	// holder keeps the object), "mediated" (everything) or "unclassified".
+	// holder keeps the object), "mediated" (everything), "staged" (copied out
+	// with a bounded lifetime, never a lease), or "unclassified".
 	// Lease is true only for a handle that ends at its request's reply.
 	Access  string     `json:"access"`
 	Lease   bool       `json:"lease,omitempty"`

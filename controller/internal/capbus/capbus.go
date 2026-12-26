@@ -14,6 +14,7 @@ import (
 
 	"github.com/antiartificial/aurora/bus/client"
 	"github.com/antiartificial/aurora/bus/proto"
+	"github.com/antiartificial/aurora/contracts/object"
 )
 
 // Handle is a minted capability. Token is the secret; ID is what the log,
@@ -49,12 +50,11 @@ func (b *Client) control(verb string, payload any) (json.RawMessage, error) {
 	return b.C.Control(ctx, verb, payload)
 }
 
-// Mint asks the daemon for a handle naming resource. ttl 0 means no expiry.
-// access is the label the caller claims for the grant ("mounted"; "" lets the
-// daemon classify). It sends no rights: 0018 item 5 says to add them in the
-// change that first enforces rights at a use site, and nothing here does.
-func (b *Client) Mint(resource string, ttl time.Duration, access string) (Handle, error) {
-	req := map[string]any{"resource": resource, "ttl_ms": ttl.Milliseconds()}
+// Mint asks the daemon for a handle naming resource with rights. ttl 0 means
+// no expiry. access is the label the caller claims for the grant ("mounted",
+// "staged"; "" lets the daemon classify).
+func (b *Client) Mint(resource string, rights object.Rights, ttl time.Duration, access string) (Handle, error) {
+	req := map[string]any{"resource": resource, "ttl_ms": ttl.Milliseconds(), "rights": rights.String()}
 	if access != "" {
 		req["access"] = access
 	}
@@ -73,6 +73,35 @@ func (b *Client) Mint(resource string, ttl time.Duration, access string) (Handle
 	b.ledger[r.ID] = resource
 	if b.self == "" {
 		b.self = r.Holder // minter and first holder are the same identity
+	}
+	b.mu.Unlock()
+	return Handle{r.Handle, r.ID}, nil
+}
+
+// Derive asks the daemon for a child handle derived from token with reduced
+// rights and an optional weaker access tier (such as "staged", decision 0029).
+func (b *Client) Derive(token string, rights object.Rights, access string) (Handle, error) {
+	req := map[string]any{"handle": token, "rights": rights.String()}
+	if access != "" {
+		req["access"] = access
+	}
+	raw, err := b.control("bus.derive@v1", req)
+	if err != nil {
+		return Handle{}, err
+	}
+	var r struct{ Handle, ID, Resource, Holder string }
+	if err := json.Unmarshal(raw, &r); err != nil || r.Handle == "" || r.ID == "" {
+		return Handle{}, fmt.Errorf("unreadable derive reply %q", raw)
+	}
+	b.mu.Lock()
+	if b.ledger == nil {
+		b.ledger = map[string]string{}
+	}
+	if r.Resource != "" {
+		b.ledger[r.ID] = r.Resource
+	}
+	if b.self == "" && r.Holder != "" {
+		b.self = r.Holder
 	}
 	b.mu.Unlock()
 	return Handle{r.Handle, r.ID}, nil
@@ -113,7 +142,7 @@ func (b *Client) Epoch() (string, error) {
 	if id != "" {
 		return id, nil
 	}
-	h, err := b.Mint(EpochResource, 0, "")
+	h, err := b.Mint(EpochResource, 0, 0, "")
 	if err != nil {
 		return "", err
 	}

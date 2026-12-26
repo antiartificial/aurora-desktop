@@ -130,7 +130,8 @@ impl WaylandDndGrabHandler for Aurora {
                 // in a domain may not hand the host a path only that domain can see. See
                 // `crate::dnd::out`.
                 let confined = start_data.focus.as_ref().map_or(true, |(s, _)| crate::dnd::is_confined(self, s));
-                let source = crate::dnd::out::wrap(self, source, confined);
+                let domain = start_data.focus.as_ref().filter(|_| confined).and_then(|(s, _)| crate::dnd::domain_of(self, s));
+                let source = crate::dnd::out::wrap(self, source, confined, domain);
 
                 // create a dnd grab to start the operation
                 let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
