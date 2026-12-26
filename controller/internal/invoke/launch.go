@@ -115,6 +115,9 @@ func LaunchDomainName(appID string) string {
 // LaunchProblem reports why an app that would otherwise launch should not be
 // offered right now: its last launch failed, recently. "" means nothing known.
 func (iv *Invoker) LaunchProblem(appID string) string {
+	if iv == nil {
+		return ""
+	}
 	s := iv.launches()
 	s.mu.Lock()
 	defer s.mu.Unlock()

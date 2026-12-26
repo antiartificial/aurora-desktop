@@ -355,7 +355,7 @@ func (s *Service) listApps() any {
 		info.Exec, info.ExecProblem = a.ExecStatus()
 		info.Launchable, info.LaunchProblem = a.Launchable()
 		// A launch that just failed is reported on the same channel, for a while.
-		if info.Launchable && info.Windowed {
+		if info.Launchable && info.Windowed && s.Inv != nil {
 			if p := s.Inv.LaunchProblem(a.ID()); p != "" {
 				info.Launchable, info.LaunchProblem = false, p
 			}

@@ -41,7 +41,25 @@ func TestTwoWindowPublicationsRouteToTheSelectedPublisher(t *testing.T) {
 	desc := func(title string) surface.Descriptor {
 		return surface.Descriptor{App: app, Title: title, Actions: []surface.Action{{ID: "open", Label: "Open", Effect: surface.EffectRead}}}
 	}
-	s := &Service{Reg: &apps.Registry{}}
+	root := t.TempDir()
+	appDir := root + "/same"
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "" +
+		"[app]\n" +
+		"id = \"" + app + "\"\n" +
+		"name = \"Same\"\n" +
+		"version = \"1.0.0\"\n" +
+		"image_hash = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n"
+	if err := os.WriteFile(appDir+"/manifest.toml", []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, skipped := apps.Load(root)
+	if len(skipped) != 0 {
+		t.Fatalf("manifest fixture was skipped: %+v", skipped)
+	}
+	s := &Service{Reg: reg}
 	if e := publish(t, s, first, desc("First")); e != nil {
 		t.Fatalf("first publish: %+v", e)
 	}
