@@ -6,11 +6,12 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FT2 REQUIRED IMPORTED_TARGET freetype2)
 pkg_check_modules(HB REQUIRED IMPORTED_TARGET harfbuzz)
+pkg_check_modules(ICU_UC REQUIRED IMPORTED_TARGET icu-uc)
 
 # The rasteriser + text backend, as plain data in/out (text_backend.h is the seam).
 add_library(aurora_render STATIC canvas.cpp fonts.cpp)
 target_include_directories(aurora_render PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(aurora_render PUBLIC PkgConfig::FT2 PkgConfig::HB)
+target_link_libraries(aurora_render PUBLIC PkgConfig::FT2 PkgConfig::HB PkgConfig::ICU_UC)
 
 # Wayland presenter: only when libwayland-client and wayland-scanner exist. xdg-shell.xml is
 # found, not vendored. AURORA_HAVE_WAYLAND is PUBLIC so whichever library links this target

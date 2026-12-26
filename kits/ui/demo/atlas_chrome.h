@@ -16,9 +16,11 @@
 
 #include "../ui.h"
 #include "../text_util.h"
+#include "atlas_tabs.h"
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -168,6 +170,169 @@ private:
 
 inline Desc StatusLine(State<std::string>* left, State<std::string>* right) {
     return std::make_shared<StatusLineNode>(left, right);
+}
+
+// Compact horizontal tab strip for Atlas's multi-tab workspace. Measures to 0 px tall when only
+// one tab is open so the default single-tab layout and golden frames remain bit-identical.
+class TabStripNode : public Node {
+public:
+    static constexpr float kHeight = 28.0f;
+    static constexpr float kNewBtnWidth = 28.0f;
+    static constexpr float kCloseWidth = 18.0f;
+
+    TabStripNode(const TabModel* model, State<int>* revision, std::string home_path,
+                 std::function<void(size_t)> on_activate,
+                 std::function<void(size_t)> on_close,
+                 std::function<void()> on_new)
+        : model_(model),
+          revision_(revision),
+          home_path_(std::move(home_path)),
+          on_activate_(std::move(on_activate)),
+          on_close_(std::move(on_close)),
+          on_new_(std::move(on_new)) {
+        if (revision_) revision_->attach(this);
+    }
+
+    const char* Role() const override { return "tablist"; }
+
+    Size Measure(const Env&, Constraints c) override {
+        const float w = c.max_w >= 0 ? c.max_w : 400.0f;
+        if (!model_ || !model_->ShowTabBar()) return Size{w, 0.0f};
+        return Size{w, kHeight};
+    }
+
+    void Draw(au_surface* s, const Env& e) override {
+        if (!model_ || !model_->ShowTabBar() || frame.w <= 0 || frame.h <= 0) return;
+        au_fill_rect(s, frame.box(), e.surface);
+        const size_t n = model_->Count();
+        const float avail = std::max(0.0f, frame.w - kNewBtnWidth);
+        const float tab_w = n > 0 ? std::min(200.0f, avail / static_cast<float>(n)) : 0.0f;
+        const float cap = e.size * 0.9f;
+        const float base = frame.y + frame.h * 0.68f;
+
+        for (size_t i = 0; i < n; ++i) {
+            const float tx = frame.x + static_cast<float>(i) * tab_w;
+            const Rect box{tx, frame.y, tab_w, frame.h - 1.0f};
+            const bool active = i == model_->ActiveIndex();
+            const bool hovered = static_cast<int>(i) == hover_tab_;
+            if (active) {
+                au_fill_rect(s, box.box(), e.content);
+                au_fill_rect(s, Rect{tx, frame.y, tab_w, 2.0f}.box(), e.accent);
+            } else if (hovered) {
+                au_fill_rect(s, box.box(), e.hover);
+            }
+            const float label_x = tx + 8.0f;
+            const float label_room = std::max(0.0f, tab_w - 14.0f - kCloseWidth);
+            const std::string title =
+                elide_end(e.font, cap, model_->TitleAt(i, home_path_), label_room);
+            au_text_draw(s, active ? e.bold : e.font, cap, title.c_str(), -1, label_x, base,
+                         active ? e.fg : e.dim);
+            const float close_x = tx + tab_w - kCloseWidth + 4.0f;
+            au_text_draw(s, e.font, cap, "\xc3\x97", -1, close_x, base,
+                         (hovered && hover_close_) ? e.destructive : e.dim);
+            const float sep_x = tx + tab_w - 1.0f;
+            au_stroke_line(s, sep_x, frame.y + 4.0f, sep_x, frame.y + frame.h - 5.0f,
+                           e.hairline, 1.0f);
+        }
+
+        // "+" button to open a new tab.
+        const float plus_x = frame.x + static_cast<float>(n) * tab_w;
+        if (plus_x + kNewBtnWidth <= frame.x + frame.w + 0.5f) {
+            if (hover_new_) {
+                au_fill_rect(s, Rect{plus_x, frame.y, kNewBtnWidth, frame.h - 1.0f}.box(), e.hover);
+            }
+            au_text_draw(s, e.font, e.size, "+", -1, plus_x + 9.0f, base, e.dim);
+        }
+
+        const float b = frame.y + frame.h - 1.0f;
+        au_stroke_line(s, frame.x, b, frame.x + frame.w - 1.0f, b, e.hairline, 1.0f);
+    }
+
+    Node* HitTest(float x, float y) override {
+        if (!model_ || !model_->ShowTabBar() || frame.h <= 0 || !frame.has(x, y)) return nullptr;
+        return this;
+    }
+
+    bool OnHoverAt(float x, float y) override {
+        if (!model_ || !model_->ShowTabBar() || !frame.has(x, y)) {
+            const bool changed = hover_tab_ != -1 || hover_close_ || hover_new_;
+            hover_tab_ = -1;
+            hover_close_ = false;
+            hover_new_ = false;
+            return changed;
+        }
+        int new_tab = -1;
+        bool new_close = false;
+        bool new_plus = false;
+        hit_region(x, &new_tab, &new_close, &new_plus);
+        const bool changed = new_tab != hover_tab_ || new_close != hover_close_ ||
+                             new_plus != hover_new_;
+        hover_tab_ = new_tab;
+        hover_close_ = new_close;
+        hover_new_ = new_plus;
+        return changed;
+    }
+
+    void OnPressAt(float x, float y, int) override {
+        if (!model_ || !model_->ShowTabBar() || !frame.has(x, y)) return;
+        int tab = -1;
+        bool close_hit = false;
+        bool plus_hit = false;
+        hit_region(x, &tab, &close_hit, &plus_hit);
+        if (plus_hit) {
+            if (on_new_) on_new_();
+            return;
+        }
+        if (tab >= 0) {
+            if (close_hit) {
+                if (on_close_) on_close_(static_cast<size_t>(tab));
+            } else if (on_activate_) {
+                on_activate_(static_cast<size_t>(tab));
+            }
+        }
+    }
+
+private:
+    void hit_region(float x, int* tab_out, bool* close_out, bool* plus_out) const {
+        *tab_out = -1;
+        *close_out = false;
+        *plus_out = false;
+        const size_t n = model_ ? model_->Count() : 0;
+        if (n == 0) return;
+        const float avail = std::max(0.0f, frame.w - kNewBtnWidth);
+        const float tab_w = std::min(200.0f, avail / static_cast<float>(n));
+        const float rel_x = x - frame.x;
+        const float tabs_end = static_cast<float>(n) * tab_w;
+        if (rel_x >= tabs_end && rel_x <= tabs_end + kNewBtnWidth) {
+            *plus_out = true;
+            return;
+        }
+        if (rel_x >= 0 && rel_x < tabs_end && tab_w > 0) {
+            const size_t idx = std::min(n - 1, static_cast<size_t>(rel_x / tab_w));
+            *tab_out = static_cast<int>(idx);
+            const float local_x = rel_x - static_cast<float>(idx) * tab_w;
+            *close_out = local_x >= tab_w - kCloseWidth;
+        }
+    }
+
+    const TabModel* model_ = nullptr;
+    State<int>* revision_ = nullptr;
+    std::string home_path_;
+    std::function<void(size_t)> on_activate_;
+    std::function<void(size_t)> on_close_;
+    std::function<void()> on_new_;
+    int hover_tab_ = -1;
+    bool hover_close_ = false;
+    bool hover_new_ = false;
+};
+
+inline Desc TabStrip(const TabModel* model, State<int>* revision, std::string home_path,
+                     std::function<void(size_t)> on_activate,
+                     std::function<void(size_t)> on_close,
+                     std::function<void()> on_new) {
+    return std::make_shared<TabStripNode>(model, revision, std::move(home_path),
+                                          std::move(on_activate), std::move(on_close),
+                                          std::move(on_new));
 }
 
 }  // namespace atlas

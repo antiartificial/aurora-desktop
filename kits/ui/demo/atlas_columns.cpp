@@ -1,6 +1,8 @@
 #include "atlas_columns.h"
 
 #include <algorithm>
+#include <set>
+#include <utility>
 
 namespace atlas {
 namespace {
@@ -47,6 +49,32 @@ Columns ParseAtlasColumnsForApp(const Json& reply, const std::string& app_id) {
         return ParseAtlasColumns(app);
     }
     return {};
+}
+
+std::string ProviderColumn::display_title() const {
+    if (!col.title.empty()) return col.title;
+    if (col.id == kProvenanceColumnId && col.verb == kProvenanceColumnVerb)
+        return kProvenanceColumnTitle;
+    return col.id;
+}
+
+std::vector<ProviderColumn> ParseAllAtlasColumns(const Json& reply, size_t max_columns) {
+    std::vector<ProviderColumn> out;
+    if (max_columns == 0) return out;
+    const Json* apps = reply.get("apps");
+    if (!apps || !apps->isArray()) return out;
+    std::set<std::pair<std::string, std::string>> seen;
+    for (const Json& app : apps->items()) {
+        const std::string app_id = app.getString("id");
+        if (app_id.empty() || app_id.size() > kMaxIdChars) continue;
+        Columns cols = ParseAtlasColumns(app);
+        for (Column& col : cols) {
+            if (!seen.emplace(app_id, col.id).second) continue;
+            out.push_back(ProviderColumn{app_id, std::move(col)});
+            if (out.size() >= max_columns) return out;
+        }
+    }
+    return out;
 }
 
 ProvenanceColumnConfig ProvenanceColumn(const Columns& columns) {

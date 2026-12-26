@@ -29,6 +29,9 @@
 #include "../au_draw.h"
 #include "atlas_chrome.h"
 #include "atlas_columns.h"
+#include "atlas_column_dispatch.h"
+#include "atlas_query_view.h"
+#include "atlas_tabs.h"
 
 #include <BusClient.h>
 
@@ -214,11 +217,35 @@ struct IndexedProvenanceInspection {
     std::string error;
 };
 
-// Atlas renders one declared column today; atlas_columns.h says why the parse and the pick are
-// separate functions, and holds the validation this used to do inline.
-using AtlasColumnConfig = atlas::ProvenanceColumnConfig;
+// Production transport bridging ColumnDispatcher to the Aurora bus.
+class BusColumnTransport final : public atlas::ColumnTransport {
+public:
+    atlas::ColumnCallResult Call(const std::string& service, const std::string& verb,
+                                 const Json& payload) override {
+        atlas::ColumnCallResult out;
+        BusClient client;
+        if (client.Connect() != B_OK) {
+            out.error = "bus unavailable";
+            return out;
+        }
+        BusEnvelope req;
+        req.kind = "request";
+        req.to = service;
+        req.verb = verb;
+        req.payload = payload;
+        BusEnvelope rep;
+        if (client.Call(req, &rep, 3000000) != B_OK) {
+            out.error = "call failed";
+            out.payload = std::move(rep.payload);
+            return out;
+        }
+        out.ok = true;
+        out.payload = std::move(rep.payload);
+        return out;
+    }
+};
 
-static AtlasColumnConfig load_atlas_column_config() {
+static std::vector<atlas::ProviderColumn> load_atlas_columns() {
     BusClient client;
     if (client.Connect() != B_OK) return {};
     BusEnvelope req;
@@ -228,7 +255,7 @@ static AtlasColumnConfig load_atlas_column_config() {
     req.payload = Json::MakeObject();
     BusEnvelope rep;
     if (client.Call(req, &rep, 2000000) != B_OK) return {};
-    return atlas::ProvenanceColumn(atlas::ParseAtlasColumnsForApp(rep.payload, kAppId));
+    return atlas::ParseAllAtlasColumns(rep.payload);
 }
 
 static IndexedProvenanceInspection inspect_indexed_provenance(const std::string& path) {
@@ -509,9 +536,6 @@ class AtlasRows final : public DirRows {
         std::map<std::string, Vector> vectors;
         std::map<std::string, uint64_t> pending;
         std::string directory_path;
-        std::map<std::string, std::string> provenance;
-        std::map<std::string, uint64_t> provenance_pending;
-        uint64_t directory_generation = 0;
         std::string theme_root;
         std::map<std::string, std::string> theme_icons;
         std::function<void()> invalidate;
@@ -525,8 +549,9 @@ class AtlasRows final : public DirRows {
         std::shared_ptr<std::atomic<bool>> done;
     };
 public:
-    AtlasRows(aurora::ui::preview::Provider& provider, AtlasColumnConfig column)
-        : provider_(provider), column_(std::move(column)) {
+    AtlasRows(aurora::ui::preview::Provider& provider, std::vector<atlas::ProviderColumn> columns)
+        : provider_(provider),
+          dispatcher_(std::make_shared<atlas::ColumnDispatcher>(std::move(columns))) {
         const char* cache_home = getenv("XDG_CACHE_HOME");
         const std::string home = getenv("HOME") ? getenv("HOME") : "/";
         cache_dir_ = cache_home && *cache_home ? std::string(cache_home) + "/aurora/atlas/media"
@@ -586,39 +611,56 @@ public:
         {
             std::lock_guard<std::mutex> lock(gate_->mu);
             gate_->directory_path = result.path;
-            ++gate_->directory_generation;
-            gate_->provenance.clear();
-            gate_->provenance_pending.clear();
         }
+        dispatcher_->SetDirectory(result.path);
         DirRows::Commit(std::move(result));
     }
-    int Columns() const override { return column_.provenance ? 4 : 3; }
+    int Columns() const override {
+        return 3 + static_cast<int>(dispatcher_->ActiveColumns().size());
+    }
     ColumnSpec Column(int col) const override {
-        if (col != 3 || !column_.provenance) return DirRows::Column(col);
+        if (col < 3) return DirRows::Column(col);
+        const std::vector<atlas::ProviderColumn> active = dispatcher_->ActiveColumns();
+        const size_t idx = static_cast<size_t>(col - 3);
+        if (idx >= active.size()) return DirRows::Column(col);
+        const atlas::ProviderColumn& c = active[idx];
         ColumnSpec spec;
-        spec.title = column_.title;
-        spec.width = column_.width;
-        spec.min = std::min(150.0f, column_.width);
-        spec.visible_from = provenance_visible_ ? 600.0f : 1000000.0f;
+        spec.title = visible_text_controls(c.display_title());
+        spec.width = c.col.width;
+        spec.min = std::min(150.0f, c.col.width);
+        spec.visible_from = 600.0f;
         spec.sortable = false;
         return spec;
     }
     float ColumnWidth(int col) const override {
-        return col == 3 && column_.provenance ? column_.width : DirRows::ColumnWidth(col);
+        if (col < 3) return DirRows::ColumnWidth(col);
+        const std::vector<atlas::ProviderColumn> active = dispatcher_->ActiveColumns();
+        const size_t idx = static_cast<size_t>(col - 3);
+        return idx < active.size() ? active[idx].col.width : DirRows::ColumnWidth(col);
     }
     std::string ColumnTitle(int col) const override {
-        return col == 3 && column_.provenance ? column_.title : DirRows::ColumnTitle(col);
+        if (col < 3) return DirRows::ColumnTitle(col);
+        const std::vector<atlas::ProviderColumn> active = dispatcher_->ActiveColumns();
+        const size_t idx = static_cast<size_t>(col - 3);
+        return idx < active.size() ? visible_text_controls(active[idx].display_title())
+                                   : DirRows::ColumnTitle(col);
     }
-    void SetProvenanceVisible(bool visible) {
-        if (!column_.provenance) return;
-        provenance_visible_ = visible;
+    std::vector<atlas::ProviderColumn> AllProviderColumns() const {
+        return dispatcher_->AllColumns();
+    }
+    bool IsProviderColumnVisible(const std::string& col_key) const {
+        return dispatcher_->IsVisible(col_key);
+    }
+    void SetProviderColumnVisible(const std::string& col_key, bool visible) {
+        if (!dispatcher_->SetVisible(col_key, visible)) return;
         std::lock_guard<std::mutex> lock(gate_->mu);
         if (gate_->invalidate) gate_->invalidate();
     }
-    bool ProvenanceVisible() const { return provenance_visible_; }
-    bool HasProvenanceColumn() const { return column_.provenance; }
     CellValue Cell(int row, int col) const override {
-        if (col != 3 || !column_.provenance) return DirRows::Cell(row, col);
+        if (col < 3) return DirRows::Cell(row, col);
+        const std::vector<atlas::ProviderColumn> active = dispatcher_->ActiveColumns();
+        const size_t idx = static_cast<size_t>(col - 3);
+        if (idx >= active.size()) return DirRows::Cell(row, col);
         const std::string name = DirRows::Cell(row, 0).text;
         if (name.empty()) return CellValue{};
         std::string base;
@@ -629,10 +671,10 @@ public:
         if (base.empty()) return CellValue{CellState::Unknown, "Unavailable"};
         const std::string path = base == "/" ? base + name : base + "/" + name;
         const std::string key = !path.empty() && path.back() == '/' ? path.substr(0, path.size() - 1) : path;
-        std::lock_guard<std::mutex> lock(gate_->mu);
-        const auto found = gate_->provenance.find(key);
-        if (found != gate_->provenance.end()) return CellValue{CellState::Ready, found->second};
-        return CellValue{CellState::Ready, "Checking…"};
+        const atlas::ColumnCellLookup lookup = dispatcher_->Lookup(active[idx].key(), key);
+        if (lookup.state == atlas::ColumnCellState::Cached)
+            return CellValue{CellState::Ready, lookup.text};
+        return CellValue{CellState::Ready, "Checking\xe2\x80\xa6"};
     }
     void SetInvalidate(std::function<void()> invalidate) {
         std::lock_guard<std::mutex> lock(gate_->mu);
@@ -693,7 +735,7 @@ public:
         }
         for (uint64_t generation : cancel) provider_.Cancel(generation);
 
-        if (provenance_visible_ && column_.provenance) want_provenance(first, last);
+        if (dispatcher_->VisibleCount() > 0) want_provider_columns(first, last);
 
         // Reap finished metadata/cache workers. Outstanding work is bounded by pending.size().
         for (auto it = workers_.begin(); it != workers_.end();) {
@@ -944,106 +986,61 @@ public:
     }
 
 private:
-    void want_provenance(int first, int last) {
+    void want_provider_columns(int first, int last) {
         std::string base;
-        uint64_t generation = 0;
         {
             std::lock_guard<std::mutex> lock(gate_->mu);
             if (!gate_->alive) return;
             base = gate_->directory_path;
-            generation = gate_->directory_generation;
         }
         if (base.empty()) return;
-        std::vector<std::string> paths;
-        for (int row = std::max(0, first); row <= last && row < Count() && paths.size() < 256; ++row) {
+        std::vector<std::string> visible_paths;
+        for (int row = std::max(0, first); row <= last && row < Count() && visible_paths.size() < 256; ++row) {
             std::string name = DirRows::Cell(row, 0).text;
             if (name.empty()) continue;
             if (name.back() == '/') name.pop_back();
             if (name.empty()) continue;
-            const std::string path = base == "/" ? base + name : base + "/" + name;
-            std::lock_guard<std::mutex> lock(gate_->mu);
-            if (!gate_->provenance.count(path) && !gate_->provenance_pending.count(path)) {
-                gate_->provenance_pending[path] = generation;
-                paths.push_back(path);
-            }
+            visible_paths.push_back(base == "/" ? base + name : base + "/" + name);
         }
-        if (paths.empty()) return;
-        try { workers_.reserve(workers_.size() + 1); }
-        catch (...) {
-            std::lock_guard<std::mutex> lock(gate_->mu);
-            for (const auto& path : paths) {
-                auto pending = gate_->provenance_pending.find(path);
-                if (pending != gate_->provenance_pending.end() && pending->second == generation)
-                    gate_->provenance_pending.erase(pending);
+        if (visible_paths.empty()) return;
+
+        for (const atlas::ProviderColumn& column : dispatcher_->ActiveColumns()) {
+            const std::string col_key = column.key();
+            uint64_t generation = 0;
+            std::vector<std::string> batch = dispatcher_->PrepareBatch(col_key, visible_paths, &generation);
+            if (batch.empty()) continue;
+            try { workers_.reserve(workers_.size() + 1); }
+            catch (...) {
+                dispatcher_->CancelPending(col_key, generation, batch);
+                continue;
             }
-            return;
-        }
-        auto done = std::make_shared<std::atomic<bool>>(false);
-        const auto gate = gate_;
-        const std::string provider_verb = column_.verb;
-        Worker worker;
-        worker.done = done;
-        try {
-            worker.thread = std::thread([gate, done, paths, base, generation, provider_verb] {
-                std::map<std::string, std::string> values;
-                try {
-                    BusClient client;
-                    if (client.Connect() == B_OK) {
-                        Json request_paths = Json::MakeArray();
-                        for (const auto& path : paths) request_paths.push(Json::MakeString(path));
-                        Json payload = Json::MakeObject();
-                        payload.set("paths", request_paths);
-                        BusEnvelope req;
-                        req.kind = "request";
-                        req.to = "registry";
-                        req.verb = provider_verb;
-                        req.payload = std::move(payload);
-                        BusEnvelope rep;
-                        if (client.Call(req, &rep, 3000000) == B_OK) {
-                            const Json* descriptions = rep.payload.get("descriptions");
-                            if (descriptions && descriptions->isArray() && descriptions->items().size() == paths.size()) {
-                                for (size_t i = 0; i < paths.size(); ++i) {
-                                    const Json& item = descriptions->items()[i];
-                                    std::string text = "Unknown";
-                                    const Json* known = item.get("known");
-                                    if (known && known->type() == Json::Bool && known->asBool()) {
-                                        const std::string app = item.getString("app");
-                                        const std::string verb = item.getString("verb");
-                                        text = app.empty() ? "Recorded" : app;
-                                        if (!verb.empty()) text += " · " + verb;
-                                    }
-                                    values.emplace(paths[i], std::move(text));
-                                }
-                            }
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            const auto gate = gate_;
+            const auto dispatcher = dispatcher_;
+            Worker worker;
+            worker.done = done;
+            try {
+                worker.thread = std::thread([gate, dispatcher, done, column, col_key, batch, generation] {
+                    std::map<std::string, std::string> values;
+                    try {
+                        BusColumnTransport transport;
+                        values = atlas::ColumnDispatcher::ExecuteBatch(transport, column, batch);
+                    } catch (...) {
+                        // Failed optional column lookups become visible "Unavailable" cells.
+                    }
+                    const bool updated = dispatcher->CompleteBatch(col_key, generation, batch, values);
+                    if (updated) {
+                        std::lock_guard<std::mutex> lock(gate->mu);
+                        if (gate->alive && gate->invalidate) {
+                            try { gate->invalidate(); } catch (...) {}
                         }
                     }
-                } catch (...) {
-                    // A failed optional metadata request becomes a visible unavailable value.
-                }
-                {
-                    std::lock_guard<std::mutex> lock(gate->mu);
-                    for (const auto& path : paths) {
-                        auto pending = gate->provenance_pending.find(path);
-                        if (pending != gate->provenance_pending.end() && pending->second == generation)
-                            gate->provenance_pending.erase(pending);
-                        if (gate->directory_path == base && gate->directory_generation == generation)
-                            gate->provenance[path] = values.count(path) ? values[path] : "Unavailable";
-                    }
-                    if (gate->alive && gate->directory_path == base &&
-                        gate->directory_generation == generation && gate->invalidate) {
-                        try { gate->invalidate(); } catch (...) {}
-                    }
-                }
-                done->store(true, std::memory_order_release);
-            });
-            workers_.push_back(std::move(worker));
-        } catch (...) {
-            if (worker.thread.joinable()) worker.thread.join();
-            std::lock_guard<std::mutex> lock(gate_->mu);
-            for (const auto& path : paths) {
-                auto pending = gate_->provenance_pending.find(path);
-                if (pending != gate_->provenance_pending.end() && pending->second == generation)
-                    gate_->provenance_pending.erase(pending);
+                    done->store(true, std::memory_order_release);
+                });
+                workers_.push_back(std::move(worker));
+            } catch (...) {
+                if (worker.thread.joinable()) worker.thread.join();
+                dispatcher_->CancelPending(col_key, generation, batch);
             }
         }
     }
@@ -1165,13 +1162,64 @@ private:
     }
 
     aurora::ui::preview::Provider& provider_;
-    AtlasColumnConfig column_;
+    std::shared_ptr<atlas::ColumnDispatcher> dispatcher_;
     std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
     std::string cache_dir_;
     std::set<std::string> attempted_;
-    bool provenance_visible_ = false;
     std::vector<Worker> workers_;
     int target_px_ = 48;
+};
+
+// Rows adapter presenting a live saved query from atlas::QueryViewModel inside ListView.
+class QueryRows final : public Rows {
+public:
+    atlas::QueryViewModel& Model() { return model_; }
+    const atlas::QueryViewModel& Model() const { return model_; }
+
+    int Count() const override { return static_cast<int>(model_.Rows().size()); }
+    int Columns() const override { return atlas::kQueryColCount; }
+
+    ColumnSpec Column(int col) const override {
+        ColumnSpec s;
+        s.title = atlas::QueryViewModel::ColumnTitle(col);
+        switch (col) {
+            case atlas::kQueryColName:
+                s.width = 200; s.min = 140; s.flex = 1.0f; break;
+            case atlas::kQueryColAppVerb:
+                s.width = 180; s.min = 120; s.visible_from = 560; break;
+            case atlas::kQueryColPath:
+                s.width = 240; s.min = 140; s.flex = 1.0f; s.visible_from = 760; break;
+            case atlas::kQueryColTimestamp:
+                s.width = 160; s.min = 110; s.align = Align::Right; s.visible_from = 600; break;
+            case atlas::kQueryColExists:
+                s.width = 76; s.min = 64; s.align = Align::Right; s.visible_from = 520; break;
+            default:
+                break;
+        }
+        return s;
+    }
+
+    float ColumnWidth(int col) const override { return Column(col).width; }
+    std::string ColumnTitle(int col) const override { return Column(col).title; }
+
+    CellValue Cell(int row, int col) const override {
+        const auto& rows = model_.Rows();
+        if (row < 0 || static_cast<size_t>(row) >= rows.size()) return {};
+        return CellValue{CellState::Ready, atlas::QueryViewModel::CellText(rows[row], col)};
+    }
+
+    std::string Identity(int row) const override {
+        const auto& rows = model_.Rows();
+        if (row < 0 || static_cast<size_t>(row) >= rows.size()) return {};
+        return rows[row].file;
+    }
+
+    int SortColumn() const override { return model_.SortColumn(); }
+    bool SortAscending() const override { return model_.SortAscending(); }
+    void Sort(int col, bool ascending) override { model_.Sort(col, ascending); }
+
+private:
+    atlas::QueryViewModel model_;
 };
 
 struct CopyStatus {
@@ -1983,9 +2031,9 @@ int main() {
         if (sscanf(sz, "%dx%d", &a, &b) == 2 && a >= 480 && b >= 320) { win_w = a; win_h = b; }
     }
     aurora::ui::preview::BusMediaProvider media_provider;
-    AtlasColumnConfig atlas_column = load_atlas_column_config();
+    std::vector<atlas::ProviderColumn> atlas_columns = load_atlas_columns();
     Window w("Atlas", win_w, win_h);
-    AtlasRows rows(media_provider, std::move(atlas_column));
+    AtlasRows rows(media_provider, std::move(atlas_columns));
     rows.SetInvalidate([&w] { w.InvalidateThreadsafe(); });
     int current_width = win_w, current_height = win_h;
     w.SetAppId(kAppId);   // the shell matches this app's surface descriptor by it
@@ -2050,6 +2098,15 @@ int main() {
     State<int> view_mode(0); // 0 list, 1 icons, 2 Masonry
     State<int> masonry_density(0); // compact, comfortable, spacious
     State<std::string> path(dir);
+    atlas::TabModel tabs(dir, 0);
+    State<int> tab_rev(0);
+    tab_rev.bind(&w);
+    QueryRows query_rows;
+    State<bool> query_mode(false);
+    query_mode.bind(&w);
+    State<int> query_selected(-1);
+    query_selected.bind(&w);
+    uint64_t query_generation = 0;
     std::map<std::string, FolderViewMemory> folder_views;
     std::function<std::string(const std::string&)> save_folder_view;
     std::function<bool(const std::string&)> restore_folder_view;
@@ -2379,10 +2436,23 @@ int main() {
             }
             can_back.set(!history.empty());
             can_fwd.set(!forward.empty());
+            if (!query_mode.get() && tabs.Active().kind == atlas::TabKind::Folder) {
+                tabs.Active().path = path.get();
+                tabs.Active().history = history;
+                tabs.Active().forward = forward;
+                tabs.Active().view_mode = view_mode.get();
+                tab_rev.set(tab_rev.get() + 1);
+            }
             w.Invalidate();
         });
     });
     auto request = [&](const std::string& to, Navigation navigation) {
+        if (query_mode.get()) {
+            query_mode.set(false);
+            tabs.Active().kind = atlas::TabKind::Folder;
+            tabs.Active().path = to;
+            tab_rev.set(tab_rev.get() + 1);
+        }
         if (to != path.get() && save_folder_view)
             pending_folder_view_save_warning = save_folder_view(path.get());
         after_refresh = {};
@@ -5293,39 +5363,274 @@ int main() {
     w.SetResizeHook(apply_width_band);
     apply_width_band(win_w, win_h);
 
+    // Saved live-query list and multi-tab helpers. The query view is dormant until opened, and the
+    // tab strip measures to 0 px while only one tab exists, keeping the default single-tab frame
+    // untouched.
+    Desc query_list = (ListView(&query_rows, query_selected, true)).name("query-files");
+    auto load_query_lineage = [&](const std::string& file) {
+        if (file.empty() || !preview_open.get()) return;
+        const uint64_t generation = ++preview_generation;
+        preview_video.set(false);
+        preview_head.set("Lineage");
+        preview_text.set("Loading lineage\xe2\x80\xa6");
+        Task(w, [file] {
+            atlas::BusIndexTransport transport;
+            atlas::QueryViewModel tmp;
+            atlas::LineageInfo info;
+            struct LineageResult { bool ok = false; std::string text; std::string error; };
+            LineageResult out;
+            if (tmp.LoadLineage(transport, file, &info)) {
+                out.ok = true;
+                out.text = info.FormatSummary();
+            } else {
+                out.error = tmp.LastError();
+            }
+            return out;
+        }, [&, generation, file](auto result) {
+            if (generation != preview_generation.load()) return;
+            preview_head.set(visible_text_controls(file));
+            preview_text.set(result.ok ? result.text
+                                       : ("Unavailable: " + result.error));
+        });
+    };
+    OnListSelect(query_list, [&](int row) {
+        const std::string file = query_rows.Identity(row);
+        if (!file.empty()) load_query_lineage(file);
+    });
+    OnListActivate(query_list, [&](int row) {
+        const std::string file = query_rows.Identity(row);
+        if (file.empty()) return;
+        const std::string parent = parent_of(file);
+        if (!parent.empty()) go(parent);
+    });
+
+    auto sync_active_tab = [&] {
+        atlas::TabState& t = tabs.Active();
+        if (query_mode.get()) {
+            t.kind = atlas::TabKind::Query;
+            t.query_name = query_rows.Model().ActiveQuery();
+            t.query_title = query_rows.Model().ActiveTitle();
+            t.as_of_seq = query_rows.Model().AsOfSeq();
+        } else {
+            t.kind = atlas::TabKind::Folder;
+            t.path = path.get();
+            t.history = history;
+            t.forward = forward;
+            t.filter = filter.get();
+            t.view_mode = view_mode.get();
+            t.selection = selected_paths();
+            t.cursor_identity = selected.get() >= 0 ? rows.Identity(selected.get()) : "";
+        }
+    };
+
+    auto run_saved_query = [&](const std::string& query_name, const std::string& query_title) {
+        const uint64_t qgen = ++query_generation;
+        query_mode.set(true);
+        query_selected.set(-1);
+        status.set("Running query " + visible_text_controls(query_name) + "\xe2\x80\xa6");
+        w.SetTitle(tabs.TitleAt(tabs.ActiveIndex(), home_path).c_str());
+        tab_rev.set(tab_rev.get() + 1);
+        Task(w, [query_name] {
+            atlas::BusIndexTransport transport;
+            Json payload = Json::MakeObject();
+            payload.set("name", Json::MakeString(query_name));
+            return transport.Call("index.run@v1", payload, 5000);
+        }, [&, qgen, query_name, query_title](atlas::IndexCallResult res) {
+            if (qgen != query_generation) return;
+            if (!res.ok) {
+                status.set("Query failed");
+                last_action.set("Failed: " + res.error);
+                w.Invalidate();
+                return;
+            }
+            query_rows.Model().ApplyRun(res.payload);
+            if (tabs.Active().kind == atlas::TabKind::Query) {
+                tabs.Active().query_name = query_name;
+                tabs.Active().query_title = !query_rows.Model().ActiveTitle().empty()
+                                                ? query_rows.Model().ActiveTitle()
+                                                : query_title;
+                tabs.Active().as_of_seq = query_rows.Model().AsOfSeq();
+                tab_rev.set(tab_rev.get() + 1);
+            }
+            status.set(grouped(static_cast<long long>(query_rows.Count())) + " hits \xc2\xb7 seq " +
+                       std::to_string(query_rows.Model().AsOfSeq()));
+            last_action.set("Query: " + visible_text_controls(query_rows.Model().ActiveTitle()));
+            w.SetTitle(tabs.TitleAt(tabs.ActiveIndex(), home_path).c_str());
+            w.Invalidate();
+            w.FocusNamed("query-files");
+        });
+    };
+
+    auto poll_saved_query = [&] {
+        const std::string qname = query_rows.Model().ActiveQuery();
+        if (!query_mode.get() || qname.empty()) return;
+        const int64_t after = query_rows.Model().AsOfSeq();
+        const uint64_t qgen = query_generation;
+        last_action.set("Checking live query updates\xe2\x80\xa6");
+        Task(w, [qname, after] {
+            atlas::BusIndexTransport transport;
+            Json payload = Json::MakeObject();
+            payload.set("name", Json::MakeString(qname));
+            payload.set("after", Json::MakeInt(after));
+            payload.set("wait_ms", Json::MakeInt(0));
+            return transport.Call("index.next@v1", payload, 5000);
+        }, [&, qgen](atlas::IndexCallResult res) {
+            if (qgen != query_generation || !query_mode.get()) return;
+            if (!res.ok) {
+                last_action.set("Failed: " + res.error);
+                return;
+            }
+            const size_t changed = query_rows.Model().ApplyNext(res.payload);
+            if (tabs.Active().kind == atlas::TabKind::Query) {
+                tabs.Active().as_of_seq = query_rows.Model().AsOfSeq();
+            }
+            status.set(grouped(static_cast<long long>(query_rows.Count())) + " hits \xc2\xb7 seq " +
+                       std::to_string(query_rows.Model().AsOfSeq()));
+            last_action.set(changed > 0
+                                ? ("Updated " + std::to_string(changed) + " query hit(s)")
+                                : "Query up to date");
+            w.Invalidate();
+        });
+    };
+
+    auto apply_active_tab = [&] {
+        const atlas::TabState tab = tabs.Active();
+        tab_rev.set(tab_rev.get() + 1);
+        if (tab.kind == atlas::TabKind::Query) {
+            run_saved_query(tab.query_name, tab.query_title);
+            return;
+        }
+        query_mode.set(false);
+        history = tab.history;
+        forward = tab.forward;
+        can_back.set(!history.empty());
+        can_fwd.set(!forward.empty());
+        view_mode.set(tab.view_mode);
+        filter.set(tab.filter);
+        rows.SetFilter(tab.filter);
+        w.SetTitle(tabs.TitleAt(tabs.ActiveIndex(), home_path).c_str());
+        if (tab.path != path.get()) {
+            request(tab.path, Navigation::Refresh);
+        } else {
+            w.Invalidate();
+            w.FocusNamed(view_mode.get() == 0 ? "files"
+                                              : view_mode.get() == 1 ? "icons" : "masonry");
+        }
+    };
+
+    auto open_new_folder_tab = [&] {
+        sync_active_tab();
+        const std::string target = query_mode.get() ? home_path : path.get();
+        tabs.NewFolderTab(target, view_mode.get(), true);
+        apply_active_tab();
+        last_action.set("Opened tab " + std::to_string(tabs.ActiveIndex() + 1) + " of " +
+                        std::to_string(tabs.Count()));
+    };
+
+    auto close_tab_at = [&](size_t idx) {
+        if (!tabs.CloseTab(idx)) return;
+        apply_active_tab();
+        last_action.set("Closed tab");
+    };
+
+    auto activate_tab_at = [&](size_t idx) {
+        if (idx == tabs.ActiveIndex()) return;
+        sync_active_tab();
+        if (tabs.ActivateTab(idx)) apply_active_tab();
+    };
+
+    auto open_saved_query_tab = [&](const atlas::SavedQueryInfo& q) {
+        sync_active_tab();
+        tabs.NewQueryTab(q.name, q.display_title(), 0, true);
+        apply_active_tab();
+    };
+
+    // Cached list of saved queries from index.queries@v1 (populated on demand so startup stays fast).
+    auto refresh_saved_queries_list = [&] {
+        Task(w, [] {
+            atlas::BusIndexTransport transport;
+            return transport.Call("index.queries@v1", Json::MakeObject(), 3000);
+        }, [&](atlas::IndexCallResult res) {
+            if (!res.ok) {
+                last_action.set("Saved queries unavailable: " + res.error);
+                return;
+            }
+            query_rows.Model().ApplyQueries(res.payload);
+            const auto& qs = query_rows.Model().Queries();
+            if (qs.empty()) {
+                last_action.set("No saved queries found in index");
+                return;
+            }
+            last_action.set("Loaded " + std::to_string(qs.size()) + " saved query(ies)");
+        });
+    };
+
     // The view menu's items are built at PRESS time, which is the whole reason MenuButton takes
     // a function: a tick decided when the tree was built shows the state the app started in.
     auto presentation_items = [&]() -> std::vector<MenuItem> {
         const char* tick = "\xe2\x9c\x93";
         std::vector<MenuItem> it;
-        it.push_back(MenuItem{"View as list", view_mode.get() == 0 ? tick : "", Effect::Read, true,
+        it.push_back(MenuItem{"View as list", !query_mode.get() && view_mode.get() == 0 ? tick : "", Effect::Read, true,
                               false, false, [&] {
+                                  query_mode.set(false);
+                                  tabs.Active().kind = atlas::TabKind::Folder;
                                   view_mode.set(0);
                                   save_folder_view(path.get());
                                   w.Invalidate();
                                   w.FocusNamed("files");
                               }});
-        it.push_back(MenuItem{"View as icons", view_mode.get() == 1 ? tick : "", Effect::Read, true,
+        it.push_back(MenuItem{"View as icons", !query_mode.get() && view_mode.get() == 1 ? tick : "", Effect::Read, true,
                               false, false, [&] {
+                                  query_mode.set(false);
+                                  tabs.Active().kind = atlas::TabKind::Folder;
                                   view_mode.set(1);
                                   save_folder_view(path.get());
                                   w.Invalidate();
                                   w.FocusNamed("icons");
                               }});
-        it.push_back(MenuItem{"View as Masonry", view_mode.get() == 2 ? tick : "", Effect::Read, true,
+        it.push_back(MenuItem{"View as Masonry", !query_mode.get() && view_mode.get() == 2 ? tick : "", Effect::Read, true,
                               false, false, [&] {
+                                  query_mode.set(false);
+                                  tabs.Active().kind = atlas::TabKind::Folder;
                                   view_mode.set(2);
                                   save_folder_view(path.get());
                                   w.Invalidate();
                                   w.FocusNamed("masonry");
                               }});
-        if (rows.HasProvenanceColumn())
-            it.push_back(MenuItem{"Show indexed provenance", rows.ProvenanceVisible() ? tick : "",
-                                  Effect::Read, view_mode.get() == 0, false, false, [&] {
-                                      rows.SetProvenanceVisible(!rows.ProvenanceVisible());
+        for (const atlas::ProviderColumn& col : rows.AllProviderColumns()) {
+            const std::string key = col.key();
+            const std::string label =
+                (col.col.id == atlas::kProvenanceColumnId &&
+                 col.col.verb == atlas::kProvenanceColumnVerb)
+                    ? std::string("Show indexed provenance")
+                    : ("Show column: " + visible_text_controls(col.display_title()));
+            it.push_back(MenuItem{label, rows.IsProviderColumnVisible(key) ? tick : "",
+                                  Effect::Read, !query_mode.get() && view_mode.get() == 0,
+                                  false, false, [&, key] {
+                                      rows.SetProviderColumnVisible(
+                                          key, !rows.IsProviderColumnVisible(key));
                                       w.Invalidate();
                                       w.FocusNamed("files");
                                   }});
+        }
+        it.push_back(MenuItem::sep());
+        it.push_back(MenuItem{"New tab", "Ctrl+T", Effect::Read, true, false, false,
+                              [&] { open_new_folder_tab(); }});
+        it.push_back(MenuItem{"Refresh saved queries", "", Effect::Read, true, false, false,
+                              [&] { refresh_saved_queries_list(); }});
+        if (query_mode.get()) {
+            it.push_back(MenuItem{"Poll live query updates", "", Effect::Read, true, false, false,
+                                  [&] { poll_saved_query(); }});
+        }
+        for (const atlas::SavedQueryInfo& sq : query_rows.Model().Queries()) {
+            const bool active_q = query_mode.get() && query_rows.Model().ActiveQuery() == sq.name;
+            MenuItem qi{"Query: " + visible_text_controls(sq.display_title()),
+                        active_q ? tick : "", Effect::Read, !sq.broken(), false, false,
+                        [&, sq] { open_saved_query_tab(sq); }};
+            if (sq.broken()) qi.note = visible_text_controls(sq.error);
+            it.push_back(std::move(qi));
+        }
+        it.push_back(MenuItem::sep());
         const std::vector<float> column_deltas = ListColumnResizeDeltas(list);
         const bool custom_columns = std::any_of(column_deltas.begin(), column_deltas.end(),
                                                 [](float delta) { return std::abs(delta) > 0.5f; });
@@ -5414,8 +5719,9 @@ int main() {
     // they are the whole body. Only one arm is ever measured, placed, drawn or walked for focus,
     // which is what makes sharing the subtree between them safe rather than clever.
     Desc body = HStack({
-                           (Either(list_mode, list,
-                                   Either(gallery_mode, gallery, icons))).weight(2),
+                           (Either(query_mode, query_list,
+                                   Either(list_mode, list,
+                                          Either(gallery_mode, gallery, icons)))).weight(2),
                            (Reveal(preview_open,
                                         // 280 wide, the design's default, and STATED: a pane
                                         // that answers "all of it" beside a weighted sibling
@@ -5567,8 +5873,13 @@ int main() {
                                         44, atlas::BandFill::Chrome, atlas::BandEdge::Bottom,
                                         Insets(8, 8));
 
+    Desc tab_strip = atlas::TabStrip(&tabs, &tab_rev, home_path,
+                                     activate_tab_at, close_tab_at, open_new_folder_tab)
+                         .name("tabstrip");
+
     Desc explorer = VStack({
         chrome_row,
+        tab_strip,
         // The sidebar and the rest. The preview stays a RevealX rather than becoming a second
         // split, and the difference is real: appearing is not resizing.
         (Either(sidebar_open,
@@ -5710,7 +6021,27 @@ int main() {
         // the modifiers applied, so Ctrl+H is 0x08 and Ctrl+A is 0x01; raw_char is the symbol
         // at level 0 of the layout, which is the letter. Matching utf8 means none of these ever
         // fire, which is exactly what happened.
+        if (ctrl && (k.evdev == 15 || k.raw_char == '\t')) {              // Ctrl+Tab / Ctrl+Shift+Tab
+            if (tabs.Count() > 1) {
+                sync_active_tab();
+                if (k.mods & AU_MOD_SHIFT) tabs.PrevTab();
+                else tabs.NextTab();
+                apply_active_tab();
+            }
+            return true;
+        }
         const uint32_t rc = k.raw_char | 0x20;                           // fold case
+        if (ctrl && rc == 't') {                                         // Ctrl+T: new tab
+            open_new_folder_tab();
+            return true;
+        }
+        if (ctrl && rc == 'w') {                                         // Ctrl+W: close tab
+            if (tabs.Count() > 1) {
+                close_tab_at(tabs.ActiveIndex());
+                return true;
+            }
+            return false;
+        }
         if (ctrl && rc == 'l') {                                         // Ctrl+L: the location
             open_path_bar();
             return true;

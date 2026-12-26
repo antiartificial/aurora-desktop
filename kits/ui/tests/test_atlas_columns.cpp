@@ -156,6 +156,43 @@ int main() {
         CHECK(atlas::ParseAtlasColumnsForApp(parse(R"({})"), "org.example.atlas").empty(), "no apps array");
     }
 
+    // Generic multi-app column discovery via ParseAllAtlasColumns: preserves declaration order,
+    // deduplicates (app_id, col.id) while keeping same col.id across distinct apps, rejects
+    // invalid app ids, and respects max_columns.
+    {
+        const Json reply = parse(R"({"apps":[
+          {"id":"","atlas_columns":[{"id":"bad","type":"string","verb":"b@v1"}]},
+          {"id":"org.aurora.lumen","atlas_columns":[
+            {"id":"dimensions","title":"Dimensions","type":"string","width":120,"verb":"dims@v1"},
+            {"id":"dimensions","title":"Duplicate","type":"string","width":200,"verb":"dims2@v1"},
+            {"id":"bad-type","type":"int","verb":"bad@v1"}]},
+          {"id":"org.example.atlas","atlas_columns":[
+            {"id":"indexed-provenance","type":"string","width":220,
+             "verb":"registry.provenance.describe@v1"}]},
+          {"id":"org.aurora.exif","atlas_columns":[
+            {"id":"dimensions","type":"string","verb":"exif.dims@v1"}]}]})");
+        const auto all = atlas::ParseAllAtlasColumns(reply);
+        CHECK(all.size() == 3, "expected 3 deduplicated provider columns, got %zu", all.size());
+        if (all.size() == 3) {
+            CHECK(all[0].app_id == "org.aurora.lumen" && all[0].col.id == "dimensions" &&
+                      all[0].display_title() == "Dimensions" && all[0].col.width == 120.0f,
+                  "first declaration wins for duplicate (app_id, col.id)");
+            CHECK(all[1].app_id == "org.example.atlas" &&
+                      all[1].col.id == "indexed-provenance" &&
+                      all[1].display_title() == "Indexed provenance",
+                  "provenance column falls back to its known title");
+            CHECK(all[2].app_id == "org.aurora.exif" && all[2].col.id == "dimensions" &&
+                      all[2].display_title() == "dimensions" &&
+                      all[2].key() == "org.aurora.exif:dimensions",
+                  "distinct app may reuse col.id and falls back to id when title is absent");
+        }
+
+        const auto capped = atlas::ParseAllAtlasColumns(reply, 2);
+        CHECK(capped.size() == 2, "max_columns bounds total discovered columns, got %zu", capped.size());
+        CHECK(atlas::ParseAllAtlasColumns(reply, 0).empty(), "max_columns=0 yields empty");
+        CHECK(atlas::ParseAllAtlasColumns(parse(R"({})")).empty(), "missing apps yields empty");
+    }
+
     printf("test_atlas_columns: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

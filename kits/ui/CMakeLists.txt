@@ -198,7 +198,7 @@ set_tests_properties(duration_ast PROPERTIES TIMEOUT 300)
 endif()
 
 # Atlas stage 1, "the frame". Headless, every drawing claim checked at 1.0 and 1.45.
-add_executable(test_atlas_frame tests/test_atlas_frame.cpp)
+add_executable(test_atlas_frame tests/test_atlas_frame.cpp demo/atlas_tabs.cpp)
 target_include_directories(test_atlas_frame PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_atlas_frame PRIVATE aurora_ui_tk)
 add_test(NAME atlas_frame COMMAND test_atlas_frame)
@@ -227,6 +227,33 @@ add_executable(test_atlas_columns tests/test_atlas_columns.cpp demo/atlas_column
 target_include_directories(test_atlas_columns PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ../include/bus)
 add_test(NAME atlas_columns COMMAND test_atlas_columns)
 
+# Generic third-party column-provider dispatch: visibility, caching, generation dedup, and cell
+# sanitization over an injectable transport with no live bus.
+add_executable(test_atlas_column_dispatch
+               tests/test_atlas_column_dispatch.cpp demo/atlas_columns.cpp
+               demo/atlas_column_dispatch.cpp ../src/bus/Json.cpp)
+target_include_directories(test_atlas_column_dispatch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ../include/bus)
+add_test(NAME atlas_column_dispatch COMMAND test_atlas_column_dispatch)
+
+# Saved live-query model over an injectable index transport: queries, run, incremental next, show.
+add_executable(test_atlas_query_view
+               tests/test_atlas_query_view.cpp demo/atlas_query_view.cpp
+               ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
+target_include_directories(test_atlas_query_view PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ../include/bus ../include)
+target_link_libraries(test_atlas_query_view PRIVATE pthread)
+add_test(NAME atlas_query_view COMMAND test_atlas_query_view)
+
+# Multi-tab workspace model: folder and query tabs, cycling, close floor, and title formatting.
+add_executable(test_atlas_tabs tests/test_atlas_tabs.cpp demo/atlas_tabs.cpp)
+target_include_directories(test_atlas_tabs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME atlas_tabs COMMAND test_atlas_tabs)
+
+# Bidi shaping (ICU ubidi + HarfBuzz) and filename bidi-spoof control escaping.
+add_executable(test_text_bidi tests/test_text_bidi.cpp)
+target_include_directories(test_text_bidi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ../render)
+target_link_libraries(test_text_bidi PRIVATE aurora_ui)
+add_test(NAME text_bidi COMMAND test_text_bidi)
+
 # Atlas's disk thumbnail cache is bounded, version-keyed and safe to reuse after process restart.
 add_executable(test_media_cache tests/test_media_cache.cpp)
 target_include_directories(test_media_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -235,14 +262,20 @@ add_test(NAME media_cache COMMAND test_media_cache)
 # Atlas links the bus client so its context menu can ask registry.plumb@v1 what can be done with
 # a file. aurora_ui_tk itself does NOT: a toolkit that needs a message bus to draw a button would
 # be the wrong shape.
-add_executable(atlas demo/atlas.cpp demo/atlas_columns.cpp ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
+add_executable(atlas
+               demo/atlas.cpp demo/atlas_columns.cpp demo/atlas_column_dispatch.cpp
+               demo/atlas_query_view.cpp demo/atlas_tabs.cpp
+               ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
 target_include_directories(atlas PRIVATE ../include/bus ../include)
 target_link_libraries(atlas PRIVATE aurora_ui_tk aurora_ui_preview_bus)
 
 # A headless walkthrough build with an opt-in delay before registry image-action lookups. The
 # delay seam is compiled only into this review binary so the normal Atlas executable has no
 # test-only environment behavior.
-add_executable(atlas-review demo/atlas.cpp demo/atlas_columns.cpp ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
+add_executable(atlas-review
+               demo/atlas.cpp demo/atlas_columns.cpp demo/atlas_column_dispatch.cpp
+               demo/atlas_query_view.cpp demo/atlas_tabs.cpp
+               ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
 target_compile_definitions(atlas-review PRIVATE AURORA_ATLAS_REVIEW=1)
 target_include_directories(atlas-review PRIVATE ../include/bus ../include)
 target_link_libraries(atlas-review PRIVATE aurora_ui_tk aurora_ui_preview_bus)

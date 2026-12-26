@@ -57,6 +57,25 @@ Columns ParseAtlasColumns(const Json& app);
 // The same, found in a whole reply by app id. Returns empty if the app is absent.
 Columns ParseAtlasColumnsForApp(const Json& reply, const std::string& app_id);
 
+// One declared column paired with the app id that owns its provider verb.
+struct ProviderColumn {
+    std::string app_id;
+    Column col;
+
+    // Stable unique identifier within Atlas for visibility, caching, and menu toggles.
+    std::string key() const { return app_id + ":" + col.id; }
+    // Header text: declared title if usable, known provenance title for the built-in column,
+    // otherwise the declared column id.
+    std::string display_title() const;
+};
+
+inline constexpr size_t kMaxAllColumns = 16;
+
+// Scans every app in a registry.apps@v1 reply and returns all valid declared columns in
+// declaration order, deduplicating (app_id, col.id) and bounding total count to `max_columns`.
+std::vector<ProviderColumn> ParseAllAtlasColumns(const Json& reply,
+                                                 size_t max_columns = kMaxAllColumns);
+
 // What Atlas's list draws today: the provenance column, if this app declared it.
 struct ProvenanceColumnConfig {
     bool provenance = false;

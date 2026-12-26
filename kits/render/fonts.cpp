@@ -12,6 +12,8 @@
 #include FT_TRUETYPE_TABLES_H
 #include <hb.h>
 #include <hb-ft.h>
+#include <unicode/ubidi.h>
+#include <unicode/utypes.h>
 
 #include <dirent.h>
 #include <math.h>
@@ -128,34 +130,49 @@ public:
 		std::lock_guard<std::recursive_mutex> g(fLock);
 		FaceEntry* e = Open(k);
 		if (!e || size <= 0 || !utf8 || len <= 0) return false;
-		hb_buffer_t* buf = hb_buffer_create();
-		hb_buffer_add_utf8(buf, utf8, len, 0, len);
-		hb_buffer_guess_segment_properties(buf);
-		hb_shape(e->hb, buf, NULL, 0);
-		unsigned n;
-		hb_glyph_info_t* gi = hb_buffer_get_glyph_infos(buf, &n);
-		hb_glyph_position_t* gp = hb_buffer_get_glyph_positions(buf, &n);
-		float u = size / (float)e->upem;	// hb font scale is set to upem, so values are font units
 		out->clear();
-		for (unsigned i = 0; i < n; i++) {
-			Glyph gl;
-			gl.id = gi[i].codepoint;
-			gl.advance = gp[i].x_advance * u;
-			gl.x_offset = gp[i].x_offset * u;
-			gl.y_offset = gp[i].y_offset * u;
-			gl.cluster = gi[i].cluster;
-			// .notdef: this face has no glyph for the character. Draw it from the first installed
-			// face that does, rather than as the box, which is what made every CJK file name in
-			// Atlas read as the same row of squares. The fallback glyph is tagged with its face.
-			if (gi[i].codepoint == 0 && (int)gi[i].cluster < len) {
-				int fb = Fallback(DecodeAt(utf8, len, gi[i].cluster), e->haikuFace, e);
-				if (fb >= 0 && FallbackGlyph(fb, DecodeAt(utf8, len, gi[i].cluster), size, &gl)) {
-					gl.cluster = gi[i].cluster;
-				}
-			}
-			out->push_back(gl);
+		if (!HasRtlOrBidi(utf8, len)) {
+			ShapeSegment(e, size, utf8, len, 0, len, HB_DIRECTION_INVALID, false, out);
+			return true;
 		}
-		hb_buffer_destroy(buf);
+
+		std::vector<UChar> utf16;
+		std::vector<int> u16_to_u8;
+		Utf8ToUtf16WithMap(utf8, len, &utf16, &u16_to_u8);
+		if (utf16.empty()) {
+			ShapeSegment(e, size, utf8, len, 0, len, HB_DIRECTION_INVALID, false, out);
+			return true;
+		}
+
+		UErrorCode status = U_ZERO_ERROR;
+		UBiDi* bidi = ubidi_openSized((int32_t)utf16.size(), 0, &status);
+		if (!bidi || U_FAILURE(status)) {
+			if (bidi) ubidi_close(bidi);
+			ShapeSegment(e, size, utf8, len, 0, len, HB_DIRECTION_INVALID, false, out);
+			return true;
+		}
+		ubidi_setPara(bidi, utf16.data(), (int32_t)utf16.size(), UBIDI_DEFAULT_LTR, NULL, &status);
+		int32_t run_count = U_SUCCESS(status) ? ubidi_countRuns(bidi, &status) : 0;
+		if (U_FAILURE(status) || run_count <= 0) {
+			ubidi_close(bidi);
+			ShapeSegment(e, size, utf8, len, 0, len, HB_DIRECTION_INVALID, false, out);
+			return true;
+		}
+
+		for (int32_t r = 0; r < run_count; ++r) {
+			int32_t logical_start = 0, logical_len = 0;
+			UBiDiDirection dir = ubidi_getVisualRun(bidi, r, &logical_start, &logical_len);
+			if (logical_len <= 0 || logical_start < 0 ||
+				(size_t)(logical_start + logical_len) >= u16_to_u8.size()) {
+				continue;
+			}
+			const int utf8_start = u16_to_u8[(size_t)logical_start];
+			const int utf8_end = u16_to_u8[(size_t)(logical_start + logical_len)];
+			if (utf8_end <= utf8_start) continue;
+			const hb_direction_t hb_dir = (dir == UBIDI_RTL) ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
+			ShapeSegment(e, size, utf8, len, utf8_start, utf8_end - utf8_start, hb_dir, true, out);
+		}
+		ubidi_close(bidi);
 		return true;
 	}
 
@@ -193,6 +210,153 @@ private:
 	}
 	FaceEntry* Open(FontKey k) { return OpenEntry(Entry(k)); }
 	FaceEntry* OpenIdx(int i) { return i >= 0 && i < (int)fFaces.size() ? OpenEntry(&fFaces[i]) : NULL; }
+
+	static bool IsRtlCodepoint(uint32_t cp)
+	{
+		return (cp >= 0x0590 && cp <= 0x05FF) ||   // Hebrew
+			(cp >= 0x0600 && cp <= 0x06FF) ||      // Arabic
+			(cp >= 0x0700 && cp <= 0x074F) ||      // Syriac
+			(cp >= 0x0750 && cp <= 0x077F) ||      // Arabic Supplement
+			(cp >= 0x0780 && cp <= 0x07BF) ||      // Thaana
+			(cp >= 0x07C0 && cp <= 0x085F) ||      // NKo, Samaritan, Mandaic
+			(cp >= 0x0860 && cp <= 0x08FF) ||      // Syriac Supplement, Arabic Extended-A/B
+			(cp >= 0xFB1D && cp <= 0xFDFF) ||      // Hebrew/Arabic Presentation Forms-A
+			(cp >= 0xFE70 && cp <= 0xFEFF) ||      // Arabic Presentation Forms-B
+			(cp >= 0x10800 && cp <= 0x10FFF) ||    // Ancient RTL scripts
+			(cp >= 0x1E800 && cp <= 0x1EFFF);      // Adlam, Mende Kikakui, etc.
+	}
+
+	static bool IsBidiControl(uint32_t cp)
+	{
+		return cp == 0x061C || (cp >= 0x200E && cp <= 0x200F) ||
+			(cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069);
+	}
+
+	static int DecodeUtf8(const char* s, int len, int at, uint32_t* out_cp)
+	{
+		const unsigned char* p = (const unsigned char*)s + at;
+		const int left = len - at;
+		if (left <= 0) { *out_cp = 0; return 0; }
+		if (p[0] < 0x80) { *out_cp = p[0]; return 1; }
+		int n = (p[0] & 0xE0) == 0xC0 ? 2 :
+			(p[0] & 0xF0) == 0xE0 ? 3 :
+			(p[0] & 0xF8) == 0xF0 ? 4 : 0;
+		if (n == 0 || n > left) { *out_cp = 0xFFFD; return 1; }
+		uint32_t cp = p[0] & (uint32_t)(0xFF >> (n + 1));
+		for (int i = 1; i < n; ++i) {
+			if ((p[i] & 0xC0) != 0x80) { *out_cp = 0xFFFD; return 1; }
+			cp = (cp << 6) | (p[i] & 0x3F);
+		}
+		const uint32_t min_cp = n == 2 ? 0x80u : n == 3 ? 0x800u : 0x10000u;
+		if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+			*out_cp = 0xFFFD;
+			return 1;
+		}
+		*out_cp = cp;
+		return n;
+	}
+
+	static bool HasRtlOrBidi(const char* utf8, int len)
+	{
+		for (int i = 0; i < len;) {
+			if ((unsigned char)utf8[i] < 0x80) { ++i; continue; }
+			uint32_t cp = 0;
+			int step = DecodeUtf8(utf8, len, i, &cp);
+			if (step <= 0) break;
+			if (IsRtlCodepoint(cp) || IsBidiControl(cp)) return true;
+			i += step;
+		}
+		return false;
+	}
+
+	static void Utf8ToUtf16WithMap(const char* utf8, int len,
+		std::vector<UChar>* utf16, std::vector<int>* u16_to_u8)
+	{
+		utf16->clear();
+		u16_to_u8->clear();
+		utf16->reserve((size_t)len);
+		u16_to_u8->reserve((size_t)len + 1);
+		for (int i = 0; i < len;) {
+			uint32_t cp = 0;
+			int step = DecodeUtf8(utf8, len, i, &cp);
+			if (step <= 0) break;
+			if (cp <= 0xFFFFu) {
+				utf16->push_back((UChar)cp);
+				u16_to_u8->push_back(i);
+			} else {
+				cp -= 0x10000u;
+				utf16->push_back((UChar)(0xD800u + (cp >> 10)));
+				u16_to_u8->push_back(i);
+				utf16->push_back((UChar)(0xDC00u + (cp & 0x3FFu)));
+				u16_to_u8->push_back(i);
+			}
+			i += step;
+		}
+		u16_to_u8->push_back(len);
+	}
+
+	void ShapeSegment(FaceEntry* primary, float size, const char* utf8, int full_len,
+		int seg_start, int seg_len, hb_direction_t dir, bool explicit_dir,
+		std::vector<Glyph>* out)
+	{
+		FaceEntry* active = primary;
+		int active_fb = -1;
+		// For RTL runs whose script is absent from the primary face, shape the whole run with
+		// a single covering fallback face so Arabic cursive joining and ligatures remain intact.
+		if (explicit_dir && dir == HB_DIRECTION_RTL) {
+			for (int i = seg_start; i < seg_start + seg_len;) {
+				uint32_t cp = 0;
+				int step = DecodeUtf8(utf8, full_len, i, &cp);
+				if (step <= 0) break;
+				if (IsRtlCodepoint(cp)) {
+					if (FT_Get_Char_Index(primary->ft, cp) == 0) {
+						int fb = Fallback(cp, primary->haikuFace, primary);
+						if (fb >= 0 && fb + 1 <= 0xffff) {
+							FaceEntry* fbe = OpenIdx(fb);
+							if (fbe && fbe->hb) {
+								active = fbe;
+								active_fb = fb;
+							}
+						}
+					}
+					break;
+				}
+				i += step;
+			}
+		}
+
+		hb_buffer_t* buf = hb_buffer_create();
+		hb_buffer_add_utf8(buf, utf8, full_len, seg_start, seg_len);
+		if (explicit_dir) hb_buffer_set_direction(buf, dir);
+		hb_buffer_guess_segment_properties(buf);
+		hb_shape(active->hb, buf, NULL, 0);
+		unsigned n;
+		hb_glyph_info_t* gi = hb_buffer_get_glyph_infos(buf, &n);
+		hb_glyph_position_t* gp = hb_buffer_get_glyph_positions(buf, &n);
+		const float u = size / (float)active->upem;	// hb font scale is set to upem, so values are font units
+		for (unsigned i = 0; i < n; i++) {
+			Glyph gl;
+			gl.id = gi[i].codepoint;
+			if (active_fb >= 0 && gl.id != 0 && gl.id <= 0xffff)
+				gl.id = ((uint32_t)(active_fb + 1) << 16) | gl.id;
+			gl.advance = gp[i].x_advance * u;
+			gl.x_offset = gp[i].x_offset * u;
+			gl.y_offset = gp[i].y_offset * u;
+			gl.cluster = gi[i].cluster;
+			// .notdef: this face has no glyph for the character. Draw it from the first installed
+			// face that does, rather than as the box, which is what made every CJK file name in
+			// Atlas read as the same row of squares. The fallback glyph is tagged with its face.
+			if (gi[i].codepoint == 0 && (int)gi[i].cluster < full_len) {
+				const uint32_t cp = DecodeAt(utf8, full_len, gi[i].cluster);
+				int fb = Fallback(cp, primary->haikuFace, active);
+				if (fb >= 0 && FallbackGlyph(fb, cp, size, &gl)) {
+					gl.cluster = gi[i].cluster;
+				}
+			}
+			out->push_back(gl);
+		}
+		hb_buffer_destroy(buf);
+	}
 
 	static uint32_t DecodeAt(const char* s, int len, unsigned at)
 	{
