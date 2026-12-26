@@ -85,8 +85,10 @@ int main() {
 
     State<std::string> sel("");
     State<std::string> status("");
+    State<bool> can_launch(false);
     sel.bind(&w);
     status.bind(&w);
+    can_launch.bind(&w);
 
     SectionListSource src;
 
@@ -100,6 +102,11 @@ int main() {
     auto name_of = [&](const std::string& id) -> std::string {
         const TreeItem* r = find_row(id);
         return r ? r->label : id;
+    };
+
+    auto row_can_launch = [&](const std::string& id) {
+        const TreeItem* r = find_row(id);
+        return r && r->enabled;
     };
 
     std::function<void()> refresh;
@@ -141,12 +148,18 @@ int main() {
     // Built once: a refresh asks the source again and repaints in place, rather than swapping the
     // tree, so the scroll position, the cursor and keyboard focus all survive.
     Desc tree = TreeView(&src, sel);
+    OnTreeSelect(tree, [&](const std::string& id) { can_launch.set(row_can_launch(id)); });
     OnTreeActivate(tree, [&](const std::string& id) {
         // The widget only activates enabled rows, so a disabled row never reaches here.
         w.Defer([&, id] { launch(id); });   // not during a node event
     });
     // TextView wraps: a controller refusal can be a whole sentence and the strip must show it.
-    Desc root = VStack({tree.weight(1.0f), sized(TextView(status, true), -1, 46)}, 0.0f);
+    Desc launch_button = Button("Launch selected app", [&] {
+        const std::string id = sel.get();
+        if (row_can_launch(id)) w.Defer([&, id] { launch(id); });
+    }, can_launch);
+    Desc root = VStack({tree.weight(1.0f), launch_button,
+                        sized(TextView(status, true), -1, 46)}, 0.0f);
 
     // The apps@v1 call runs on a Task worker (a slow registry must not freeze the window); the reply
     // is parsed and applied on the loop. A failure keeps the inventory already on screen.
@@ -167,7 +180,7 @@ int main() {
             BusEnvelope rep;
             const status_t rc = bus.Call(req, &rep, 2000000);
             return rc == B_OK ? rep.payload.Dump() : std::string();   // "" means the call failed
-        }, [&status, &src, &tree, &w](std::string payload) {
+        }, [&status, &src, &tree, &w, &can_launch, &row_can_launch, &sel](std::string payload) {
             if (payload.empty()) {
                 status.set("the registry did not answer");
                 return;
@@ -198,6 +211,7 @@ int main() {
             }
             src.sections = std::move(sections);   // swap only on success
             TreeInvalidate(w, tree);              // rebuild the rows; scroll/cursor/selection stay
+            can_launch.set(row_can_launch(sel.get()));
             status.set(apps.empty() ? "no apps installed" : "");
         });
     };

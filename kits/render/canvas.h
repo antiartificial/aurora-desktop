@@ -29,7 +29,7 @@ struct DRect { int x0, y0, x1, y1; };	// device pixels, half-open
 
 class Canvas {
 public:
-	Canvas() : fW(0), fH(0), fScale(1.0) {}
+	Canvas() : fW(0), fH(0), fScale(1.0), fAlphaMode(false) {}
 	void Init(int layoutW, int layoutH, double scale);	// device size = ceil(layout * scale)
 	// Like Init, but KEEPS the pixels that still fit instead of filling white.
 	//
@@ -49,6 +49,11 @@ public:
 	double Scale() const { return fScale; }
 	const uint32_t* Pixels() const { return fPx.data(); }
 	void Clear(Color c);
+	// Enable premultiplied-alpha output for compositor surfaces. Disabled by default so existing
+	// software clients keep their historical opaque-buffer behavior.
+	void SetAlphaMode(bool enabled) { fAlphaMode = enabled; }
+	bool AlphaMode() const { return fAlphaMode; }
+	void ClearRect(FRect r, Color c);
 
 	void SetClip(DRect r) { fClip = Intersect(r, DRect{0, 0, fW, fH}); }
 	DRect Clip() const { return fClip; }
@@ -88,6 +93,7 @@ private:
 	double fScale;
 	DRect fClip;
 	std::vector<uint32_t> fPx;
+	bool fAlphaMode;
 };
 
 }	// namespace aurora

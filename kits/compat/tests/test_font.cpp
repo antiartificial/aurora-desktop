@@ -86,6 +86,16 @@ int main()
 	CHECK(strcmp(path, bpath) != 0, "bold and plain are the same file");
 	CHECK(b->StringWidth("Hello") > wHello, "bold Hello not wider than regular");
 	const BFont* x = be_fixed_font;
+	uint32 xid = x->FamilyAndStyle();
+	aurora::text::FontKey xkey{(uint16_t)(xid >> 16), (uint16_t)(xid & 0xffff)};
+	const char* xpath = aurora::text::DefaultBackend()->FilePath(xkey);
+	font_family xfam; font_style xsty;
+	x->GetFamilyAndStyle(&xfam, &xsty);
+	printf("be_fixed_font -> %s  family '%s' style '%s'\n", xpath, xfam, xsty);
+	CHECK(xpath && *xpath, "no font file behind be_fixed_font");
+	if (const char* expected = getenv("AURORA_EXPECT_FIXED_FAMILY"))
+		CHECK(strcmp(xfam, expected) == 0,
+		      "fixed family '%s' does not match expected '%s'", xfam, expected);
 	CHECK(near(x->StringWidth("i"), x->StringWidth("W"), 1e-3), "fixed font: i and W differ in width");
 
 	// ---- UTF-8: two-byte sequence is one character

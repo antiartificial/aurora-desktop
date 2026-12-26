@@ -32,6 +32,8 @@
 #include <thread>
 #include <type_traits>
 #include <memory>
+#include <exception>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -168,6 +170,7 @@ struct Env {
     au_font italic{};
     au_font bold_italic{};
     float unit = 8;                 // the spacing unit; padding(1) is one unit
+    bool light_scheme = false;
 
     // ---- colour roles (docs/atlas-design.md section 3.6, the dark scheme) ----
     //
@@ -390,6 +393,15 @@ struct DragData {
     std::string mime;
     std::string bytes;
     std::vector<std::string> paths;
+    // Optional presentation hint from the row model. Drag start must not stat a path on the UI
+    // thread just to choose a ghost icon; directory listings already know this kind.
+    bool has_directory_hint = false;
+    bool first_is_directory = false;
+    // Local-only metadata for widgets that need to recognize an in-window drag while
+    // preserving the ordinary transferable MIME payload for other drop targets.
+    uint64_t internal_source = 0;
+    std::string internal_identity;
+    std::vector<std::string> internal_identities;
 
     static DragData uri_list(const std::vector<std::string>& files);   // builds mime/bytes/paths
     static DragData parse_uri_list(const std::string& bytes);          // the other direction
@@ -446,6 +458,9 @@ public:
     virtual Node* HitTest(float x, float y) { return frame.has(x, y) ? this : nullptr; }
     virtual void OnEnter() {}
     virtual void OnLeave() {}
+    // Pointer cursor requested while this node owns hover. Containers with resize or text
+    // affordances answer a shape; ordinary controls keep the platform arrow.
+    virtual int CursorAt(float x, float y) const { (void)x; (void)y; return AU_CURSOR_DEFAULT; }
 
     // The pointer MOVED inside this node, which for a list or a grid is a different row under
     // it and a different two rectangles to repaint. Return true when something about the way
@@ -521,7 +536,12 @@ public:
     // what replaced routing them to a global pointer to the one list a window happened to have.
     virtual bool OnWheel(float dy) { (void)dy; return false; }
     virtual bool OnKey(const au_key& k) { (void)k; return false; }
-
+    // A focused collection can claim Tab for contextual item navigation, then yield at its edge
+    // so the window can continue component traversal from that collection.
+    virtual bool WantsTabNavigation() const { return false; }
+    // Some focused components (notably terminal emulators) need the literal Tab key as input.
+    // They bypass the window's focus traversal and receive Tab through OnKey instead.
+    virtual bool CapturesTabInput() const { return false; }
     // Focus. A node that takes keys says so; the window collects these in tree order for Tab.
     virtual bool CanFocus() const { return false; }
     virtual void OnFocus(bool gained) { (void)gained; }
@@ -547,6 +567,7 @@ public:
     Insets pad;
     float weight = 0;              // > 0 takes a share of the leftover main-axis space
     std::string name;              // what the accessibility tree and tests find it by
+    std::string tooltip;           // delayed, pointer-only help; empty means no tooltip
     std::vector<StateBase*> cells_; // states this node bound to; detached in ~Node
 
 protected:
@@ -598,6 +619,7 @@ public:
     Desc weight(float w) const;
     Desc name(std::string n) const;
     Desc style(TextStyle st) const;
+    Desc tooltip(std::string text) const;
 
 private:
     std::shared_ptr<Node> n_;
@@ -681,6 +703,8 @@ Desc Switch(std::string label, Binding<bool> on, std::function<void(bool)> chang
 // the range and Page a fifth -- stepping by one unit would make a 0-to-1 slider take a hundred
 // presses to cross.
 Desc Slider(Binding<float> value, float lo, float hi, std::function<void(float)> changed = nullptr);
+Desc Slider(Binding<float> value, float lo, float hi, std::function<void(float)> changed,
+            float keyboard_step);
 
 // A progress bar, 0 to 1. Not focusable and not clickable: it reports, it is not a control, and
 // a Tab stop that does nothing is a dead stop in a keyboard user's path.
@@ -714,6 +738,7 @@ struct ColumnSpec {
     float flex = 0;                // > 0 absorbs the slack, shared in proportion
     Align align = Align::Left;
     float visible_from = 0;        // show this column only when the list is at least this wide
+    bool sortable = true;          // false for asynchronous or descriptive metadata columns
 };
 
 // The resolved width of every column for a list this wide, in column order; 0 means the column
@@ -758,6 +783,22 @@ enum class IconBadge : uint8_t { None, Link, Broken };
 // pixels, which keeps the decoder out of this process.
 enum class IconFormat : uint8_t { Procedural, Vector, Bitmap };
 
+// Parsed output of the toolkit's deliberately small SVG subset. The data is immutable after
+// parsing, so callers may prepare it on a worker and share it with the render thread.
+struct IconVectorShape {
+    std::vector<float> xy;
+    std::vector<int> counts;
+    au_color color{0, 0, 0, 255};
+    bool use_kind_hue = false;
+};
+struct IconVectorData {
+    float vw = 0, vh = 0;
+    std::vector<IconVectorShape> shapes;
+};
+
+// Parses only the supported icon subset; it does not resolve external resources or load files.
+std::shared_ptr<const IconVectorData> ParseIconVector(const std::string& svg);
+
 struct IconSpec {
     IconKind kind = IconKind::Generic;
     IconMark mark = IconMark::None;
@@ -766,6 +807,7 @@ struct IconSpec {
     IconFormat format = IconFormat::Procedural;
 
     std::string path;                    // Vector: an .svg file; Bitmap: a .ppm / .pam file
+    std::shared_ptr<const IconVectorData> vector_data; // optional pre-parsed, immutable SVG
     // An in-memory bitmap. The caller owns the pixels and must keep them alive until the first
     // draw; after that the rasterisation is cached and the source is not read again. `id` is
     // what identifies it in the cache -- two different bitmaps with the same id are one icon --
@@ -796,6 +838,13 @@ struct CellValue {
     std::string text;
 };
 
+// Bounded raster data returned by an isolated preview provider. Rows may expose a cached image;
+// the toolkit never opens or decodes the source file itself.
+struct RasterThumbnail {
+    int width = 0, height = 0;
+    std::vector<uint32_t> argb;
+};
+
 // The demand-driven source from docs/aurora-ui.md. Cell() must never block: a value that is not
 // there yet is Pending, and one that cannot exist is Unknown, which renders as the word rather
 // than as blank -- blank reads as "nothing made this", which is a different claim.
@@ -804,6 +853,10 @@ public:
     virtual ~Rows() {}
     virtual int Count() const = 0;
     virtual CellValue Cell(int row, int col) const = 0;
+    // A stable row key when the source has one, otherwise the displayed first cell. Drag dwell
+    // uses this to survive a refresh without treating a new occupant of the same row as the same
+    // destination.
+    virtual std::string Identity(int row) const { return Cell(row, 0).text; }
     // The widget says what it is looking at, plus a margin in the direction of travel. The source
     // fetches that and only that; this is also how navigate-away cancels, because a worker checks
     // the range before each unit of work and a range it has left is no longer wanted.
@@ -843,6 +896,10 @@ public:
     // rasterised once per (source, size, scale, variant) and blitted after that, which is the
     // same bargain the procedural icons already keep -- see IconSpec.
     virtual IconSpec Icon(int row) const;
+    virtual std::shared_ptr<const RasterThumbnail> Thumbnail(int row) const {
+        (void)row;
+        return {};
+    }
 
     // Stable visual rhythm for the Gallery view. This is a card aspect ratio selected from row
     // kind, not an image decoder result; asynchronous metadata must not reshuffle the masonry.
@@ -850,13 +907,13 @@ public:
         switch (Icon(row).kind) {
             case IconKind::Document:
             case IconKind::Code:
-            case IconKind::Executable: return 0.82f;
+            case IconKind::Executable: return 1.40f;
             case IconKind::Image:
             case IconKind::Video: return 1.28f;
-            case IconKind::Audio: return 0.90f;
-            case IconKind::Folder: return 1.08f;
+            case IconKind::Audio: return 1.50f;
+            case IconKind::Folder: return 1.65f;
             case IconKind::Archive:
-            case IconKind::Generic: return 1.0f;
+            case IconKind::Generic: return 1.50f;
         }
         return 1.0f;
     }
@@ -875,7 +932,9 @@ public:
     virtual void Sort(int col, bool ascending) { (void)col; (void)ascending; }
 };
 
-Desc ListView(Rows* rows, Binding<int> selected);
+// When enabled, Tab/Shift+Tab move the selected row before normal component focus traversal.
+// Kept opt-in so chooser and general-purpose lists retain the usual focus-only Tab behavior.
+Desc ListView(Rows* rows, Binding<int> selected, bool tab_advances_items = false);
 
 // ---- icon view --------------------------------------------------------------------------------
 
@@ -888,16 +947,29 @@ Desc ListView(Rows* rows, Binding<int> selected);
 // untrusted file is a verb that runs in a domain), and a grid of identical generic glyphs would
 // be worse than a list. A procedural icon per class carries real information at zero risk.
 // HVIF, when it lands, replaces the drawing and not the widget.
-Desc IconView(Rows* rows, Binding<int> selected);
+Desc IconView(Rows* rows, Binding<int> selected, bool tab_advances_items = false);
 // A shortest-column, variable-card-height Gallery over the same source and selection binding.
 // Card proportions use stable file-kind metadata; this view does not decode files.
-Desc GalleryView(Rows* rows, Binding<int> selected);
+Desc GalleryView(Rows* rows, Binding<int> selected, bool tab_advances_items = false);
+// The Atlas-facing name for GalleryView's masonry layout.
+Desc MasonryView(Rows* rows, Binding<int> selected, bool tab_advances_items = false);
 void OnGalleryActivate(const Desc& gallery, std::function<void(int)> f);
 void OnGalleryContext(const Desc& gallery, std::function<void(int, float, float)> f);
 void OnGallerySelectionChanged(const Desc& gallery, std::function<void(const std::vector<int>&)> f);
+void OnGalleryDragPaths(const Desc& gallery, std::function<std::vector<std::string>(int)> f);
+void OnGalleryDrop(const Desc& gallery, std::function<bool(int, const DragData&)> f);
+void OnGalleryReorder(const Desc& gallery, std::function<void(int, int)> f);
+void OnGalleryReorderMany(const Desc& gallery,
+                          std::function<void(const std::vector<std::string>&, const std::string&)> f);
+// Called after a drag dwells on a folder card; resolve the row using the current Rows snapshot.
+void OnGalleryDropOpen(const Desc& gallery, std::function<void(int)> f);
+void OnGalleryVisibleRows(const Desc& gallery, std::function<void(const std::vector<int>&)> f);
 std::vector<int> GallerySelection(const Desc& gallery);
 void GalleryClearSelection(const Desc& gallery);
 void GallerySetSelection(const Desc& gallery, const std::vector<int>& rows, int cursor);
+// Density: 0=compact, 1=comfortable, 2=spacious.
+int GalleryDensity(const Desc& gallery);
+void GallerySetDensity(const Desc& gallery, int density);
 void OnIconsActivate(const Desc& icons, std::function<void(int)> f);
 void OnIconsContext(const Desc& icons, std::function<void(int, float, float)> f);
 // A right-click on a row calls this with (row, x, y) in window coordinates, so the app can open
@@ -906,6 +978,10 @@ void OnListContext(const Desc& list, std::function<void(int, float, float)> f);
 // Activation: Enter, or a double-click on a row. One callback for both, because they mean the
 // same thing and a user who learns one expects the other.
 void OnListActivate(const Desc& list, std::function<void(int)> f);
+// Called once after a column resize gesture ends, so applications can persist the new widths.
+void OnListColumnResize(const Desc& list, std::function<void()> f);
+// Called after a header click changes the row source's sort order.
+void OnListSort(const Desc& list, std::function<void()> f);
 
 // Inline rename. F2 (or a call to BeginListRename) puts an editable field over the row's first
 // cell; Enter commits and calls `f`, Escape cancels. Returning false from `f` keeps the field
@@ -971,8 +1047,34 @@ void ListSetCursor(const Desc& list, int row);
 // observable geometry, the same way TreeRowCount is the tree's observable state.
 float ListRowHeight(const Desc& list);
 float ListHeaderHeight(const Desc& list);
+float ListScrollOffset(const Desc& list);
+bool ListRowCenter(const Desc& list, int row, float* x, float* y);
+void ListSetPanelEffectEnabled(const Desc& list, bool enabled);
+void ListSetScrollOffset(const Desc& list, float offset);
+void ListRevealRow(const Desc& list, int row);
+// Per-separator width adjustments. Unlike resolved pixel widths these survive window resizing.
+std::vector<float> ListColumnResizeDeltas(const Desc& list);
+void ListSetColumnResizeDeltas(const Desc& list, const std::vector<float>& deltas);
+float IconsScrollOffset(const Desc& icons);
+bool IconsRowCenter(const Desc& icons, int row, float* x, float* y);
+void IconsSetPanelEffectEnabled(const Desc& icons, bool enabled);
+void IconsSetScrollOffset(const Desc& icons, float offset);
+void IconsRevealRow(const Desc& icons, int row);
+float GalleryScrollOffset(const Desc& gallery);
+bool GalleryRowCenter(const Desc& gallery, int row, float* x, float* y);
+void GallerySetPanelEffectEnabled(const Desc& gallery, bool enabled);
+void GallerySetScrollOffset(const Desc& gallery, float offset);
+void GalleryRevealRow(const Desc& gallery, int row);
 
 void OnListRename(const Desc& list, std::function<bool(int, const std::string&)> f);
+// Keep a refused inline rename visible and explain it beside the field in the same row. The note
+// clears when the user edits again or cancels; it never changes the underlying row value.
+void ListRenameNote(const Desc& list, const std::string& note);
+// Whether the active inline edit was explicitly started with a confirmation requirement.
+bool ListRenameNeedsConfirmation(const Desc& list);
+// Whether a list currently owns an inline rename editor. App-level key hooks can use this to
+// yield editing keys to the list before applying file-manager accelerators.
+bool ListIsRenaming(const Desc& list);
 
 // ---- dragging out of, and into, a list --------------------------------------------------------
 
@@ -985,11 +1087,15 @@ void OnListDragPaths(const Desc& list, std::function<std::vector<std::string>(in
 // below the last row means "in here", which is what every file manager means by it. Return true
 // if the drop was taken.
 void OnListDrop(const Desc& list, std::function<bool(int, const DragData&)> f);
+void OnListDropOpen(const Desc& list, std::function<void(int)> f);
 
 // The same for the sidebar, keyed by tree id. Dragging into a folder you can see but are not
-// inside is most of what dragging is for.
-void OnTreeDrop(const Desc& tree, std::function<bool(const std::string&, const DragData&)> f);
-void BeginListRename(const Desc& list, int row);
+// inside is most of what dragging is for. `can_drop`, when supplied, decides which rows advertise
+// a destination; it runs during hover and is checked again on release. Without it, enabled
+// non-section rows are targets.
+void OnTreeDrop(const Desc& tree, std::function<bool(const std::string&, const DragData&)> f,
+                std::function<bool(const std::string&)> can_drop = {});
+void BeginListRename(const Desc& list, int row, bool confirm = false);
 
 // ---- multiline text ---------------------------------------------------------------------------
 
@@ -1200,6 +1306,9 @@ public:
 Desc TreeView(TreeSource* src, Binding<std::string> selected);
 void OnTreeSelect(const Desc& tree, std::function<void(const std::string&)> f);
 void OnTreeActivate(const Desc& tree, std::function<void(const std::string&)> f);
+// Right-click a visible tree entry without activating or navigating it.
+void OnTreeContext(const Desc& tree,
+                   std::function<void(const std::string&, float, float)> f);
 // Re-ask a tree's source on the next frame: its rows changed (a refresh). Keeps the scroll
 // position and the selection. The window repaints the tree's frame.
 void TreeInvalidate(Window& w, const Desc& tree);
@@ -1245,6 +1354,7 @@ struct SplitOpts {
     float min_b = 8;
     float thickness = 0.5f;    // units; the divider as drawn
     float grab_slop = 3;       // px added each side of it for hit testing only
+    float max_a = 0;            // layout units, optional ceiling on the first pane; 0 means unbounded
 };
 
 Desc HSplit(Desc a, Desc b, Binding<float> ratio, SplitOpts o = SplitOpts{});
@@ -1321,7 +1431,9 @@ public:
     ~Menu();
     bool ok() const { return win_ != nullptr; }
     // Runs until something is picked or it is dismissed. Returns the index picked, or -1.
-    int Run(int max_ms = 0);
+    // A refresh callback may update existing rows while the popup is open. It runs on the UI
+    // thread during the popup's nested wait and returns true when a redraw is needed.
+    int Run(int max_ms = 0, std::function<bool(std::vector<MenuItem>&)> refresh = {});
 
 private:
     void Draw();
@@ -1357,6 +1469,14 @@ public:
     // The identity the shell sees. A surface descriptor is matched to a window by it, so an app that
     // publishes a surface must set the same id here (default: the toolkit's own).
     void SetAppId(const char* id) { if (win_) au_wl_win_set_app_id(win_, id); }
+    void SetTitle(const char* title) { if (win_) au_wl_win_set_title(win_, title); }
+    // Enable compositor-visible per-pixel alpha on this window. Opaque remains the default for
+    // every existing client; this is intended for surfaces that explicitly opt into glass.
+    void SetTransparentSurface(bool enabled);
+    void SetResizeHook(std::function<void(int, int)> hook) { resize_hook_ = std::move(hook); }
+    // Runs after a damaged frame is laid out and drawn but before presentation. Useful for
+    // publishing bounded compositor hints without adding work to the idle loop.
+    void SetFrameHook(std::function<void(Window&)> hook) { frame_hook_ = std::move(hook); }
 
     void SetRoot(Desc root) {
         root_ = std::move(root);
@@ -1454,12 +1574,15 @@ private:
     std::atomic<bool> ext_dirty_{false};
     std::mutex size_mu_;
     int want_w_ = 0, want_h_ = 0;
+    std::function<void(int, int)> resize_hook_;
 
     DragGhost ghost_;
     bool ghost_on_ = false;
     void draw_ghost();
 
     DragData drag_;
+    bool external_drag_ = false;
+    bool external_drop_waiting_ = false;
     Node* drag_src_ = nullptr;      // where it started, so a drop on the source is a no-op
     Node* drag_tgt_ = nullptr;      // what is currently highlighted
     float drag_x0_ = 0, drag_y0_ = 0;
@@ -1492,15 +1615,21 @@ public:
     // MUST NOT be called from an event handler. Handlers run on present_wl's event thread while
     // it holds the display mutex, and creating a surface takes that same mutex: the result is a
     // deadlock, which is exactly what happened the first time. Use Defer.
-    int ShowMenu(float x, float y, std::vector<MenuItem> items, int max_ms = 0);
+    int ShowMenu(float x, float y, std::vector<MenuItem> items, int max_ms = 0,
+                 std::function<bool(std::vector<MenuItem>&)> refresh = {});
 
     // Run `f` on the main loop, after the current dispatch returns. This is how an event handler
     // asks for anything that touches the display -- a menu, a dialog, a new window. The rule is
     // simple and absolute: handlers decide, the loop acts.
     void Defer(std::function<void()> f);
-    // Task<F,G> bookkeeping: the token flips at teardown; the thread is joined then too.
+    // Task<F,G> bookkeeping: completed workers are reaped by the loop; the token flips at teardown.
     std::shared_ptr<std::atomic<bool>> lifetimeToken() const { return lifetime_; }
+    // Stop deferred completions and join worker tasks while application state captured by their
+    // closures is still alive. Safe to call more than once; the destructor calls it as a fallback.
+    void ShutdownTasks();
+    // Long-lived window-owned threads are joined at teardown and are never reaped early.
     void adoptTask(std::thread t);
+    void adoptTask(std::thread t, std::shared_ptr<std::atomic<bool>> finished);
     void note_off_loop_read() const;
     int off_loop_reads() const { return off_loop_reads_.load(std::memory_order_relaxed); }
 
@@ -1566,15 +1695,21 @@ public:
 private:
     void Layout();
     void Draw();
+    void SetCursor(int shape);
+    void SetTooltipTarget(Node* target);
+    Rect TooltipBounds() const;
+    void DrawTooltip();
     static void Event(void* user, int kind, int a, int b);
     static void Key(void* user, const au_key* k);
     void CollectFocusables();
     void MoveFocus(int delta);
     void SetFocus(Node* n);
+    void reapTasks();
 
     std::vector<Node*> focusables_;
     std::vector<Node*> all_;        // every node, from one walk; focusables_ is a subset
     Node* focus_ = nullptr;
+    std::string focus_name_before_layout_;
     size_t keys_seen_ = 0;
     // Click counting, for double and triple clicks.
     std::chrono::steady_clock::time_point last_click_{};
@@ -1583,10 +1718,15 @@ private:
     int clicks_ = 0;
     mutable size_t motion_degraded_ = 0;
     std::vector<std::function<void()>> deferred_;
+    std::function<void(Window&)> frame_hook_;
     std::mutex deferred_mu_;        // the event thread writes it, the loop drains it
     std::shared_ptr<std::atomic<bool>> lifetime_{std::make_shared<std::atomic<bool>>(true)};
     mutable std::atomic<int> off_loop_reads_{0};
-    std::vector<std::thread> tasks_;
+    struct TaskThread {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> finished;
+    };
+    std::vector<TaskThread> tasks_;
     std::mutex tasks_mu_;            // guards tasks_ (Task may be called from the loop; teardown joins)
 
     au_wl* wl_ = nullptr;
@@ -1596,10 +1736,16 @@ private:
     Env env_;
     int lw_ = 0, lh_ = 0;
     double scale_ = 1.0;
-    bool dirty_ = true, quit_ = false, laid_ = false;
+    bool dirty_ = true, quit_ = false, laid_ = false, surface_alpha_ = false;
     std::thread::id loop_tid_;       // the thread that constructed/run this window
     float px_ = -1, py_ = -1;
     Node* hover_ = nullptr;
+    Node* tooltip_node_ = nullptr;
+    std::string tooltip_text_;
+    std::chrono::steady_clock::time_point tooltip_since_{};
+    Rect tooltip_rect_{};
+    bool tooltip_visible_ = false;
+    int cursor_shape_ = -1;           // force the first pointer-enter to apply the arrow
     Node* pressed_ = nullptr;
     std::vector<double> draw_ms_;
     Damage damage_;
@@ -1618,29 +1764,70 @@ public:
     size_t motion_degraded() const { return motion_degraded_; }
 };
 
-// Async: the only way to leave the window thread. T is deduced from `work`; `done` runs on the loop
-// thread with the result (or nothing for a void work). If the window closes first, `done` does not
-// run, and the worker's thread is joined at teardown -- so it cannot post to a destroyed queue.
-template <class F, class G>
-void Task(Window& w, F work, G done) {
+namespace detail {
+inline void log_task_failure(std::exception_ptr failure) {
+    try {
+        if (failure) std::rethrow_exception(failure);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "aurora ui: async task failed: %s\n", e.what());
+    } catch (...) {
+        std::fprintf(stderr, "aurora ui: async task failed with a non-standard exception\n");
+    }
+}
+} // namespace detail
+
+// Async: the only way to leave the window thread. `done` or `failed` runs on the loop thread.
+// If the window closes first, neither callback runs. Completed workers are joined by the loop;
+// any still running at close are joined before the deferred queue is destroyed.
+template <class F, class G, class H>
+void Task(Window& w, F work, G done, H failed) {
     auto life = w.lifetimeToken();
-    std::thread th([&w, life, work = std::move(work), done = std::move(done)]() mutable {
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    std::thread th([&w, life, finished, work = std::move(work), done = std::move(done),
+                    failed = std::move(failed)]() mutable {
+        struct MarkFinished {
+            std::shared_ptr<std::atomic<bool>> flag;
+            ~MarkFinished() { flag->store(true, std::memory_order_release); }
+        } mark{finished};
         using R = std::invoke_result_t<F>;
-        if constexpr (std::is_void_v<R>) {
-            work();
+        try {
+            if constexpr (std::is_void_v<R>) {
+                work();
+                if (!life->load(std::memory_order_acquire)) return;
+                w.Defer([done = std::move(done), life]() mutable {
+                    if (!life->load(std::memory_order_acquire)) return;
+                    try { done(); }
+                    catch (...) { detail::log_task_failure(std::current_exception()); }
+                });
+            } else {
+                R r = work();
+                if (!life->load(std::memory_order_acquire)) return;
+                w.Defer([done = std::move(done), life, r = std::move(r)]() mutable {
+                    if (!life->load(std::memory_order_acquire)) return;
+                    try { done(std::move(r)); }
+                    catch (...) { detail::log_task_failure(std::current_exception()); }
+                });
+            }
+        } catch (...) {
             if (!life->load(std::memory_order_acquire)) return;
-            w.Defer([done = std::move(done), life]() mutable {
-                if (life->load(std::memory_order_acquire)) done();
-            });
-        } else {
-            R r = work();
-            if (!life->load(std::memory_order_acquire)) return;
-            w.Defer([done = std::move(done), life, r = std::move(r)]() mutable {
-                if (life->load(std::memory_order_acquire)) done(std::move(r));
-            });
+            const std::exception_ptr error = std::current_exception();
+            try {
+                w.Defer([failed = std::move(failed), life, error]() mutable {
+                    if (!life->load(std::memory_order_acquire)) return;
+                    try { failed(error); }
+                    catch (...) { detail::log_task_failure(std::current_exception()); }
+                });
+            } catch (...) {
+                detail::log_task_failure(error);
+            }
         }
     });
-    w.adoptTask(std::move(th));
+    w.adoptTask(std::move(th), std::move(finished));
+}
+
+template <class F, class G>
+void Task(Window& w, F work, G done) {
+    Task(w, std::move(work), std::move(done), detail::log_task_failure);
 }
 
 template <class T>

@@ -148,6 +148,10 @@ void au_clip_reset(au_surface* s) {
 }
 
 void au_fill_rect(au_surface* s, au_rect r, au_color c) { if (s) s->canvas.FillRect(R(r), C(c)); }
+void au_clear_rect(au_surface* s, au_rect r, au_color c) { if (s) s->canvas.ClearRect(R(r), C(c)); }
+void au_surface_set_alpha_mode(au_surface* s, int enabled) {
+    if (s) s->canvas.SetAlphaMode(enabled != 0);
+}
 void au_fill_round_rect(au_surface* s, au_rect r, float rx, float ry, au_color c) {
     if (s) s->canvas.FillRoundRect(R(r), rx, ry, C(c));
 }

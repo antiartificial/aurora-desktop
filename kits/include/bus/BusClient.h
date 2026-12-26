@@ -30,6 +30,8 @@ public:
 	/* path NULL: $AURORA_BUS_SOCK, else $XDG_RUNTIME_DIR/aurora/bus.sock. Set callbacks first.
 	   Callbacks run on the reader thread and must not call Call(). */
 	status_t Connect(const char *path = NULL);
+	/* Interrupt a blocking Call without joining the reader thread. Close() still owns final cleanup. */
+	void Interrupt();
 	void Close();
 	bool Connected() const { return fFd >= 0 && !fClosed; }
 	void SetRequestCallback(Callback cb) { fOnRequest = cb; }

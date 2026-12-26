@@ -9,6 +9,7 @@
  */
 #include <Application.h>
 #include <ApplicationPrivate.h>
+#include <Roster.h>
 #include <AppServerLink.h>
 #include <InterfacePrivate.h>
 #include <AppMisc.h>
@@ -19,6 +20,7 @@
 #include <Menu.h>
 #include <MenuWindow.h>
 #include <MenuPrivate.h>
+#include <MessageRunner.h>
 #include <ServerMemoryAllocator.h>
 #include <Messenger.h>
 #include <PortLink.h>
@@ -32,6 +34,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <algorithm>
+#include <mutex>
+#include <vector>
 
 #include "server.h"
 #include "aurora_theme.h"
@@ -42,6 +47,19 @@ using namespace BPrivate;
 
 
 static const char* kDefaultLooperName = "AppLooperPort";
+
+namespace {
+std::mutex gRegisteredLoopersMu;
+std::vector<BLooper*> gRegisteredLoopers;
+
+std::vector<BLooper*> TakeRegisteredLoopers()
+{
+	std::lock_guard<std::mutex> lock(gRegisteredLoopersMu);
+	std::vector<BLooper*> loopers;
+	loopers.swap(gRegisteredLoopers);
+	return loopers;
+}
+}
 
 BResources* BApplication::sAppResources = NULL;
 
@@ -97,6 +115,12 @@ BApplication::~BApplication()
 	aurora::a11y_stop();
 	Lock();
 	_QuitAllWindows(true);
+	for (BLooper* looper : TakeRegisteredLoopers()) {
+		if (looper != NULL && looper->Lock())
+			looper->Quit();
+	}
+	delete fPulseRunner;
+	fPulseRunner = NULL;
 	if (be_app != NULL && fServerLink != NULL) {
 		BPrivate::AppServerLink link;
 		link.StartMessage(B_QUIT_REQUESTED);
@@ -167,6 +191,8 @@ BApplication::Run()
 	if (fInitError != B_OK)
 		return fInitError;
 	Loop();
+	delete fPulseRunner;
+	fPulseRunner = NULL;
 	return fThread;
 }
 
@@ -230,11 +256,75 @@ BApplication::LooperAt(int32 index) const
 
 bool BApplication::IsLaunching() const { return !fReadyToRunCalled; }
 const char* BApplication::Signature() const { return fAppName; }
-status_t BApplication::GetAppInfo(app_info*) const { return B_ERROR; }	/* HOLLOW: no registrar */
+status_t
+BApplication::GetAppInfo(app_info* info) const
+{
+	if (info == NULL)
+		return B_BAD_VALUE;
+	if (be_app != this || fInitError != B_OK)
+		return B_NO_INIT;
+
+	// There is no registrar to resolve other teams or an executable ref. The facts about this
+	// process are local, though, and are what an app uses when it asks for its own app_info.
+	info->thread = Thread();
+	info->team = Team();
+	info->port = fServerLink ? fServerLink->ReceiverPort() : -1;
+	info->flags = B_SINGLE_LAUNCH;
+	info->ref = entry_ref();
+	snprintf(info->signature, sizeof(info->signature), "%s", fAppName ? fAppName : "");
+	return info->team >= 0 && info->port >= 0 ? B_OK : B_NO_INIT;
+}
 BResources* BApplication::AppResources() { return NULL; }			/* HOLLOW */
-status_t BApplication::RegisterLooper(BLooper*) { return B_ERROR; }		/* HOLLOW */
-status_t BApplication::UnregisterLooper(BLooper*) { return B_ERROR; }	/* HOLLOW */
-void BApplication::SetPulseRate(bigtime_t rate) { fPulseRate = rate; }		/* HOLLOW: no BMessageRunner */
+status_t
+BApplication::RegisterLooper(BLooper* looper)
+{
+	if (looper == NULL || dynamic_cast<BWindow*>(looper) != NULL)
+		return B_BAD_VALUE;
+	std::lock_guard<std::mutex> lock(gRegisteredLoopersMu);
+	if (std::find(gRegisteredLoopers.begin(), gRegisteredLoopers.end(), looper) != gRegisteredLoopers.end())
+		return B_ERROR;
+	gRegisteredLoopers.push_back(looper);
+	return B_OK;
+}
+
+status_t
+BApplication::UnregisterLooper(BLooper* looper)
+{
+	if (looper == NULL || dynamic_cast<BWindow*>(looper) != NULL)
+		return B_BAD_VALUE;
+	std::lock_guard<std::mutex> lock(gRegisteredLoopersMu);
+	const auto it = std::find(gRegisteredLoopers.begin(), gRegisteredLoopers.end(), looper);
+	if (it == gRegisteredLoopers.end())
+		return B_ERROR;
+	gRegisteredLoopers.erase(it);
+	return B_OK;
+}	/* manager-owned non-window loopers are stopped during application teardown */
+
+void
+BApplication::SetPulseRate(bigtime_t rate)
+{
+	if (rate < 0)
+		rate = 0;
+
+	// Match Haiku's documented 100 ms pulse-rate granularity.
+	rate -= rate % 100000;
+	if (!Lock())
+		return;
+
+	if (rate > 0) {
+		if (fPulseRunner == NULL) {
+			BMessage pulse(B_PULSE);
+			fPulseRunner = new BMessageRunner(be_app_messenger, &pulse, rate);
+		} else {
+			fPulseRunner->SetInterval(rate);
+		}
+	} else {
+		delete fPulseRunner;
+		fPulseRunner = NULL;
+	}
+	fPulseRate = rate;
+	Unlock();
+}
 status_t BApplication::GetSupportedSuites(BMessage* data) { return BLooper::GetSupportedSuites(data); }
 status_t BApplication::Perform(perform_code d, void* arg) { return BLooper::Perform(d, arg); }
 void BApplication::_ReservedApplication1() {}

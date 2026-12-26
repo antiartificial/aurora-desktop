@@ -17,12 +17,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace aurora::ui;
@@ -67,6 +73,184 @@ static void rm_dir(const std::string& d) {
     rmdir(d.c_str());
 }
 
+#ifdef __linux__
+static void directory_reader_watcher_checks() {
+    char tmpl[] = "/tmp/atlaswatch.XXXXXX";
+    const char* created = mkdtemp(tmpl);
+    CHECK(created != nullptr, "directory watcher fixture exists");
+    if (!created) return;
+    const std::string root = created;
+    const std::string item = root + "/item.txt";
+    const std::string backup = root + "/item.txt~";
+    const std::string temporary = root + "/.item.txt.tmp";
+    auto write_file = [](const std::string& path, const char* bytes) {
+        FILE* f = fopen(path.c_str(), "wb");
+        if (!f) return false;
+        fputs(bytes, f);
+        fclose(f);
+        return true;
+    };
+    CHECK(write_file(item, "initial"), "watcher fixture file is written");
+
+    struct Snapshot {
+        std::chrono::steady_clock::time_point published;
+        bool changed = false;
+        std::vector<std::string> names;
+    };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<Snapshot> snapshots;
+    {
+        DirectoryReader reader([&](uint64_t, DirectoryScan scan) {
+            Snapshot snapshot;
+            snapshot.published = std::chrono::steady_clock::now();
+            snapshot.changed = scan.changed_on_disk;
+            for (const auto& entry : scan.entries) snapshot.names.push_back(entry->name);
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                snapshots.push_back(std::move(snapshot));
+            }
+            cv.notify_all();
+        });
+        reader.Request(root);
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            CHECK(cv.wait_for(lock, std::chrono::seconds(2), [&] { return !snapshots.empty(); }),
+                  "watcher publishes its initial directory snapshot");
+        }
+
+        const auto delete_started = std::chrono::steady_clock::now();
+        CHECK(unlink(item.c_str()) == 0, "external delete succeeds");
+        bool delete_published = false;
+        std::chrono::milliseconds delete_elapsed{0};
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            delete_published = cv.wait_for(lock, std::chrono::milliseconds(1200), [&] {
+                return std::any_of(snapshots.begin(), snapshots.end(), [](const Snapshot& s) {
+                    return s.changed && std::find(s.names.begin(), s.names.end(), "item.txt") == s.names.end();
+                });
+            });
+            if (delete_published) {
+                const auto published = std::find_if(snapshots.begin(), snapshots.end(), [](const Snapshot& s) {
+                    return s.changed && std::find(s.names.begin(), s.names.end(), "item.txt") == s.names.end();
+                });
+                delete_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    published->published - delete_started);
+            }
+        }
+        CHECK(delete_published, "external deletion produces a refreshed snapshot");
+        CHECK(delete_published && delete_elapsed < std::chrono::milliseconds(200),
+              "external deletion is published within 200 ms (observed %lld ms)",
+              static_cast<long long>(delete_elapsed.count()));
+
+        CHECK(write_file(item, "old contents"), "atomic-save fixture source is written");
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, std::chrono::seconds(2), [&] {
+                return !snapshots.empty() && snapshots.back().changed &&
+                       std::find(snapshots.back().names.begin(), snapshots.back().names.end(), "item.txt") != snapshots.back().names.end();
+            });
+        }
+        size_t atomic_begin = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            atomic_begin = snapshots.size();
+        }
+        const bool moved_old = rename(item.c_str(), backup.c_str()) == 0;
+        const bool wrote_new = moved_old && write_file(temporary, "replacement contents");
+        const bool moved_new = wrote_new && rename(temporary.c_str(), item.c_str()) == 0;
+        const bool removed_backup = moved_new && unlink(backup.c_str()) == 0;
+        CHECK(moved_old && wrote_new && moved_new && removed_backup,
+              "atomic-save rename sequence completes");
+        bool final_published = false;
+        bool transient_published = false;
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            final_published = cv.wait_for(lock, std::chrono::seconds(2), [&] {
+                return std::any_of(snapshots.begin() + std::min(atomic_begin, snapshots.size()), snapshots.end(),
+                                   [](const Snapshot& s) {
+                    return s.changed && std::find(s.names.begin(), s.names.end(), "item.txt") != s.names.end() &&
+                           std::find(s.names.begin(), s.names.end(), "item.txt~") == s.names.end() &&
+                           std::find(s.names.begin(), s.names.end(), ".item.txt.tmp") == s.names.end();
+                });
+            });
+            for (size_t i = std::min(atomic_begin, snapshots.size()); i < snapshots.size(); ++i) {
+                const auto& s = snapshots[i];
+                if (!s.changed) continue;
+                const bool has_item = std::find(s.names.begin(), s.names.end(), "item.txt") != s.names.end();
+                const bool has_temp = std::find(s.names.begin(), s.names.end(), ".item.txt.tmp") != s.names.end();
+                const bool has_backup = std::find(s.names.begin(), s.names.end(), "item.txt~") != s.names.end();
+                transient_published = transient_published || !has_item || has_temp || has_backup;
+            }
+        }
+        CHECK(final_published, "atomic save publishes the replacement directory state");
+        CHECK(!transient_published, "atomic save does not publish its temporary or missing-file state");
+
+    }
+
+    // Polling mode models a filesystem whose event stream is unavailable or unreliable. An
+    // in-place edit does not touch parent metadata, so this refresh can only come from the worker's
+    // periodic child fingerprint, not an event on the child or an old queued create snapshot.
+    {
+        std::mutex fallback_mu;
+        std::condition_variable fallback_cv;
+        std::vector<Snapshot> fallback_snapshots;
+        DirectoryReader reader([&](uint64_t, DirectoryScan scan) {
+            Snapshot snapshot;
+            snapshot.published = std::chrono::steady_clock::now();
+            snapshot.changed = scan.changed_on_disk;
+            for (const auto& entry : scan.entries) snapshot.names.push_back(entry->name);
+            {
+                std::lock_guard<std::mutex> lock(fallback_mu);
+                fallback_snapshots.push_back(std::move(snapshot));
+            }
+            fallback_cv.notify_all();
+        }, DirectoryReader::WatchPolicy::Polling);
+        reader.Request(root);
+        {
+            std::unique_lock<std::mutex> lock(fallback_mu);
+            CHECK(fallback_cv.wait_for(lock, std::chrono::seconds(2),
+                                       [&] { return !fallback_snapshots.empty(); }),
+                  "fallback watcher publishes its initial snapshot");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto fallback_started = std::chrono::steady_clock::now();
+        CHECK(write_file(item, "changed through metadata fingerprint"),
+              "unwatched child metadata update succeeds");
+        bool fallback_published = false;
+        std::chrono::milliseconds fallback_elapsed{0};
+        {
+            std::unique_lock<std::mutex> lock(fallback_mu);
+            fallback_published = fallback_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+                return std::any_of(fallback_snapshots.begin(), fallback_snapshots.end(),
+                                   [](const Snapshot& s) {
+                    return s.changed && std::find(s.names.begin(), s.names.end(), "item.txt") != s.names.end();
+                });
+            });
+            if (fallback_published) {
+                const auto published = std::find_if(fallback_snapshots.begin(), fallback_snapshots.end(),
+                                                    [](const Snapshot& s) {
+                    return s.changed && std::find(s.names.begin(), s.names.end(), "item.txt") != s.names.end();
+                });
+                fallback_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    published->published - fallback_started);
+            }
+        }
+        CHECK(fallback_published,
+              "periodic child fingerprint publishes an in-place update without child watches");
+        CHECK(fallback_published && fallback_elapsed >= std::chrono::milliseconds(300) &&
+                  fallback_elapsed < std::chrono::seconds(2),
+              "unwatched child refresh follows the 500 ms fingerprint cadence (observed %lld ms)",
+              static_cast<long long>(fallback_elapsed.count()));
+    }
+
+    unlink(item.c_str());
+    unlink(backup.c_str());
+    unlink(temporary.c_str());
+    rmdir(root.c_str());
+}
+#endif
+
 int main() {
     // A fixed zone, because "Today" is computed against LOCAL midnight: a date test that ran in
     // the machine's zone would pass or fail depending on where the machine is.
@@ -74,6 +258,10 @@ int main() {
     tzset();
 
     Env e;
+
+#ifdef __linux__
+    directory_reader_watcher_checks();
+#endif
 
     // Gallery geometry is deterministic, bounded, and collision-free. Stable file-kind aspect
     // inputs keep cards fixed while optional stat metadata arrives asynchronously.
@@ -103,6 +291,123 @@ int main() {
         }
         CHECK(staggered, "gallery creates a staggered composition");
         CHECK(gallery::Compute(0, aspects).tiles.empty(), "zero-width gallery is safe");
+        CHECK(gallery::Compute(std::numeric_limits<float>::infinity(), aspects).tiles.empty(),
+              "non-finite gallery width is safe");
+
+        // A Masonry pane can be continuously resized through widths smaller than its normal
+        // gutters and minimum tile size. Layout must stay inside each viewport at every width.
+        for (float width : {1.0f, 8.0f, 24.0f, 64.0f, 167.0f, 168.0f, 179.0f, 180.0f, 640.0f}) {
+            const auto resized = gallery::Compute(width, aspects);
+            CHECK(resized.tiles.size() == aspects.size(),
+                  "gallery keeps all tiles at resize width %.1f", width);
+            for (const auto& tile : resized.tiles) {
+                CHECK(std::isfinite(tile.x) && std::isfinite(tile.y) &&
+                          std::isfinite(tile.w) && std::isfinite(tile.h) && tile.w >= 0.0f,
+                      "gallery resize geometry is finite at width %.1f", width);
+                CHECK(tile.x >= 0.0f && tile.x + tile.w <= width + 0.01f,
+                      "gallery tile stays inside %.1f px viewport", width);
+                CHECK(gallery::ColumnAt(resized, tile.x + tile.w * 0.5f) == tile.column,
+                      "gallery card hit-test matches its computed column at width %.1f", width);
+            }
+            if (resized.gap > 0.0f && resized.columns > 1) {
+                const auto& first = resized.tiles.front();
+                const float gutter_x = first.x + first.w + resized.gap * 0.5f;
+                CHECK(gallery::ColumnAt(resized, gutter_x) == -1,
+                      "gallery gutter is not treated as a card at width %.1f", width);
+            }
+        }
+
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const auto malformed = gallery::Compute(320.0f, {nan, 0.0f, -2.0f});
+        CHECK(malformed.tiles.size() == 3, "malformed aspect ratios keep a stable tile count");
+        for (const auto& tile : malformed.tiles)
+            CHECK(std::isfinite(tile.h) && tile.h >= 156.0f && tile.h <= 356.0f,
+                  "malformed aspect ratios use bounded fallback card heights");
+    }
+
+    // Manual Masonry order is identity based, survives resorting/metadata work, and can be reset.
+    {
+        char manual_tmpl[] = "/tmp/atlasmanual.XXXXXX";
+        const char* manual_dir = mkdtemp(manual_tmpl);
+        const std::string root = manual_dir ? manual_dir : "";
+        CHECK(!root.empty(), "manual-order fixture directory exists");
+        FILE* f = fopen((root + "/a.txt").c_str(), "wb"); if (f) fclose(f);
+        f = fopen((root + "/b.txt").c_str(), "wb"); if (f) fclose(f);
+        DirRows rows;
+        rows.Open(root);
+        rows.Sort(0, true);
+        const std::string a = root + "/a.txt", b = root + "/b.txt";
+        CHECK(rows.RowForIdentity(a) < rows.RowForIdentity(b), "name order starts with a.txt");
+        rows.SetManualOrder({b, a});
+        CHECK(rows.ManualOrderEnabled(), "manual order enables explicitly");
+        CHECK(rows.RowForIdentity(b) < rows.RowForIdentity(a), "manual order places b.txt first");
+
+        // Exercise the actual Masonry widget's local drag token and drop target mapping. The
+        // reorder callback receives row indices; Atlas resolves them to stable file identities.
+        rows.SetManualOrder({a, b});
+        State<int> selected(-1);
+        Desc masonry = MasonryView(&rows, selected);
+        OnGalleryDragPaths(masonry, [&](int row) {
+            return std::vector<std::string>{rows.Identity(row)};
+        });
+        int reordered_from = -1, reordered_to = -1;
+        OnGalleryReorder(masonry, [&](int from, int to) {
+            reordered_from = from;
+            reordered_to = to;
+            const std::string moving = rows.Identity(from);
+            const std::string before = rows.Identity(to);
+            rows.MoveManual(moving, before);
+        });
+        lay(masonry, e, Rect{0, 0, 640, 400});
+        const auto drag_tiles = gallery::Compute(640.0f, {1.0f, 1.0f});
+        CHECK(drag_tiles.tiles.size() == 2, "two Masonry cards are laid out for drag coverage");
+        DragData local_drag;
+        const auto& first_tile = drag_tiles.tiles[0];
+        const auto& second_tile = drag_tiles.tiles[1];
+        const bool started = masonry->OnDragStart(second_tile.x + second_tile.w / 2,
+                                                   second_tile.y + second_tile.h / 2,
+                                                   &local_drag);
+        CHECK(started && local_drag.mime == "text/uri-list" &&
+                  local_drag.internal_source != 0 && local_drag.internal_identity == b,
+              "Masonry starts an identity-bound internal reorder drag");
+        CHECK(masonry->CanAcceptDrop(local_drag), "the source Masonry accepts its own reorder drag");
+
+        DragData foreign_drag = local_drag;
+        ++foreign_drag.internal_source;
+        CHECK(!masonry->CanAcceptDrop(foreign_drag),
+              "another Masonry instance cannot use a foreign local reorder token");
+
+        int external_drop_row = -2;
+        size_t external_drop_count = 0;
+        OnGalleryDrop(masonry, [&](int row, const DragData& data) {
+            external_drop_row = row;
+            external_drop_count = data.paths.size();
+            return true;
+        });
+        DragData external_drag = DragData::uri_list({"/tmp/incoming.txt"});
+        CHECK(masonry->CanAcceptDrop(external_drag), "Masonry accepts an external file URI drop");
+        CHECK(masonry->OnDrop(second_tile.x + second_tile.w / 2,
+                              second_tile.y + second_tile.h / 2, external_drag) &&
+                  external_drop_row == 1 && external_drop_count == 1,
+              "external file drop is routed to the hovered folder card");
+        CHECK(masonry->OnDrop(639.0f, 399.0f, external_drag) && external_drop_row == -1,
+              "external drop in empty gallery space targets the current folder");
+
+        const bool dropped = masonry->OnDrop(first_tile.x + first_tile.w / 2,
+                                              first_tile.y + first_tile.h / 2,
+                                              local_drag);
+        CHECK(dropped && reordered_from == 1 && reordered_to == 0,
+              "dropping on a card maps to its target row");
+        CHECK(rows.RowForIdentity(b) < rows.RowForIdentity(a),
+              "the identity reorder callback moves the dropped card before its target");
+
+        rows.MoveManual(a, b);
+        CHECK(rows.RowForIdentity(a) < rows.RowForIdentity(b), "manual move places identity before target");
+        rows.ClearManualOrder();
+        CHECK(!rows.ManualOrderEnabled(), "manual order resets explicitly");
+        CHECK(rows.RowForIdentity(a) < rows.RowForIdentity(b), "reset restores natural name sort");
+        unlink(a.c_str()); unlink(b.c_str());
+        rmdir(root.c_str());
     }
 
     float sys_size = 0;
@@ -155,7 +460,7 @@ int main() {
     // Expanding Places never performs readdir inline. The source reports pending, not an empty
     // result, then invalidates when the worker has cached the directory.
     {
-        PlacesTree places(dir);
+        PlacesTree places(dir, dir + "/Trash");
         std::mutex mutex;
         std::condition_variable ready;
         bool changed = false;
@@ -200,6 +505,55 @@ int main() {
         IconsClearSelection(icons);
         CHECK(ListSelection(list).empty() && IconsSelection(icons).empty(),
               "neither view keeps stale indices when the listing changes");
+    }
+
+    // Atlas keeps Tab contextual inside the active files view: it advances the file cursor, then
+    // yields at either edge so the window can continue from the current focus ring.
+    {
+        DirRows rows;
+        rows.Open(dir);
+        State<int> cursor(-1);
+        auto list = ListView(&rows, cursor, true);
+        au_key tab{};
+        tab.pressed = true;
+        tab.raw_char = '\t';
+        CHECK(list->OnKey(tab) && cursor.get() == 0,
+              "Tab from the files pane selects its first entry");
+        CHECK(list->OnKey(tab) && cursor.get() == 1,
+              "Tab in the files pane advances the selection");
+        CHECK(!list->OnKey(tab) && cursor.get() == 1,
+              "Tab at the final file yields to the next focus component");
+
+        au_key backtab = tab;
+        backtab.mods = AU_MOD_SHIFT;
+        CHECK(list->OnKey(backtab) && cursor.get() == 0,
+              "Shift+Tab moves back through the file pane");
+        CHECK(!list->OnKey(backtab) && cursor.get() == 0,
+              "Shift+Tab at the first file yields to the previous focus component");
+    }
+
+    // An empty collection has no item to focus, so it must not trap Tab in its pane.
+    {
+        char empty_tmpl[] = "/tmp/atlasempty.XXXXXX";
+        const char* empty_path = mkdtemp(empty_tmpl);
+        CHECK(empty_path != nullptr, "empty directory fixture exists");
+        if (empty_path) {
+            DirRows rows;
+            rows.Open(empty_path);
+            State<int> cursor(-1);
+            std::vector<Desc> views{
+                ListView(&rows, cursor, true),
+                IconView(&rows, cursor, true),
+                MasonryView(&rows, cursor, true),
+            };
+            au_key tab{};
+            tab.pressed = true;
+            tab.raw_char = '\t';
+            for (const Desc& view : views)
+                CHECK(view->WantsTabNavigation() && !view->OnKey(tab),
+                      "empty file view yields Tab to the next focus component");
+            rmdir(empty_path);
+        }
     }
 
     // A refresh or sort changes indices, not the entries a person chose. The same row identity

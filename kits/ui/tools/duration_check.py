@@ -20,6 +20,8 @@ LITERAL_DURATION = re.compile(
 
 
 def check(path: Path) -> list[str]:
+    if "tests" in path.parts:
+        return []  # test synchronization bounds are not product timing policy
     src = strip(path.read_text(encoding="utf-8", errors="replace"))
     out = []
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()

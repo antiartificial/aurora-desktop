@@ -508,6 +508,8 @@ int main(int argc, char** argv) {
     }
     if (!au_font_system("bold", &g_env.bold, &sys)) g_env.bold = g_env.font;
     g_env.size = Env::kBaseSize;
+    // Golden images pin stable component states, not a frame chosen by wall-clock timing.
+    g_env.motion.enabled = false;
 
     if (mode == "list") {
         for (const PreviewState& st : kStates) printf("%-18s", st.name);

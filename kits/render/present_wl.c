@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "present.h"
 #include "xdg-shell-client-protocol.h"
+#include "aurora-atlas-panel-v1-client-protocol.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -15,11 +16,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <wayland-cursor.h>
 #include <xkbcommon/xkbcommon.h>
 #include <sys/mman.h>
+
+struct offer_info {
+	struct wl_data_offer* offer;
+	int text, uri;
+	struct offer_info* next;
+};
 
 struct au_wl {
 	struct wl_display* dpy;
@@ -27,8 +36,12 @@ struct au_wl {
 	struct wl_compositor* comp;
 	struct wl_shm* shm;
 	struct xdg_wm_base* wm;
+	struct aurora_atlas_panel_manager_v1* atlas_panel_manager;
 	struct wl_seat* seat;
 	struct wl_pointer* ptr;
+	struct wl_surface* cursor_surface;
+	struct wl_cursor_theme* cursor_theme;
+	struct wl_cursor* cursors[5];
 	struct wl_keyboard* kbd;
 	struct xkb_context* xkb;
 	struct xkb_keymap* keymap;
@@ -45,13 +58,20 @@ struct au_wl {
 	pthread_mutex_t mu;
 	pthread_t thread;
 	int wake;			/* eventfd: the event thread bumps it, au_wl_wait sleeps on it */
-	uint32_t last_serial;		/* most recent pointer/keyboard serial; xdg_popup.grab needs one */
+	uint32_t last_serial;		/* most recent pointer/keyboard serial; cursor and clipboard requests use it */
+	uint32_t popup_serial;		/* most recent seat input press that opened a popup (pointer or keyboard) */
 	int popup_grab;			/* when set, popups created next take a grab (au_wl_popups_grab) */
 	struct wl_data_device_manager* ddm;
 	struct wl_data_device* dd;
 	struct wl_data_offer* clip;	/* the current selection offer, when it has text */
 	int clip_text;			/* the offer above advertised a text flavour */
-	char* own;			/* text WE put on the clipboard, served back on request */
+	struct offer_info* offers;
+	struct wl_data_offer* dnd_offer;
+	struct au_wl_win* dnd_win;
+	uint32_t dnd_serial;
+	int dnd_uri, dnd_accepted;
+	au_clipboard_changed_fn clip_changed;
+	void* clip_changed_user;
 	int running;
 	int lost;			/* the compositor went away: see event_thread */
 	struct au_wl_win* focus;
@@ -98,11 +118,25 @@ struct au_wl_win {
 	struct xdg_surface* xs;
 	struct xdg_toplevel* top;
 	struct xdg_popup* pop;
+	uint32_t popup_grab_serial; /* inherited by nested popups in the same xdg grab chain */
 	au_event_fn fn;
 	au_key_fn kfn;
 	void* user;
 	int configured, lw, lh;
 	int destroyed;
+	char* dnd_payload;
+	size_t dnd_payload_len;
+	int has_presented;
+	struct aurora_atlas_panel_v1* atlas_panel;
+	int atlas_policy_seen;
+	uint32_t atlas_policy_enabled, atlas_policy_region_milli, atlas_policy_fps;
+	uint32_t atlas_policy_strength_milli, atlas_policy_motion;
+	int atlas_state_valid;
+	int32_t atlas_state_x, atlas_state_y;
+	uint32_t atlas_state[9];
+	int atlas_sent_valid;
+	int32_t atlas_sent_x, atlas_sent_y;
+	uint32_t atlas_sent[9];
 };
 
 struct buf { struct wl_buffer* b; void* mem; size_t size; };
@@ -197,7 +231,8 @@ static const struct wl_output_listener out_listener = { out_geometry, out_mode, 
 
 static void p_enter(void* d, struct wl_pointer* p, uint32_t s, struct wl_surface* sf, wl_fixed_t x, wl_fixed_t y)
 {
-	au_wl* g = d; (void)p; (void)s;
+	au_wl* g = d; (void)p;
+	g->last_serial = s;
 	g->focus = wl_surface_get_user_data(sf);
 	if (g->focus && g->focus->fn) g->focus->fn(g->focus->user, AU_EV_POINTER_MOVE, (int)(wl_fixed_to_double(x) * 256), (int)(wl_fixed_to_double(y) * 256));
 }
@@ -215,9 +250,10 @@ static void p_motion(void* d, struct wl_pointer* p, uint32_t t, wl_fixed_t x, wl
 static void p_button(void* d, struct wl_pointer* p, uint32_t s, uint32_t t, uint32_t button, uint32_t state)
 {
 	au_wl* g = d; (void)p; (void)t;
-	g->last_serial = s;		/* a grab must cite the serial of the event that asked for it */
+	g->last_serial = s;
 	if (!g->focus || !g->focus->fn) return;
 	const int pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+	if (pressed) g->popup_serial = s;
 	if (button == 0x110) {					/* BTN_LEFT */
 		g->focus->fn(g->focus->user, AU_EV_POINTER_BUTTON, 1, pressed);
 		return;
@@ -335,9 +371,15 @@ static void kb_leave(void* d, struct wl_keyboard* kb, uint32_t s, struct wl_surf
 }
 static void kb_key(void* d, struct wl_keyboard* kb, uint32_t s, uint32_t t, uint32_t key, uint32_t state)
 {
-	au_wl* g = d; (void)kb; (void)s; (void)t;
+	au_wl* g = d; (void)kb; (void)t;
 	if (!g->xstate) return;
 	int pressed = state == WL_KEYBOARD_KEY_STATE_PRESSED;
+	/* Clipboard selection needs the serial of a real input event. A stale pointer serial
+	 * is not valid when the user copies with the keyboard, so remember the key press too. */
+	if (pressed) {
+		g->last_serial = s;
+		g->popup_serial = s;
+	}
 	au_key k; emit_key(g, key, pressed, 0, &k);
 	deliver_key(g, &k);
 	if (pressed && g->rep_rate > 0 && xkb_keymap_key_repeats(g->keymap, key + 8)) {
@@ -399,6 +441,8 @@ static void reg_global(void* data, struct wl_registry* r, uint32_t name, const c
 	if (!strcmp(iface, "wl_compositor")) g->comp = wl_registry_bind(r, name, &wl_compositor_interface, ver < 4 ? ver : 4);
 	else if (!strcmp(iface, "wl_shm")) g->shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	else if (!strcmp(iface, "xdg_wm_base")) { g->wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1); xdg_wm_base_add_listener(g->wm, &wm_listener, g); }
+	else if (!strcmp(iface, "aurora_atlas_panel_manager_v1") && ver >= 1)
+		g->atlas_panel_manager = wl_registry_bind(r, name, &aurora_atlas_panel_manager_v1_interface, 1);
 	else if (!strcmp(iface, "wl_seat")) { g->seat = wl_registry_bind(r, name, &wl_seat_interface, ver < 5 ? ver : 5); wl_seat_add_listener(g->seat, &seat_listener, g); }
 	else if (!strcmp(iface, "wl_data_device_manager")) {
 		g->ddm = wl_registry_bind(r, name, &wl_data_device_manager_interface, ver < 3 ? ver : 3);
@@ -407,17 +451,56 @@ static void reg_global(void* data, struct wl_registry* r, uint32_t name, const c
 }
 /* ---- clipboard ------------------------------------------------------------------------------ */
 
+/* Each selection source owns the exact bytes it advertised. A later copy may replace the
+ * selection before the old source receives its cancellation event, so these bytes cannot live
+ * in one mutable au_wl field shared by every source. */
+struct clipboard_source {
+	char* text;
+};
+
 static int is_text_mime(const char* m)
 {
 	return m && (!strcmp(m, "text/plain;charset=utf-8") || !strcmp(m, "text/plain") ||
 		     !strcmp(m, "UTF8_STRING") || !strcmp(m, "STRING"));
 }
 
+static struct offer_info* offer_find(au_wl* g, struct wl_data_offer* o)
+{
+	for (struct offer_info* i = g->offers; i; i = i->next)
+		if (i->offer == o) return i;
+	return NULL;
+}
+
+static int dnd_trace(void) { return getenv("AURORA_DND_TRACE") != NULL; }
+
+static void offer_forget(au_wl* g, struct wl_data_offer* o)
+{
+	struct offer_info** at = &g->offers;
+	while (*at) {
+		if ((*at)->offer == o) {
+			struct offer_info* old = *at;
+			*at = old->next;
+			free(old);
+			return;
+		}
+		at = &(*at)->next;
+	}
+}
+
+static void offer_destroy(au_wl* g, struct wl_data_offer* o)
+{
+	if (!o) return;
+	wl_data_offer_destroy(o);
+	offer_forget(g, o);
+}
+
 static void offer_mime(void* d, struct wl_data_offer* o, const char* mime)
 {
-	au_wl* g = d;
-	(void)o;
-	if (is_text_mime(mime)) g->clip_text = 1;
+	struct offer_info* i = d; (void)o;
+	if (!i || !mime) return;
+	if (is_text_mime(mime)) i->text = 1;
+	if (!strcmp(mime, "text/uri-list")) i->uri = 1;
+	if (dnd_trace()) fprintf(stderr, "present_wl: offer mime=%s uri=%d text=%d\n", mime, i->uri, i->text);
 }
 static void offer_source_actions(void* d, struct wl_data_offer* o, uint32_t a) { (void)d; (void)o; (void)a; }
 static void offer_action(void* d, struct wl_data_offer* o, uint32_t a) { (void)d; (void)o; (void)a; }
@@ -427,39 +510,133 @@ static void dd_data_offer(void* d, struct wl_data_device* dev, struct wl_data_of
 {
 	au_wl* g = d;
 	(void)dev;
-	/* A new offer: the flavours arrive next, on the offer itself. */
-	g->clip_text = 0;
-	wl_data_offer_add_listener(o, &offer_listener, g);
+	/* MIME events precede selection/enter, so retain them with the offer itself. */
+	struct offer_info* i = calloc(1, sizeof(*i));
+	if (!i) { wl_data_offer_destroy(o); return; }
+	i->offer = o; i->next = g->offers; g->offers = i;
+	if (dnd_trace()) fprintf(stderr, "present_wl: data offer=%p\n", (void*)o);
+	wl_data_offer_add_listener(o, &offer_listener, i);
 }
 static void dd_selection(void* d, struct wl_data_device* dev, struct wl_data_offer* o)
 {
 	au_wl* g = d;
 	(void)dev;
-	if (g->clip && g->clip != o) wl_data_offer_destroy(g->clip);
+	if (g->clip && g->clip != o) {
+		wl_data_offer_destroy(g->clip);
+		offer_forget(g, g->clip);
+	}
 	g->clip = o;			/* NULL means the selection was cleared */
-	if (!o) g->clip_text = 0;
+	struct offer_info* i = o ? offer_find(g, o) : NULL;
+	g->clip_text = i ? i->text : 0;
+	if (g->clip_changed) g->clip_changed(g->clip_changed_user);
 }
-/* Drag and drop is the compositor's business (decision 0020); a text field needs none of it. */
 static void dd_enter(void* d, struct wl_data_device* v, uint32_t s, struct wl_surface* sf,
 		     wl_fixed_t x, wl_fixed_t y, struct wl_data_offer* o)
-{ (void)d; (void)v; (void)s; (void)sf; (void)x; (void)y; (void)o; }
-static void dd_leave(void* d, struct wl_data_device* v) { (void)d; (void)v; }
+{
+	au_wl* g = d; (void)v;
+	g->dnd_offer = o; g->dnd_win = sf ? wl_surface_get_user_data(sf) : NULL;
+	g->dnd_serial = s;
+	struct offer_info* info = offer_find(g, o);
+	g->dnd_uri = info ? info->uri : 0;
+	/* The presenter callback only enqueues UI input. Accept the URI offer here so a fast
+	 * pointer/drop sequence cannot reach dd_drop before the UI thread gets to answer. The UI
+	 * still decides whether to invoke a drop target after it receives the payload. */
+	g->dnd_accepted = g->dnd_uri && g->dnd_win ? 1 : 0;
+	if (g->dnd_accepted) {
+		wl_data_offer_accept(o, s, "text/uri-list");
+		/* Negotiating a MIME type alone does not choose an operation for wl_data_offer v3+.
+		 * The host bridge reports action=none until the target selects Copy explicitly. */
+		if (wl_data_offer_get_version(o) >= 3)
+			wl_data_offer_set_actions(o, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+				WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+		wl_display_flush(g->dpy);
+	}
+	if (dnd_trace()) fprintf(stderr, "present_wl: enter offer=%p win=%p uri=%d accepted=%d serial=%u at=%f,%f\n",
+		(void*)o, (void*)g->dnd_win, g->dnd_uri, g->dnd_accepted, s,
+		wl_fixed_to_double(x), wl_fixed_to_double(y));
+	if (g->dnd_win && g->dnd_win->fn)
+		g->dnd_win->fn(g->dnd_win->user, AU_EV_DND_ENTER,
+			(int)(wl_fixed_to_double(x) * 256), (int)(wl_fixed_to_double(y) * 256));
+}
+static void dd_leave(void* d, struct wl_data_device* v)
+{
+	au_wl* g = d; (void)v;
+	if (g->dnd_win && g->dnd_win->fn) g->dnd_win->fn(g->dnd_win->user, AU_EV_DND_LEAVE, 0, 0);
+	offer_destroy(g, g->dnd_offer);
+	g->dnd_offer = NULL; g->dnd_win = NULL; g->dnd_uri = g->dnd_accepted = 0;
+}
 static void dd_motion(void* d, struct wl_data_device* v, uint32_t t, wl_fixed_t x, wl_fixed_t y)
-{ (void)d; (void)v; (void)t; (void)x; (void)y; }
-static void dd_drop(void* d, struct wl_data_device* v) { (void)d; (void)v; }
+{
+	au_wl* g = d; (void)v; (void)t;
+	if (dnd_trace()) fprintf(stderr, "present_wl: motion win=%p accepted=%d at=%f,%f\n",
+		(void*)g->dnd_win, g->dnd_accepted, wl_fixed_to_double(x), wl_fixed_to_double(y));
+	if (g->dnd_win && g->dnd_win->fn)
+		g->dnd_win->fn(g->dnd_win->user, AU_EV_DND_MOTION,
+			(int)(wl_fixed_to_double(x) * 256), (int)(wl_fixed_to_double(y) * 256));
+}
+struct dnd_read { au_wl* g; struct au_wl_win* w; struct wl_data_offer* offer; int fd; };
+static void* dnd_read_thread(void* arg)
+{
+	struct dnd_read* r = arg;
+	char* data = malloc(1024 * 1024 + 1); size_t used = 0;
+	if (data) while (used < 1024 * 1024) {
+		ssize_t n = read(r->fd, data + used, 1024 * 1024 - used);
+		if (n > 0) { used += (size_t)n; continue; }
+		if (n < 0 && errno == EINTR) continue;
+		break;
+	}
+	if (data) data[used] = 0;
+	close(r->fd);
+	pthread_mutex_lock(&r->g->mu);
+	struct au_wl_win* w = r->w;
+	if (w && !w->destroyed && data) {
+		free(w->dnd_payload); w->dnd_payload = data; w->dnd_payload_len = used; data = NULL;
+		if (w->fn) w->fn(w->user, AU_EV_DND_DROP, 0, 0);
+		uint64_t one = 1; (void)write(r->g->wake, &one, sizeof one);
+	}
+	if (r->offer) {
+		if (wl_data_offer_get_version(r->offer) >= 3) wl_data_offer_finish(r->offer);
+		offer_destroy(r->g, r->offer); wl_display_flush(r->g->dpy);
+	}
+	pthread_mutex_unlock(&r->g->mu);
+	free(data); free(r); return NULL;
+}
+static void dd_drop(void* d, struct wl_data_device* v)
+{
+	au_wl* g = d; (void)v;
+	if (dnd_trace()) fprintf(stderr, "present_wl: drop offer=%p win=%p uri=%d accepted=%d\n",
+		(void*)g->dnd_offer, (void*)g->dnd_win, g->dnd_uri, g->dnd_accepted);
+	struct wl_data_offer* o = g->dnd_offer;
+	struct au_wl_win* w = g->dnd_win;
+	if (!o || !w || !g->dnd_accepted || !g->dnd_uri) {
+		offer_destroy(g, o);
+		goto done;
+	}
+	int fds[2];
+	if (pipe2(fds, O_CLOEXEC) < 0) { offer_destroy(g, o); goto done; }
+	wl_data_offer_receive(o, "text/uri-list", fds[1]); close(fds[1]); wl_display_flush(g->dpy);
+	struct dnd_read* r = calloc(1, sizeof(*r));
+	if (!r) { close(fds[0]); offer_destroy(g, o); goto done; }
+	r->g = g; r->w = w; r->offer = o; r->fd = fds[0];
+	pthread_t th;
+	if (pthread_create(&th, NULL, dnd_read_thread, r) != 0) { close(fds[0]); free(r); offer_destroy(g, o); }
+	else pthread_detach(th);
+done:
+	g->dnd_offer = NULL; g->dnd_win = NULL; g->dnd_uri = g->dnd_accepted = 0;
+}
 static const struct wl_data_device_listener dd_listener = {
 	dd_data_offer, dd_enter, dd_leave, dd_motion, dd_drop, dd_selection
 };
 
 static void src_send(void* d, struct wl_data_source* s, const char* mime, int32_t fd)
 {
-	au_wl* g = d;
+	struct clipboard_source* source = d;
 	(void)s;
-	if (g->own && is_text_mime(mime)) {
-		const size_t n = strlen(g->own);
+	if (source && source->text && is_text_mime(mime)) {
+		const size_t n = strlen(source->text);
 		ssize_t off = 0;
 		while ((size_t)off < n) {
-			const ssize_t w = write(fd, g->own + off, n - (size_t)off);
+			const ssize_t w = write(fd, source->text + off, n - (size_t)off);
 			if (w <= 0) break;
 			off += w;
 		}
@@ -468,10 +645,12 @@ static void src_send(void* d, struct wl_data_source* s, const char* mime, int32_
 }
 static void src_cancelled(void* d, struct wl_data_source* s)
 {
-	au_wl* g = d;
+	struct clipboard_source* source = d;
 	wl_data_source_destroy(s);
-	free(g->own);
-	g->own = NULL;
+	if (source) {
+		free(source->text);
+		free(source);
+	}
 }
 static void src_dnd_drop(void* d, struct wl_data_source* s) { (void)d; (void)s; }
 static void src_dnd_finished(void* d, struct wl_data_source* s) { (void)d; (void)s; }
@@ -515,10 +694,18 @@ int au_clipboard_set_text(au_wl* g, const char* utf8)
 {
 	if (!g || !g->ddm || !g->dd || !utf8) return 0;
 	pthread_mutex_lock(&g->mu);
-	free(g->own);
-	g->own = strdup(utf8);
+	struct clipboard_source* source = calloc(1, sizeof(*source));
+	if (!source) { pthread_mutex_unlock(&g->mu); return 0; }
+	source->text = strdup(utf8);
+	if (!source->text) { free(source); pthread_mutex_unlock(&g->mu); return 0; }
 	struct wl_data_source* src = wl_data_device_manager_create_data_source(g->ddm);
-	wl_data_source_add_listener(src, &src_listener, g);
+	if (!src) {
+		free(source->text);
+		free(source);
+		pthread_mutex_unlock(&g->mu);
+		return 0;
+	}
+	wl_data_source_add_listener(src, &src_listener, source);
 	wl_data_source_offer(src, "text/plain;charset=utf-8");
 	wl_data_source_offer(src, "text/plain");
 	wl_data_device_set_selection(g->dd, src, g->last_serial);
@@ -526,6 +713,42 @@ int au_clipboard_set_text(au_wl* g, const char* utf8)
 	pthread_mutex_unlock(&g->mu);
 	return 1;
 }
+
+int au_clipboard_has_text(au_wl* g)
+{
+	if (!g) return -1;
+	pthread_mutex_lock(&g->mu);
+	const int has = g->clip && g->clip_text;
+	pthread_mutex_unlock(&g->mu);
+	return has;
+}
+
+void au_wl_set_clipboard_changed_callback(au_wl* g, au_clipboard_changed_fn callback, void* user)
+{
+	if (!g) return;
+	pthread_mutex_lock(&g->mu);
+	g->clip_changed = callback;
+	g->clip_changed_user = user;
+	pthread_mutex_unlock(&g->mu);
+}
+
+static void atlas_policy(void* data, struct aurora_atlas_panel_v1* effect,
+	uint32_t enabled, uint32_t region_milli, uint32_t fps,
+	uint32_t strength_milli, uint32_t motion)
+{
+	au_wl_win* w = data;
+	(void)effect;
+	w->atlas_policy_enabled = enabled;
+	w->atlas_policy_region_milli = region_milli;
+	w->atlas_policy_fps = fps;
+	w->atlas_policy_strength_milli = strength_milli;
+	w->atlas_policy_motion = motion;
+	w->atlas_policy_seen = 1;
+	if (w->fn) w->fn(w->user, AU_EV_ATLAS_PANEL_POLICY, (int)enabled, (int)motion);
+}
+static const struct aurora_atlas_panel_v1_listener atlas_panel_listener = {
+	.policy = atlas_policy,
+};
 
 static void reg_remove(void* d, struct wl_registry* r, uint32_t n) { (void)d; (void)r; (void)n; }
 static const struct wl_registry_listener reg_listener = { reg_global, reg_remove };
@@ -633,6 +856,13 @@ au_wl* au_wl_connect(void)
 		fprintf(stderr, "present_wl: compositor lacks wl_compositor/wl_shm/xdg_wm_base\n");
 		wl_display_disconnect(g->dpy); free(g); return NULL;
 	}
+	if (g->comp && g->shm) {
+		g->cursor_surface = wl_compositor_create_surface(g->comp);
+		g->cursor_theme = wl_cursor_theme_load(NULL, 24, g->shm);
+		static const char* names[] = { "left_ptr", "pointer", "text", "ew-resize", "ns-resize" };
+		if (g->cursor_theme)
+			for (int i = 0; i < 5; ++i) g->cursors[i] = wl_cursor_theme_get_cursor(g->cursor_theme, names[i]);
+	}
 	g->running = 1;
 	pthread_create(&g->thread, NULL, event_thread, g);
 	return g;
@@ -650,6 +880,67 @@ void au_wl_win_set_parent(au_wl_win* child, au_wl_win* parent)
 int au_wl_output_scale(au_wl* g) { return g->scale; }
 int au_wl_output_size(au_wl* g, int* w, int* h) { if (g->mode_w <= 0) return 0; *w = g->mode_w / g->scale; *h = g->mode_h / g->scale; return 1; }
 
+/* Called with g->mu held, after this surface has committed its first buffer. */
+static int atlas_panel_publish_locked(au_wl_win* w)
+{
+	au_wl* g = w->g;
+	if (!g->atlas_panel_manager || !w->atlas_state_valid || !w->has_presented) return 0;
+	if (!w->atlas_panel) {
+		w->atlas_panel = aurora_atlas_panel_manager_v1_get_effect(g->atlas_panel_manager, w->surf);
+		if (!w->atlas_panel) return 0;
+		aurora_atlas_panel_v1_add_listener(w->atlas_panel, &atlas_panel_listener, w);
+	}
+	if (w->atlas_sent_valid && w->atlas_sent_x == w->atlas_state_x &&
+		w->atlas_sent_y == w->atlas_state_y &&
+		memcmp(w->atlas_sent, w->atlas_state, sizeof(w->atlas_sent)) == 0) return 1;
+	aurora_atlas_panel_v1_set_state(w->atlas_panel, w->atlas_state_x, w->atlas_state_y,
+		w->atlas_state[0], w->atlas_state[1], w->atlas_state[2], w->atlas_state[3],
+		w->atlas_state[4], w->atlas_state[5], w->atlas_state[6], w->atlas_state[7],
+		w->atlas_state[8]);
+	w->atlas_sent_x = w->atlas_state_x;
+	w->atlas_sent_y = w->atlas_state_y;
+	memcpy(w->atlas_sent, w->atlas_state, sizeof(w->atlas_sent));
+	w->atlas_sent_valid = 1;
+	wl_display_flush(g->dpy);
+	return 1;
+}
+
+int au_wl_win_set_atlas_panel_state(au_wl_win* w, int x, int y,
+	uint32_t width, uint32_t height, uint32_t palette_seed,
+	uint32_t image_count, uint32_t video_count, uint32_t document_count,
+	uint32_t selected_x, uint32_t selected_y, uint32_t selected_count)
+{
+	if (!w || !w->g || x < 0 || y < 0 || width == 0 || height == 0) return -1;
+	const int32_t values_x = x, values_y = y;
+	const uint32_t values[9] = { width, height, palette_seed, image_count, video_count,
+		document_count, selected_x, selected_y, selected_count };
+	au_wl* g = w->g;
+	pthread_mutex_lock(&g->mu);
+	w->atlas_state_x = values_x;
+	w->atlas_state_y = values_y;
+	memcpy(w->atlas_state, values, sizeof(values));
+	w->atlas_state_valid = 1;
+	const int result = atlas_panel_publish_locked(w);
+	pthread_mutex_unlock(&g->mu);
+	return result;
+}
+
+int au_wl_win_get_atlas_panel_policy(au_wl_win* w, int* enabled, uint32_t* region_milli,
+	uint32_t* max_fps, uint32_t* strength_milli, uint32_t* motion)
+{
+	if (!w || !w->g) return 0;
+	au_wl* g = w->g;
+	pthread_mutex_lock(&g->mu);
+	const int seen = w->atlas_policy_seen;
+	if (enabled) *enabled = (int)w->atlas_policy_enabled;
+	if (region_milli) *region_milli = w->atlas_policy_region_milli;
+	if (max_fps) *max_fps = w->atlas_policy_fps;
+	if (strength_milli) *strength_milli = w->atlas_policy_strength_milli;
+	if (motion) *motion = w->atlas_policy_motion;
+	pthread_mutex_unlock(&g->mu);
+	return seen;
+}
+
 void au_wl_win_set_app_id(au_wl_win* w, const char* id)
 {
 	if (!w || !w->top) return;
@@ -658,6 +949,38 @@ void au_wl_win_set_app_id(au_wl_win* w, const char* id)
 	wl_surface_commit(w->surf);
 	wl_display_flush(w->g->dpy);
 	pthread_mutex_unlock(&w->g->mu);
+}
+
+void au_wl_win_set_title(au_wl_win* w, const char* title)
+{
+	if (!w || !w->top) return;
+	pthread_mutex_lock(&w->g->mu);
+	xdg_toplevel_set_title(w->top, title && *title ? title : "Aurora");
+	wl_surface_commit(w->surf);
+	wl_display_flush(w->g->dpy);
+	pthread_mutex_unlock(&w->g->mu);
+}
+
+void au_wl_win_set_cursor(au_wl_win* w, int shape)
+{
+	if (!w || !w->g) return;
+	au_wl* g = w->g;
+	if (shape < AU_CURSOR_DEFAULT || shape > AU_CURSOR_RESIZE_VERTICAL) shape = AU_CURSOR_DEFAULT;
+	pthread_mutex_lock(&g->mu);
+	if (g->ptr && g->focus == w && g->cursor_surface && g->cursors[shape] && g->last_serial) {
+		struct wl_cursor* c = g->cursors[shape];
+		struct wl_cursor_image* image = c->images[0];
+		struct wl_buffer* buffer = wl_cursor_image_get_buffer(image);
+		if (buffer) {
+			wl_pointer_set_cursor(g->ptr, g->last_serial, g->cursor_surface,
+			                      (int32_t)image->hotspot_x, (int32_t)image->hotspot_y);
+			wl_surface_attach(g->cursor_surface, buffer, 0, 0);
+			wl_surface_damage(g->cursor_surface, 0, 0, image->width, image->height);
+			wl_surface_commit(g->cursor_surface);
+			wl_display_flush(g->dpy);
+		}
+	}
+	pthread_mutex_unlock(&g->mu);
 }
 
 au_wl_win* au_wl_win_create(au_wl* g, const char* title, int lw, int lh, au_event_fn fn, void* user)
@@ -698,7 +1021,8 @@ static void pop_repos(void* d, struct xdg_popup* p, uint32_t t) { (void)d; (void
 static const struct xdg_popup_listener pop_listener = { pop_configure, pop_done, pop_repos };
 
 /* A menu: an xdg_popup of `parent`, lw x lh, whose top-left sits at (x, y) in the parent's window coordinates. */
-au_wl_win* au_wl_popup_create(au_wl* g, au_wl_win* parent, int x, int y, int lw, int lh, au_event_fn fn, void* user)
+static au_wl_win* popup_create(au_wl* g, au_wl_win* parent, int x, int y, int lw, int lh,
+				      au_event_fn fn, void* user, int request_grab)
 {
 	struct au_wl_win* w = calloc(1, sizeof(*w));
 	w->g = g; w->fn = fn; w->user = user; w->lw = lw; w->lh = lh;
@@ -712,16 +1036,27 @@ au_wl_win* au_wl_popup_create(au_wl* g, au_wl_win* parent, int x, int y, int lw,
 	xdg_positioner_set_anchor_rect(pos, x, y, 1, 1);
 	xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
 	xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
-	xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_NONE);
+	/* Flip first, then slide, so menus near an output edge remain fully visible. */
+	xdg_positioner_set_constraint_adjustment(pos,
+		XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X |
+		XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y |
+		XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
+		XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
 	w->pop = xdg_surface_get_popup(w->xs, parent->xs, pos);
 	xdg_positioner_destroy(pos);
 	xdg_popup_add_listener(w->pop, &pop_listener, w);
-	if (g->popup_grab) {
+	if (request_grab || g->popup_grab) {
 		w->notify_done = 1;
-		if (g->seat && g->last_serial) xdg_popup_grab(w->pop, g->seat, g->last_serial);
+		uint32_t serial = g->popup_serial;
+		if (!serial && parent) serial = parent->popup_grab_serial;
+		if (g->seat && serial) {
+			xdg_popup_grab(w->pop, g->seat, serial);
+			w->popup_grab_serial = serial;
+			if (g->popup_serial == serial) g->popup_serial = 0;
+		}
 		else if (getenv("AURORA_UI_TRACE"))
-			fprintf(stderr, "present_wl: popup grab skipped (seat=%p serial=%u)\n",
-				(void*)g->seat, g->last_serial);
+				fprintf(stderr, "present_wl: popup grab skipped (seat=%p press_serial=%u)\n",
+					(void*)g->seat, g->popup_serial);
 	}
 	wl_surface_commit(w->surf);
 	wl_display_flush(g->dpy);
@@ -732,10 +1067,22 @@ au_wl_win* au_wl_popup_create(au_wl* g, au_wl_win* parent, int x, int y, int lw,
 	return w;
 }
 
+au_wl_win* au_wl_popup_create(au_wl* g, au_wl_win* parent, int x, int y, int lw, int lh,
+				      au_event_fn fn, void* user)
+{
+	return popup_create(g, parent, x, y, lw, lh, fn, user, 0);
+}
+
+au_wl_win* au_wl_popup_create_grabbed(au_wl* g, au_wl_win* parent, int x, int y, int lw, int lh,
+					      au_event_fn fn, void* user)
+{
+	return popup_create(g, parent, x, y, lw, lh, fn, user, 1);
+}
+
 /* Take an explicit grab for a popup: without it the compositor gives the popup no keyboard focus
  * and does not route the pointer to it exclusively, so a menu draws but cannot be driven. It is
- * opt-in because the app_server's own BMenu popups work as they are, and a grab changes how a
- * click outside them behaves. Must be called before the popup's first commit is answered, which
+ * opt-in because a grab changes how a click outside a popup behaves. Must be called before the
+ * popup's first commit is answered, which
  * is why it takes the lock itself rather than relying on the caller's ordering. */
 void au_wl_popups_grab(au_wl* g, int on) { if (g) g->popup_grab = on ? 1 : 0; }
 
@@ -744,7 +1091,10 @@ void au_wl_popup_grab(au_wl_win* w)
 	if (!w || !w->pop) return;
 	au_wl* g = w->g;
 	pthread_mutex_lock(&g->mu);
-	if (g->seat && g->last_serial) xdg_popup_grab(w->pop, g->seat, g->last_serial);
+	if (g->seat && g->popup_serial) {
+		xdg_popup_grab(w->pop, g->seat, g->popup_serial);
+		g->popup_serial = 0;
+	}
 	wl_display_flush(g->dpy);
 	pthread_mutex_unlock(&g->mu);
 }
@@ -761,7 +1111,9 @@ int au_wl_win_present(au_wl_win* w, const uint32_t* argb, int pw, int ph, int bs
 	memcpy(mem, argb, size);
 	pthread_mutex_lock(&g->mu);
 	struct wl_shm_pool* pool = wl_shm_create_pool(g->shm, fd, (int32_t)size);
-	struct wl_buffer* b = wl_shm_pool_create_buffer(pool, 0, pw, ph, (int32_t)stride, WL_SHM_FORMAT_XRGB8888);
+	/* Keep the alpha channel end-to-end for clients that opted into per-pixel transparency.
+	 * Opaque UI canvases still write alpha=255, so their appearance is unchanged. */
+	struct wl_buffer* b = wl_shm_pool_create_buffer(pool, 0, pw, ph, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
 	wl_shm_pool_destroy(pool);
 	struct buf* x = malloc(sizeof(*x));
 	x->b = b; x->mem = mem; x->size = size;
@@ -770,6 +1122,8 @@ int au_wl_win_present(au_wl_win* w, const uint32_t* argb, int pw, int ph, int bs
 	wl_surface_attach(w->surf, b, 0, 0);
 	wl_surface_damage_buffer(w->surf, 0, 0, pw, ph);
 	wl_surface_commit(w->surf);
+	w->has_presented = 1;
+	(void)atlas_panel_publish_locked(w);
 	wl_display_flush(g->dpy);
 	pthread_mutex_unlock(&g->mu);
 	close(fd);
@@ -803,7 +1157,7 @@ int au_wl_win_present_damage(au_wl_win* w, const uint32_t* argb, int pw, int ph,
 			if (mem != MAP_FAILED) {
 				struct wl_shm_pool* pool = wl_shm_create_pool(g->shm, fd, (int32_t)size);
 				p->b = wl_shm_pool_create_buffer(pool, 0, pw, ph, (int32_t)stride,
-				                                 WL_SHM_FORMAT_XRGB8888);
+				                                 WL_SHM_FORMAT_ARGB8888);
 				wl_shm_pool_destroy(pool);
 				p->mem = mem; p->size = size; p->w = pw; p->h = ph;
 				owed_all(p);	/* a fresh memfd is zero: it holds no earlier frame */
@@ -852,28 +1206,62 @@ int au_wl_win_present_damage(au_wl_win* w, const uint32_t* argb, int pw, int ph,
 	p->owes_all = 0;
 	owed_add(&w->pool[p == &w->pool[0] ? 1 : 0], rects, nrects);
 	wl_surface_commit(w->surf);
+	w->has_presented = 1;
+	(void)atlas_panel_publish_locked(w);
 	wl_display_flush(g->dpy);
 	pthread_mutex_unlock(&g->mu);
 	return 0;
 }
 
 void au_wl_win_set_key_fn(au_wl_win* w, au_key_fn fn) { w->kfn = fn; }
+void au_wl_win_accept_uri_drop(au_wl_win* w, int accept)
+{
+	if (!w) return;
+	au_wl* g = w->g;
+	pthread_mutex_lock(&g->mu);
+	if (g->dnd_offer && g->dnd_win == w && g->dnd_uri && !w->destroyed) {
+		wl_data_offer_accept(g->dnd_offer, g->dnd_serial, accept ? "text/uri-list" : NULL);
+		g->dnd_accepted = accept ? 1 : 0;
+		wl_display_flush(g->dpy);
+	}
+	if (dnd_trace()) fprintf(stderr, "present_wl: ui accept request win=%p uri=%d accept=%d active=%d\n",
+		(void*)w, g->dnd_uri, accept, g->dnd_offer != NULL);
+	pthread_mutex_unlock(&g->mu);
+}
+int au_wl_win_take_uri_drop(au_wl_win* w, char* out, size_t cap)
+{
+	if (!w || !out) return -1;
+	au_wl* g = w->g;
+	pthread_mutex_lock(&g->mu);
+	size_t n = w->dnd_payload_len;
+	int result = n + 1 > cap ? -1 : (int)n;
+	if (result >= 0) { if (n) memcpy(out, w->dnd_payload, n); out[n] = 0; }
+	free(w->dnd_payload); w->dnd_payload = NULL; w->dnd_payload_len = 0;
+	pthread_mutex_unlock(&g->mu);
+	return result;
+}
 
 void au_wl_win_destroy(au_wl_win* w)
 {
 	au_wl* g = w->g;
 	pthread_mutex_lock(&g->mu);
 	w->destroyed = 1;
+	if (g->dnd_win == w) {
+		offer_destroy(g, g->dnd_offer);
+		g->dnd_offer = NULL; g->dnd_win = NULL; g->dnd_uri = g->dnd_accepted = 0;
+	}
 	if (g->focus == w) g->focus = NULL;
 	if (g->kfocus == w) { g->kfocus = NULL; g->rep_key = 0; }
 	/* Drop pooled buffers before the surface: a wl_buffer outliving its surface is legal but
 	 * its release never arrives, so the mapping would leak for the life of the process. */
 	pbuf_drop(&w->pool[0]);
 	pbuf_drop(&w->pool[1]);
+	if (w->atlas_panel) aurora_atlas_panel_v1_destroy(w->atlas_panel);
 	if (w->pop) xdg_popup_destroy(w->pop);
 	if (w->top) xdg_toplevel_destroy(w->top);
 	xdg_surface_destroy(w->xs);
 	wl_surface_destroy(w->surf);
+	free(w->dnd_payload); w->dnd_payload = NULL;
 	wl_display_flush(g->dpy);
 	pthread_mutex_unlock(&g->mu);
 }

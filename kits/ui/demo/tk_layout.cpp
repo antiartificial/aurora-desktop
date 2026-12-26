@@ -226,7 +226,7 @@ int main() {
         // only destructive gesture on this widget.
         s->OnPressAt(a->frame.w, 300, 2);
         lay(s, e, box);
-        near("collapsed to min_a", a->frame.w, 8 * 8);
+        near("double-click collapses pane a fully", a->frame.w, 0);
         s->OnPressAt(a->frame.w, 300, 2);
         lay(s, e, box);
         near("restored to where it was", a->frame.w, 300);

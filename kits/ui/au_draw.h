@@ -59,6 +59,8 @@ uint32_t* au_surface_pixels_mut(au_surface*);
 /* ---- drawing ---- */
 
 void au_clear(au_surface*, au_color);
+void au_clear_rect(au_surface*, au_rect, au_color); /* raw clipped clear, not alpha blended */
+void au_surface_set_alpha_mode(au_surface*, int enabled); /* default: disabled */
 void au_clip_set(au_surface*, au_rect);      /* layout units; intersected with the surface */
 /* The clip as it stands, in layout units. A node that can cheaply tell it is outside this can
    skip its work entirely; without it the clip only rejects at the raster stage, so a frame

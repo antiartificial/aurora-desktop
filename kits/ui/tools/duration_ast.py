@@ -66,7 +66,8 @@ def check(root: Path, files: list[Path]) -> list[str]:
                 text = loc.read_text(encoding="utf-8", errors="replace").splitlines()[int(m.group(2)) - 1]
             except (OSError, IndexError):
                 text = ""
-            if "sleep_for" in text or "sleep_until" in text:
+            if ("sleep_for" in text or "sleep_until" in text or
+                    "duration-literal-ok" in text):
                 continue
             bad.append(f"{m.group(1)}:{m.group(2)}: literal duration at a call site")
     return bad

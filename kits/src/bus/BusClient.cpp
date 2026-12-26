@@ -64,6 +64,19 @@ void BusClient::Close()
 	fCv.notify_all();
 }
 
+void BusClient::Interrupt()
+{
+	int fd = -1;
+	{
+		std::lock_guard<std::mutex> l(fMu);
+		if (fFd < 0) return;
+		fClosed = true;
+		fd = fFd;
+	}
+	shutdown(fd, SHUT_RDWR);
+	fCv.notify_all();
+}
+
 void BusClient::ReadLoop()
 {
 	std::string buf; char tmp[65536];

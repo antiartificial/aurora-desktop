@@ -831,7 +831,7 @@ static void set_dec_mode(VTermState *state, int num, int val)
     break;
 
   case 2004:
-    state->mode.bracketpaste = val;
+    settermprop_bool(state, VTERM_PROP_BRACKETPASTE, val);
     break;
 
   default:
@@ -2124,6 +2124,7 @@ void vterm_state_reset(VTermState *state, int hard)
   // Initialise the props
   settermprop_bool(state, VTERM_PROP_CURSORVISIBLE, 1);
   settermprop_bool(state, VTERM_PROP_CURSORBLINK,   1);
+  settermprop_bool(state, VTERM_PROP_BRACKETPASTE,  0);
   settermprop_int (state, VTERM_PROP_CURSORSHAPE,   VTERM_PROP_CURSORSHAPE_BLOCK);
 
   if(hard) {
@@ -2227,6 +2228,9 @@ int vterm_state_set_termprop(VTermState *state, VTermProp prop, VTermValue *val)
     return 1;
   case VTERM_PROP_FOCUSREPORT:
     state->mode.report_focus = val->boolean;
+    return 1;
+  case VTERM_PROP_BRACKETPASTE:
+    state->mode.bracketpaste = val->boolean;
     return 1;
 
   case VTERM_N_PROPS:

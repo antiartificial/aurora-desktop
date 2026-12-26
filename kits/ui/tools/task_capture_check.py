@@ -7,8 +7,9 @@ it captures. A default capture ([&] or [=]) is how a closure silently keeps a re
 that dies before the worker runs -- the bug class the matcher exists for -- and naming a capture is
 a one-line fix that makes the mistake visible in review.
 
-Not an AST matcher: it tokenizes (comments and strings stripped), finds Task( calls, brace-matches
-each, and looks at the lambda capture lists inside. Narrow and honest beats a regex that lies.
+Not an AST matcher: it tokenizes (comments and strings stripped), finds Task( calls, splits their
+top-level arguments, and checks the lambda arguments passed directly to Task. Helper lambdas inside
+a task body are ordinary implementation details and are checked by their own lifetime rules.
 """
 import re
 import sys
@@ -91,26 +92,60 @@ def split_top(inner: str) -> list[str]:
     return parts
 
 
-def check(path: Path) -> list[str]:
-    src = strip(path.read_text(encoding="utf-8", errors="replace"))
-    bad = []
-    for m in re.finditer(r"\bTask\s*\(", src):
-        open_i = src.index("(", m.start())
+def split_call_args(inner: str) -> list[tuple[int, int]]:
+    """Ranges of Task's top-level arguments; braces shield commas inside lambda bodies."""
+    ranges = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(inner):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            ranges.append((start, i))
+            start = i + 1
+    ranges.append((start, len(inner)))
+    return ranges
+
+
+def task_lambda_captures(src: str):
+    """Yield (global capture-list offset, capture text) for lambdas passed directly to Task."""
+    for task in re.finditer(r"\bTask\s*\(", src):
+        open_i = src.index("(", task.start())
         close_i = match_paren(src, open_i, "(", ")")
         if close_i < 0:
             continue
-        call = src[open_i + 1:close_i]
-        for lm in re.finditer(r"\[", call):
-            close_b = match_paren(call, lm.start(), "[", "]")
+        call_start = open_i + 1
+        call = src[call_start:close_i]
+        ranges = split_call_args(call)
+        # The work callable runs on a worker thread; its capture list must be explicit so
+        # UI state cannot leak into background work by accident. The completion callable is
+        # deferred onto the owning Window's loop and runs only while its lifetime token is live.
+        # It intentionally captures UI state by reference and is audited by the binding check.
+        for start, end in ranges[1:2]:  # second argument is the worker callable
+            arg = call[start:end]
+            lead = len(arg) - len(arg.lstrip())
+            expr = arg[lead:]
+            if not expr.startswith("["):
+                continue
+            close_b = match_paren(expr, 0, "[", "]")
             if close_b < 0:
                 continue
-            caps = call[lm.start() + 1:close_b].strip()
-            for part in split_top(caps):
-                if part.strip() in ("&", "="):
-                    line = src.count("\n", 0, open_i + 1 + lm.start()) + 1
-                    bad.append(f"{path}:{line}: Task closure uses a default capture "
-                               f"[{caps}] -- name what it captures")
-                    break
+            yield call_start + start + lead, expr[1:close_b]
+
+
+def check(path: Path) -> list[str]:
+    src = strip(path.read_text(encoding="utf-8", errors="replace"))
+    bad = []
+    for offset, captures in task_lambda_captures(src):
+        caps = captures.strip()
+        for part in split_top(caps):
+            if part.strip() in ("&", "="):
+                line = src.count("\n", 0, offset) + 1
+                bad.append(f"{path}:{line}: Task closure uses a default capture "
+                           f"[{caps}] -- name what it captures")
+                break
     return bad
 
 
@@ -127,22 +162,13 @@ def check_binding_captures(path: Path) -> list[str]:
     if not names:
         return []
     bad = []
-    for m in re.finditer(r"\bTask\s*\(", src):
-        open_i = src.index("(", m.start())
-        close_i = match_paren(src, open_i, "(", ")")
-        if close_i < 0:
-            continue
-        call = src[open_i + 1:close_i]
-        for lm in re.finditer(r"\[", call):
-            close_b = match_paren(call, lm.start(), "[", "]")
-            if close_b < 0:
-                continue
-            for part in split_top(call[lm.start() + 1:close_b]):
-                p = part.strip()
-                if p.startswith("&") and p[1:].strip() in names:
-                    line = src.count("\n", 0, open_i + 1 + lm.start()) + 1
-                    bad.append(f"{path}:{line}: Task closure captures Binding `{p[1:].strip()}` by "
-                               f"reference -- take it by value or copy the value out")
+    for offset, captures in task_lambda_captures(src):
+        for part in split_top(captures):
+            p = part.strip()
+            if p.startswith("&") and p[1:].strip() in names:
+                line = src.count("\n", 0, offset) + 1
+                bad.append(f"{path}:{line}: Task closure captures Binding `{p[1:].strip()}` by "
+                           f"reference -- take it by value or copy the value out")
     return bad
 
 

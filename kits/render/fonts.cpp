@@ -34,6 +34,7 @@ const uint16_t kItalic = 0x01, kBold = 0x20, kRegular = 0x40;
 struct FaceEntry {
 	std::string path, family, style;
 	uint16_t haikuFace;
+	bool fixedWidth;
 	FT_Face ft;		// opened lazily
 	hb_font_t* hb;
 	int upem;
@@ -50,14 +51,20 @@ public:
 	{
 		FT_Init_FreeType(&fLib);
 		const char* dirs = getenv("AURORA_FONT_DIR");
-		std::string d = dirs && *dirs ? dirs : "/usr/share/fonts/truetype";
+		// Follow the standard system and administrator font roots. In particular, locally
+		// installed families such as Hack Nerd Font commonly live under /usr/local/share/fonts,
+		// outside the old distro-specific truetype directory.
+		std::string d = dirs && *dirs ? dirs : "/usr/share/fonts:/usr/local/share/fonts";
 		size_t pos = 0;
 		while (pos <= d.size()) {
 			size_t e = d.find(':', pos);
 			if (e == std::string::npos) e = d.size();
-			if (e > pos) Scan(d.substr(pos, e - pos), 1);
+			if (e > pos) Scan(d.substr(pos, e - pos), 2);
 			pos = e + 1;
 		}
+			// The Linux adapter exposes only conventional user font directories here, read-only,
+			// without mounting the rest of the user's data directory into an app sandbox.
+			Scan("/run/aurora/fonts", 3);
 		ResolveSystem();
 	}
 
@@ -287,6 +294,7 @@ private:
 		if (!f->family_name || !FT_IS_SCALABLE(f)) { FT_Done_Face(f); return; }
 		FaceEntry e;
 		e.path = path; e.family = f->family_name; e.style = f->style_name ? f->style_name : "Regular";
+		e.fixedWidth = FT_IS_FIXED_WIDTH(f) != 0;
 		e.haikuFace = 0;
 		if (f->style_flags & FT_STYLE_FLAG_ITALIC) e.haikuFace |= kItalic;
 		if (f->style_flags & FT_STYLE_FLAG_BOLD) e.haikuFace |= kBold;
@@ -314,21 +322,74 @@ private:
 
 	void ResolveSystem()
 	{
-		static const char* plain[] = { "/usr/share/fonts/truetype/NotoSans-Regular.ttf",
-			"/usr/share/fonts/truetype/DejaVuSans.ttf", "/usr/share/fonts/truetype/LiberationSans-Regular.ttf", 0 };
-		static const char* bold[] = { "/usr/share/fonts/truetype/NotoSans-Bold.ttf",
-			"/usr/share/fonts/truetype/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/LiberationSans-Bold.ttf", 0 };
-		static const char* fixed[] = { "/usr/share/fonts/truetype/DejaVuSansMono.ttf",
-			"/usr/share/fonts/truetype/LiberationMono-Regular.ttf", 0 };
-		Pick("AURORA_FONT_PLAIN", plain, &fPlain, FontKey{0, 0});
-		Pick("AURORA_FONT_BOLD", bold, &fBold, fPlain);
-		Pick("AURORA_FONT_FIXED", fixed, &fFixed, fPlain);
+		// Resolve by the family/style metadata collected from the font files, not
+		// Debian-specific paths. Fonts can live in distro-specific system roots or
+		// in the read-only per-user mount exposed to a sandbox.
+		static const char* plainFamilies[] = { "Noto Sans", "DejaVu Sans", "Liberation Sans",
+			"Cantarell", "Inter", "Arial", 0 };
+		static const char* plainStyles[] = { "Regular", "Book", "Normal", "Roman", 0 };
+		static const char* fixedFamilies[] = { "Hack Nerd Font Mono", "Hack", "DejaVu Sans Mono",
+			"Liberation Mono", "Noto Sans Mono", "JetBrains Mono", "Fira Code",
+			"Source Code Pro", "Cascadia Mono", "Ubuntu Mono", 0 };
+		static const char* regularStyles[] = { "Regular", "Book", "Normal", "Roman", 0 };
+		static const char* boldStyles[] = { "Bold", "Demi Bold", "Semibold", 0 };
+
+		fPlain = FontKey{0, 0};
+		if (!FindFile(getenv("AURORA_FONT_PLAIN"), &fPlain) &&
+			!FindFamilyStyle(plainFamilies, plainStyles, false, &fPlain) && !fFaces.empty())
+			fPlain = FontKey{0, 0};
+
+		fBold = fPlain;
+		if (!FindFile(getenv("AURORA_FONT_BOLD"), &fBold) &&
+			!FindFamilyStyle(plainFamilies, boldStyles, false, &fBold))
+			FindStyleInFamily(fPlain.family, true, &fBold);
+
+		fFixed = fPlain;
+		if (!FindFile(getenv("AURORA_FONT_FIXED"), &fFixed) &&
+			!FindFamilyStyle(fixedFamilies, regularStyles, true, &fFixed))
+			FindAnyFixed(&fFixed);
 	}
-	void Pick(const char* env, const char** prefs, FontKey* out, FontKey fallback)
+	bool FindFamilyStyle(const char* const* families, const char* const* styles,
+		bool fixedOnly, FontKey* out)
 	{
-		*out = fallback;
-		if (FindFile(getenv(env), out)) return;
-		for (int i = 0; prefs[i]; i++) if (FindFile(prefs[i], out)) return;
+		for (int i = 0; families[i]; i++) {
+			for (size_t f = 0; f < fFamilies.size(); f++) {
+				if (strcasecmp(fFamilies[f].name.c_str(), families[i]) != 0) continue;
+				for (int j = 0; styles[j]; j++) {
+					for (size_t s = 0; s < fFamilies[f].faces.size(); s++) {
+						FaceEntry& face = fFaces[fFamilies[f].faces[s]];
+						if (strcasecmp(face.style.c_str(), styles[j]) == 0 &&
+							(!fixedOnly || face.fixedWidth)) {
+							*out = FontKey{(uint16_t)f, (uint16_t)s};
+							return true;
+						}
+					}
+				}
+			}
+		}
+		return false;
+	}
+	void FindStyleInFamily(uint16_t family, bool bold, FontKey* out)
+	{
+		if (family >= fFamilies.size()) return;
+		for (size_t s = 0; s < fFamilies[family].faces.size(); s++) {
+			FaceEntry& face = fFaces[fFamilies[family].faces[s]];
+			if (((face.haikuFace & kBold) != 0) == bold && !(face.haikuFace & kItalic)) {
+				*out = FontKey{family, (uint16_t)s};
+				return;
+			}
+		}
+	}
+	void FindAnyFixed(FontKey* out)
+	{
+		for (size_t f = 0; f < fFamilies.size(); f++)
+			for (size_t s = 0; s < fFamilies[f].faces.size(); s++) {
+				FaceEntry& face = fFaces[fFamilies[f].faces[s]];
+				if (face.fixedWidth && !(face.haikuFace & kItalic)) {
+					*out = FontKey{(uint16_t)f, (uint16_t)s};
+					return;
+				}
+			}
 	}
 
 	FT_Library fLib;

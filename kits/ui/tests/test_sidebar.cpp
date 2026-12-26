@@ -7,7 +7,9 @@
 #include "components/sidebar.h"
 
 #include <cstdio>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace aurora::ui;
@@ -33,6 +35,53 @@ static bool pixel_is(const au_surface* s, int x, int y, au_color c) {
     if (!p || x < 0 || y < 0 || x >= w || y >= au_surface_px_h(s)) return false;
     const uint32_t v = p[y * w + x];
     return ((v >> 16) & 0xFF) == c.r && ((v >> 8) & 0xFF) == c.g && (v & 0xFF) == c.b;
+}
+
+class BranchTree final : public TreeSource {
+public:
+    bool Children(const std::string& id, std::vector<TreeItem>* out) override {
+        auto add = [out](const char* name, bool expandable) {
+            TreeItem item;
+            item.id = name;
+            item.label = name;
+            item.expandable = expandable;
+            item.flat = !expandable;
+            out->push_back(std::move(item));
+        };
+        if (id.empty()) add("branch", true);
+        else if (id == "branch") add("branch/file", false);
+        return true;
+    }
+    std::string Parent(const std::string& id) const override {
+        return id == "branch/file" ? "branch" : std::string();
+    }
+};
+
+static std::vector<uint32_t> tree_frame(MotionMode mode) {
+    Env env;
+    env.motion.enabled = mode != MotionMode::Off;
+    env.motion.reduced = mode == MotionMode::Reduced;
+    BranchTree source;
+    State<std::string> selected("");
+    Desc tree = TreeView(&source, selected);
+    tree->Measure(env, Constraints{200, 140});
+    tree->Place(Rect{0, 0, 200, 140});
+    RevealInTree(tree, "branch/file");
+
+    au_surface* surface = au_surface_new(200, 140, 1.0);
+    if (!surface) return {};
+    auto draw = [&] {
+        au_clear(surface, env.content);
+        tree->Draw(surface, env);
+        const uint32_t* pixels = au_surface_pixels(surface);
+        return pixels ? std::vector<uint32_t>(pixels, pixels + 200 * 140)
+                      : std::vector<uint32_t>();
+    };
+    const auto first = draw();
+    std::this_thread::sleep_for(std::chrono::milliseconds(220));
+    const auto settled = draw();
+    au_surface_free(surface);
+    return mode == MotionMode::Full ? first : settled;
 }
 
 int main() {
@@ -134,6 +183,14 @@ int main() {
         check(pixel_is(s, 100, 610, sentinel), "the pane paints nothing below its frame");
         au_surface_free(s);
     }
+
+    const auto full_first = tree_frame(MotionMode::Full);
+    const auto reduced_settled = tree_frame(MotionMode::Reduced);
+    const auto off_settled = tree_frame(MotionMode::Off);
+    check(!full_first.empty() && full_first != reduced_settled,
+          "Full mode staggers newly revealed tree rows");
+    check(reduced_settled == off_settled,
+          "Reduced and Off modes draw the tree in its settled geometry");
 
     if (fails) std::printf("sidebar: %d of %d FAILED\n", fails, checks);
     else std::printf("sidebar: ok (%d checks)\n", checks);

@@ -67,6 +67,14 @@ void Canvas::Clear(Color c)
 	std::fill(fPx.begin(), fPx.end(), v);
 }
 
+void Canvas::ClearRect(FRect r, Color c)
+{
+	DRect d = Intersect(ToDevice(r), fClip);
+	uint32_t v = ((uint32_t)c.a << 24) | (c.r << 16) | (c.g << 8) | c.b;
+	for (int y = d.y0; y < d.y1; y++)
+		for (int x = d.x0; x < d.x1; x++) fPx[(size_t)y * fW + x] = v;
+}
+
 DRect Canvas::Intersect(DRect a, DRect b)
 {
 	DRect r{std::max(a.x0, b.x0), std::max(a.y0, b.y0), std::min(a.x1, b.x1), std::min(a.y1, b.y1)};
@@ -87,6 +95,20 @@ void Canvas::Blend(int x, int y, Color c, int cov)
 	if (x < fClip.x0 || y < fClip.y0 || x >= fClip.x1 || y >= fClip.y1 || cov <= 0) return;
 	int a = (cov * c.a + 127) / 255;
 	uint32_t& d = fPx[(size_t)y * fW + x];
+	if (fAlphaMode) {
+		const int da = (d >> 24) & 255;
+		const int inv = 255 - a;
+		const int oa = a + (da * inv + 127) / 255;
+		const int sr = (c.r * a + 127) / 255;
+		const int sg = (c.g * a + 127) / 255;
+		const int sb = (c.b * a + 127) / 255;
+		const int dr = (d >> 16) & 255, dg = (d >> 8) & 255, db = d & 255;
+		const int r = sr + (dr * inv + 127) / 255;
+		const int g = sg + (dg * inv + 127) / 255;
+		const int b = sb + (db * inv + 127) / 255;
+		d = (oa << 24) | (r << 16) | (g << 8) | b;
+		return;
+	}
 	if (a >= 255) { d = 0xFF000000u | (c.r << 16) | (c.g << 8) | c.b; return; }
 	int dr = (d >> 16) & 255, dg = (d >> 8) & 255, db = d & 255;
 	dr += ((c.r - dr) * a + 127) / 255;

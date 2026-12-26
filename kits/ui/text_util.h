@@ -12,10 +12,56 @@
 #include "au_draw.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace aurora {
 namespace ui {
+
+// Make filename control characters visible without changing the value used by filesystem
+// operations. In particular, bidi overrides and isolates must not be allowed to make a file's
+// displayed extension disagree with its actual name. Invalid UTF-8 bytes pass through unchanged.
+inline std::string visible_text_controls(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char lead = static_cast<unsigned char>(s[i]);
+        uint32_t cp = 0;
+        size_t n = 0;
+        if (lead < 0x80) { cp = lead; n = 1; }
+        else if ((lead & 0xE0) == 0xC0) { cp = lead & 0x1F; n = 2; }
+        else if ((lead & 0xF0) == 0xE0) { cp = lead & 0x0F; n = 3; }
+        else if ((lead & 0xF8) == 0xF0) { cp = lead & 0x07; n = 4; }
+        else { out.push_back(s[i++]); continue; }
+        if (i + n > s.size()) { out.push_back(s[i++]); continue; }
+        bool valid = true;
+        for (size_t j = 1; j < n; ++j) {
+            const unsigned char b = static_cast<unsigned char>(s[i + j]);
+            if ((b & 0xC0) != 0x80) { valid = false; break; }
+            cp = (cp << 6) | (b & 0x3F);
+        }
+        const uint32_t minimum = n == 1 ? 0 : n == 2 ? 0x80 : n == 3 ? 0x800 : 0x10000;
+        if (!valid || cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            out.push_back(s[i++]);
+            continue;
+        }
+        const bool bidi = cp == 0x061C || (cp >= 0x200E && cp <= 0x200F) ||
+                          (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069);
+        const bool control = cp < 0x20 || (cp >= 0x7F && cp <= 0x9F);
+        if (bidi || control) {
+            out += "<U+";
+            unsigned digits = cp > 0xFFFF ? 6 : 4;
+            for (unsigned shift = digits * 4; shift > 0; shift -= 4)
+                out.push_back(hex[(cp >> (shift - 4)) & 0xF]);
+            out.push_back('>');
+        } else {
+            out.append(s, i, n);
+        }
+        i += n;
+    }
+    return out;
+}
 
 // A UTF-8 code point boundary at or before `i`, so a cut never lands inside a character. `i` may
 // be `s.size()` -- the end is a boundary and is returned unchanged.

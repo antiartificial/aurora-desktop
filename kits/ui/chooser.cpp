@@ -94,7 +94,11 @@ int main(int argc, char** argv) {
     show_hidden.bind(&w);
     selected.bind(&w);
 
-    PlacesTree places(home);
+    const char* data_home_env = getenv("XDG_DATA_HOME");
+    const std::string data_home = data_home_env && data_home_env[0] == '/'
+        ? normalise_path(data_home_env)
+        : home + "/.local/share";
+    PlacesTree places(home, data_home + "/Trash/files");
     Desc tree;
     bool revealing = false;
     std::optional<std::string> granted;

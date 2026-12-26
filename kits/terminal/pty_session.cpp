@@ -9,6 +9,9 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <cstring>
+
+extern char** environ;
 
 namespace aurora::terminal {
 namespace {
@@ -20,7 +23,10 @@ void stop_child(pid_t child) {
         result = waitpid(child, &status, WNOHANG);
     } while (result < 0 && errno == EINTR);
     if (result != 0) return;
-    kill(child, SIGKILL);
+    // forkpty makes the child a session and process-group leader. Stop the whole PTY
+    // foreground group so closing the terminal also closes a shell's running editor,
+    // pager, or other foreground command instead of leaving it orphaned on a dead PTY.
+    if (kill(-child, SIGKILL) != 0) (void)kill(child, SIGKILL);
     do {
         result = waitpid(child, &status, 0);
     } while (result < 0 && errno == EINTR);
@@ -46,10 +52,28 @@ PtySession::PtySession(const std::vector<std::string>& argv, unsigned short rows
     for (const std::string& arg : argv) args.push_back(const_cast<char*>(arg.c_str()));
     args.push_back(nullptr);
 
+    // The domain runner sets TERM=dumb so command output never assumes a
+    // particular display. The PTY is an actual xterm-compatible emulator, so
+    // pass the child a terminal description matching its parser and renderer.
+    // Build this before fork: only async-signal-safe calls are used in the child
+    // before execve.
+    std::vector<std::string> environment;
+    for (char** item = environ; item && *item; ++item) {
+        if (std::strncmp(*item, "TERM=", 5) == 0 ||
+            std::strncmp(*item, "COLORTERM=", 10) == 0) continue;
+        environment.emplace_back(*item);
+    }
+    environment.emplace_back("TERM=xterm-256color");
+    environment.emplace_back("COLORTERM=truecolor");
+    std::vector<char*> envp;
+    envp.reserve(environment.size() + 1);
+    for (std::string& item : environment) envp.push_back(item.data());
+    envp.push_back(nullptr);
+
     child_ = forkpty(&fd_, nullptr, nullptr, &size);
     if (child_ < 0) throw std::system_error(errno, std::generic_category(), "forkpty");
     if (child_ == 0) {
-        execv(args[0], args.data());
+        execve(args[0], args.data(), envp.data());
         const int error = errno;
         constexpr char message[] = "aurora-terminal: could not execute child\n";
         const ssize_t written = write(STDERR_FILENO, message, sizeof(message) - 1);

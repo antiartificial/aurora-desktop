@@ -99,10 +99,10 @@ static bool run_atlas(const std::string& bin, const std::string& dir, const std:
         setenv("ATLAS_DIR", dir.c_str(), 1);
         setenv("ATLAS_FRAMES", "1", 1);
         setenv("ATLAS_SIZE", "480x320", 1);
-        // ATLAS_LOCAL_CHROME is the app's own opt-out: it publishes the same surface with
-        // shell_chrome false and draws its toolbar again.
-        if (local_chrome) setenv("ATLAS_LOCAL_CHROME", "1", 1);
-        else unsetenv("ATLAS_LOCAL_CHROME");
+        // Shell chrome is opt-in: by default Atlas keeps its own toolbar. The comparison run
+        // publishes shell_chrome and lets the compositor draw the header instead.
+        if (local_chrome) setenv("ATLAS_SHELL_CHROME", "1", 1);
+        else unsetenv("ATLAS_SHELL_CHROME");
         // Deterministic failure of the window path: this test is about the document, not a frame.
         unsetenv("WAYLAND_DISPLAY");
         unsetenv("DISPLAY");
@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
     if (src.empty()) return 1;
 
     const std::vector<std::string> names = action_names(src);
-    CHECK(names.size() == 5, "atlas declares five action nodes, found %zu", names.size());
+    CHECK(names.size() == 6, "atlas declares six action nodes, found %zu", names.size());
 
     // The declaration, plus a node named without act: -- the exclusion is part of the rule, not an
     // accident of the scan, so the tree under test contains one.
@@ -176,6 +176,7 @@ int main(int argc, char** argv) {
         {"rename", "Rename", "write"},
         {"new-folder", "New folder", "write"},
         {"move-to-trash", "Move to trash", "write"},
+        {"preview-frame", "Preview video frame", "read"},
     };
     for (const Want& w : want) {
         Action a;
@@ -193,28 +194,26 @@ int main(int argc, char** argv) {
     Action f;
     CHECK(!find_action(d, "files", &f), "a node named without act: is not an action");
 
-    // Canonical bytes: sorted by id, one effect each, no grants key (empty is omitted), and
-    // shell_chrome because Atlas opts in -- the shell draws the band and Atlas drops its toolbar.
-    // This is the document the shell and the controller compare against, so it is asserted exactly.
+    // Canonical bytes for the opt-in shell header: sorted by id, one effect each, no grants key
+    // (empty is omitted). This is the document the shell and controller compare against.
     const std::string expected =
         R"({"app":"org.example.atlas","title":"Atlas","actions":[)"
         R"({"id":"copy-path","label":"Copy path","effect":"read"},)"
         R"({"id":"move-to-trash","label":"Move to trash","effect":"write"},)"
         R"({"id":"new-folder","label":"New folder","effect":"write"},)"
         R"({"id":"open","label":"Open","effect":"read"},)"
+        R"({"id":"preview-frame","label":"Preview video frame","effect":"read"},)"
         R"({"id":"rename","label":"Rename","effect":"write"}],)"
         R"("shell_chrome":true})";
     std::string bytes;
-    // Atlas publishes through the opt-in path, so the descriptor under test is encoded the way the
-    // app encodes it: the flag is the app's claim and the caller states it.
+    // The opted-in descriptor is checked directly; the app states the flag rather than inferring it.
     SurfaceOpts atlas_chrome;
     atlas_chrome.shell_chrome = true;
     CHECK(SurfaceJson(d, atlas_chrome, &bytes, &why), "the descriptor encodes: %s", why.c_str());
     CHECK(bytes == expected, "the canonical bytes are the contract's shape");
     if (bytes != expected) printf("      got: %s\n     want: %s\n", bytes.c_str(), expected.c_str());
 
-    // The flag is the app's claim and the default is false, so a caller that says nothing gets the
-    // old bytes. Asserted on the struct overload, which is the one that carries an option.
+    // By default Atlas draws its own toolbar, so the flag is absent.
     SurfaceOpts no_chrome;
     std::string plain;
     CHECK(SurfaceJson(d, no_chrome, &plain, &why), "the descriptor encodes without the flag");
@@ -227,6 +226,7 @@ int main(int argc, char** argv) {
         R"({"id":"move-to-trash","label":"Move to trash","effect":"write"},)"
         R"({"id":"new-folder","label":"New folder","effect":"write"},)"
         R"({"id":"open","label":"Open","effect":"read"},)"
+        R"({"id":"preview-frame","label":"Preview video frame","effect":"read"},)"
         R"({"id":"rename","label":"Rename","effect":"write"}]})";
     CHECK(plain == expected_plain,
           "the unflagged bytes are the same document minus the one key");
@@ -259,16 +259,15 @@ int main(int argc, char** argv) {
             CHECK(ran_a, "%s published AURORA_SURFACE_PATH", bin.c_str());
             if (ran_a) {
                 const std::string got = read_file(out_a);
-                CHECK(got == expected, "the published bytes are exactly the canonical descriptor");
+                CHECK(got == plain, "the default publication keeps Atlas's own toolbar");
                 if (got != expected) printf("      got: %s\n", got.c_str());
             }
-            // The opt-out publishes the same surface with the flag off, and the document is the
-            // old one: the flag is a claim the app states, not something the encoder infers.
+            // The opt-in publishes the same surface with shell_chrome enabled.
             if (ran_c) {
                 const std::string got = read_file(out_c);
-                CHECK(got.find("shell_chrome") == std::string::npos,
-                      "ATLAS_LOCAL_CHROME publishes no shell_chrome, so Atlas keeps its toolbar");
-                CHECK(got == plain, "the opt-out bytes are the same document minus the one key");
+                CHECK(got.find("\"shell_chrome\":true") != std::string::npos,
+                      "ATLAS_SHELL_CHROME publishes the opt-in flag");
+                CHECK(got == expected, "the opted-in bytes match the canonical shell-header document");
             }
             // The same descriptor in a different directory: nothing in the document depends on
             // where Atlas is looking, which is why navigation does not republish it.
@@ -276,8 +275,8 @@ int main(int argc, char** argv) {
                 CHECK(read_file(out_a) == read_file(out_b),
                       "the descriptor is identical from two different directories");
                 struct stat st;
-                CHECK(stat(out_a.c_str(), &st) == 0 && st.st_size == (off_t)expected.size(),
-                      "the descriptor file is exactly %zu bytes", expected.size());
+                CHECK(stat(out_a.c_str(), &st) == 0 && st.st_size == (off_t)plain.size(),
+                      "the default descriptor file is exactly %zu bytes", plain.size());
             }
             unlink(out_a.c_str());
             unlink(out_b.c_str());

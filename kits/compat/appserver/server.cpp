@@ -7,6 +7,7 @@
  * ServerWindow (view tree, drawing, update protocol). One global recursive mutex guards all shared state.
  */
 #include "server.h"
+#include "../clipboard_backend.h"
 #include "canvas.h"
 #include "present.h"
 #include "text_backend.h"
@@ -67,6 +68,11 @@ std::vector<struct SWindow*> gWindows;	// creation order, never shrinks (index =
 BPoint gPtr(0, 0);	// last pointer position in screen coordinates, from whichever of our surfaces got the event (menus poll it)
 int gPtrButtons = 0;
 const int32 kInternalEvent = 0x61755f01;	// our own opcode, never on the wire from a client
+
+int ClipboardHasText() { return au_clipboard_has_text(gWl); }
+int ClipboardGetText(char* buffer, int capacity) { return au_clipboard_get_text(gWl, buffer, capacity); }
+int ClipboardSetText(const char* utf8) { return au_clipboard_set_text(gWl, utf8); }
+void ClipboardSelectionChanged(void*) { aurora::clipboard_notify_system_changed(); }
 
 Color ToColor(rgb_color c) { return Color{c.red, c.green, c.blue, c.alpha}; }
 
@@ -180,12 +186,22 @@ bool IsMenu(const SWindow* w) { return w->feel == 1025; }
 // B_MODAL_APP_WINDOW_FEEL (1), B_MODAL_SUBSET_WINDOW_FEEL (2), B_MODAL_ALL_WINDOW_FEEL (3): headers/os/interface/Window.h.
 bool IsModal(const SWindow* w) { return w->feel >= 1 && w->feel <= 3; }
 
+SWindow* ApplicationParent(SWindow* child)
+{
+	SWindow* best = NULL;
+	for (SWindow* o : gWindows)
+		if (o != child && o->app == child->app && !IsMenu(o) && !IsModal(o) && o->visible && o->wl && (!best || o->active)) best = o;
+	return best;
+}
+
+// A submenu is a child popup in the Wayland grab chain. Prefer the active menu surface so nested
+// BMenus remain attached to their parent; the top-level app window is the parent only for a root menu.
 SWindow* PopupParent(SWindow* menu)
 {
 	SWindow* best = NULL;
 	for (SWindow* o : gWindows)
-		if (o != menu && o->app == menu->app && !IsMenu(o) && !IsModal(o) && o->visible && o->wl && (!best || o->active)) best = o;
-	return best;
+		if (o != menu && o->app == menu->app && IsMenu(o) && o->visible && o->wl && o->active) best = o;
+	return best ? best : ApplicationParent(menu);
 }
 
 // ------------------------------------------------------------------------------------------------ view math
@@ -681,7 +697,10 @@ void PresentWindow(SWindow* w)
 		if (w->wl && (x != w->popX || y != w->popY || lw != w->popW || lh != w->popH)) { au_wl_win_destroy(w->wl); w->wl = NULL; }	// moved or resized: a popup's geometry is fixed at creation
 		if (!w->wl) {
 			if (SWindow* parent = PopupParent(w)) {
-				w->wl = au_wl_popup_create(gWl, parent->wl, x - (int)lroundf(parent->frame.left), y - (int)lroundf(parent->frame.top), lw, lh, WlEvent, w);
+					if (gTrace) fprintf(stderr, "appserver[%s]: popup parent=%s menu=%d active=%d\n",
+						w->title.c_str(), parent->title.c_str(), IsMenu(parent), parent->active);
+					w->wl = au_wl_popup_create_grabbed(gWl, parent->wl, x - (int)lroundf(parent->frame.left), y - (int)lroundf(parent->frame.top), lw, lh, WlEvent, w);
+					if (w->wl) au_wl_win_set_key_fn(w->wl, WlKey);
 				w->popX = x; w->popY = y; w->popW = lw; w->popH = lh;
 			}
 		}
@@ -742,7 +761,7 @@ void Show(SWindow* w, bool show)
 			if (w->wl) au_wl_win_set_key_fn(w->wl, WlKey);
 			// A modal window (a BAlert is B_MODAL_APP_WINDOW_FEEL) is a dialog of the application's main window: say so,
 			// and the compositor centres it on that window instead of cascading it like a new document.
-			if (w->wl && IsModal(w)) if (SWindow* p = PopupParent(w)) au_wl_win_set_parent(w->wl, p->wl);
+			if (w->wl && IsModal(w)) if (SWindow* p = ApplicationParent(w)) au_wl_win_set_parent(w->wl, p->wl);
 		}
 		// No compositor means no keyboard focus, so no B_WINDOW_ACTIVATED. AURORA_APPSERVER_ACTIVE=1 sends it, so a
 		// reference render of a focused window (blue focus ring, caret, selection) can be made without a seat.
@@ -1740,6 +1759,8 @@ void WlEvent(void* user, int kind, int a, int b)
 
 void WlKey(void* user, const au_key* k)
 {
+	if (gTrace && user && k) fprintf(stderr, "appserver[%s]: key evdev=%u pressed=%d repeat=%d\n",
+		((SWindow*)user)->title.c_str(), k->evdev, k->pressed, k->repeat);
 	PostKey((SWindow*)user, *k);
 }
 
@@ -1848,6 +1869,7 @@ void StartServer()
 	if (wantWl) {
 		gWl = au_wl_connect();
 		if (gWl) {
+			au_wl_set_clipboard_changed_callback(gWl, ClipboardSelectionChanged, NULL);
 			if (!getenv("AURORA_UI_SCALE")) scale = au_wl_output_scale(gWl);
 			// The compositor takes integer buffer scales only: a fractional request renders at the next integer.
 			if (scale != floor(scale)) {
@@ -1857,6 +1879,7 @@ void StartServer()
 		} else
 			fprintf(stderr, "appserver: no Wayland compositor reachable; frames stay in memory\n");
 	}
+	clipboard_install_backend(ClipboardHasText, ClipboardGetText, ClipboardSetText);
 	gScale = scale;
 	gMainPort = create_port(100, "a<app_server");
 	std::thread(MainThread, gMainPort).detach();
