@@ -373,8 +373,8 @@ fn settings_clicks_write_the_theme_file_and_hot_reload_applies_them() {
         println!("SETTINGS scale {s} -> 2: panel {:?} -> {:?}; file has {:?}", l.panel, l2.panel, file().lines().find(|x| x.starts_with("scale")));
         assert_eq!(l2.scale, 2.0);
         assert!(((l2.panel[2] as f64) / (l.panel[2] as f64) - 2.0 / sc).abs() < 0.02, "the panel is the same logical size at the new scale");
-        // Dock & Text page: Dock edge Left. Click the tab, then the segment.
-        click_text(&c, &l2, "Dock_&_Text");
+        // Dock page: Dock edge Left. Click the tab, then the segment.
+        click_text(&c, &l2, "Dock");
         let l3 = wait_relayout(&c, "settings", l2.n);
         click_text(&c, &l3, "Left");
         wait_for("edge = left in the file", || file().contains("edge = \"left\""));
@@ -395,7 +395,6 @@ fn keyboard_drives_the_settings_panel() {
     c.inject("pointer 900 120");
     c.inject("rclick");
     wait_relayout(&c, "menu", 0);
-    let m = parse(&c.log(), "menu").unwrap();
     // System section: Atlas, [New Terminal], Launcher, then Settings — the selectable rows before it.
     let terminal_enabled = !c.log().contains("no_terminal_found");
     let downs = if terminal_enabled { 4 } else { 3 };

@@ -15,6 +15,8 @@
 //! The JSON field ORDER matters, because the MAC covers the serialised bytes and Go's
 //! encoding/json emits struct fields in declaration order. `cross_language` below pins it.
 
+#![allow(dead_code)]
+
 use super::sign::hmac_sha256;
 
 /// What a ticket says. Field order is Go's `ticket.Claims` declaration order and must stay that

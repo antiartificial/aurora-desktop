@@ -392,6 +392,7 @@ pub fn layout_with_hover(
 
 /// Find the frontmost card under a physical output point. The flip layout's
 /// cards are yawed in perspective, so use their projected horizontal extent.
+#[allow(dead_code)]
 pub fn hit_test(
     l: Layout,
     angle_deg: f32,

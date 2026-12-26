@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use super::{
     Request,
-    draw::clean,
+    canvas::clean,
     verify::{self, Verdict, Verification},
 };
 

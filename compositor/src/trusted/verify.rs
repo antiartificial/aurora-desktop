@@ -23,7 +23,7 @@ use std::{
 
 use serde_json::Value;
 
-use super::draw::clean;
+use super::canvas::clean;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {

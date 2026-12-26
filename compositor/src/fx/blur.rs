@@ -33,8 +33,9 @@ use smithay::{
     utils::{Buffer as BufferCoords, Physical, Rectangle, Size, Transform},
 };
 
-use super::Res;
 use crate::stats::{Phase, Phases};
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// The two glass materials, which differ in where their chain starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -30,7 +30,7 @@ use smithay::reexports::calloop::{
     timer::{TimeoutAction, Timer},
 };
 
-use super::{Request, attest, draw::clean};
+use super::{Request, attest, canvas::clean};
 use crate::Aurora;
 
 /// The verb effect vocabulary, as the compositor reads it off this socket and
@@ -51,6 +51,7 @@ pub mod effect {
 
     /// Whether the controller holds this class for a person's approval.
     /// An unrecognised class is gated: an unknown effect is not a safe one.
+    #[allow(dead_code)]
     pub fn gated(effect: &str) -> bool {
         !matches!(effect, READ | WRITE)
     }

@@ -20,9 +20,14 @@ use crate::{
     trusted::draw::Canvas,
 };
 
-pub const WIDTH: f32 = 600.0;
+pub const WIDTH: f32 = 632.0;
+/// Maximum logical width of a single settings tab pill so an over-long title
+/// cannot crowd out the remaining tabs.
+pub const MAX_TAB_WIDTH: f32 = 132.0;
 const M: f32 = 22.0;
 const X0: f32 = 190.0;
+const TAB_PAD_X: f32 = 7.0;
+const TAB_GAP: f32 = 4.0;
 
 pub struct Ctx<'a> {
     pub theme: &'a Theme,
@@ -346,7 +351,7 @@ pub fn pages(c: &Ctx) -> Vec<Page> {
     });
     let font = cycle("Font", &fam, fcur);
     let fsize = row("Font size", Control::Stepper(stepper(t.font.size as f64, (10.0, 24.0, 1.0), |v| format!("{v:.0} px"), |v| vec![Edit::n("font", "size", v)])));
-    let dock = Page { title: "Dock & Text", rows: vec![edge_row, show, size, font, fsize] };
+    let dock = Page { title: "Dock", rows: vec![edge_row, show, size, font, fsize] };
     // Keyboard
     let i = &t.input;
     let layouts = ["", "us", "gb", "de", "fr", "es", "it", "se", "no", "dk", "fi", "pl", "ru", "br", "pt", "ch", "cz"];
@@ -396,7 +401,7 @@ pub fn pages(c: &Ctx) -> Vec<Page> {
         ],
     };
     let scrolling = Page {
-        title: "Scrolling",
+        title: "Scroll",
         rows: vec![noted(
             row(
                 "Wheel acceleration",
@@ -465,6 +470,27 @@ pub fn clip(t: &mut TextSystem, s: &str, spec: &FontSpec, max: f32, scale: f64) 
     format!("{out}...")
 }
 
+/// Compute adaptive logical tab widths from measured text widths.
+/// Each tab gets its text width plus horizontal padding, capped at
+/// `MAX_TAB_WIDTH`. If the sum still exceeds `avail`, widths shrink
+/// proportionally so every tab remains inside the panel and clickable.
+fn tab_widths(text_widths: &[f32], avail: f32) -> Vec<f32> {
+    if text_widths.is_empty() {
+        return Vec::new();
+    }
+    let natural: Vec<f32> = text_widths
+        .iter()
+        .map(|&tw| (tw.ceil() + 2.0 * TAB_PAD_X).min(MAX_TAB_WIDTH))
+        .collect();
+    let total: f32 = natural.iter().sum();
+    if total <= avail || total <= 0.0 {
+        natural
+    } else {
+        let ratio = (avail / total).max(0.0);
+        natural.into_iter().map(|w| w * ratio).collect()
+    }
+}
+
 pub fn build(pages: &[Page], page: usize, status: &str, font: f32, scale: f64, min_h: f32, t: &mut TextSystem) -> Built {
     let mut b = Built::default();
     let spec = FontSpec::new(font);
@@ -493,23 +519,33 @@ pub fn build(pages: &[Page], page: usize, status: &str, font: f32, scale: f64, m
     b.drag_h = ty;
     let mut x = M;
     let tab_spec = FontSpec::new(font * 0.9);
+    let tab_bold_spec = FontSpec::new(font * 0.9).bold();
     let tab_metrics = t.metrics(&tab_spec);
-    let tab_gap = 4.0;
     let tab_count = pages.len().max(1) as f32;
-    let tab_w = ((WIDTH - 2.0 * M - tab_gap * (tab_count - 1.0)) / tab_count).max(0.0);
-    for (i, p) in pages.iter().enumerate() {
-        // Equal-width targets keep every page reachable when their natural
-        // translated widths exceed the panel. Clip labels within each target.
-        let w = tab_w;
+    let avail = (WIDTH - 2.0 * M - TAB_GAP * (tab_count - 1.0)).max(0.0);
+    // Measure each tab against the wider of its regular and bold faces so
+    // switching pages never shifts adjacent tabs or clips the active label.
+    let measured: Vec<f32> = pages
+        .iter()
+        .map(|p| {
+            t.string_width(p.title, &tab_spec, scale)
+                .max(t.string_width(p.title, &tab_bold_spec, scale))
+        })
+        .collect();
+    let widths = tab_widths(&measured, avail);
+    for ((i, p), w) in pages.iter().enumerate().zip(widths) {
         let r = Rt { x, y: ty, w, h: ih };
         if i == page {
             b.prims.push(Prim::Pill { r, rad: 7.0, col: [255, 255, 255, 52] });
         }
+        let draw_spec = if i == page { &tab_bold_spec } else { &tab_spec };
+        let label = clip(t, p.title, draw_spec, (w - 2.0 * TAB_PAD_X).max(0.0), scale);
+        let lw = t.string_width(&label, draw_spec, scale);
         text(
             &mut b,
-            x + 8.0,
+            x + ((w - lw) / 2.0).max(TAB_PAD_X),
             line(&tab_metrics, ty, ih),
-            &clip(t, p.title, &tab_spec, (w - 16.0).max(0.0), scale),
+            &label,
             font * 0.9,
             i == page,
             if i == page { 255 } else { 170 },
@@ -520,7 +556,7 @@ pub fn build(pages: &[Page], page: usize, status: &str, font: f32, scale: f64, m
             kind: HotKind::Tab(i),
             row: None,
         });
-        x += w + tab_gap;
+        x += w + TAB_GAP;
     }
 
     // rows
@@ -832,8 +868,8 @@ mod tests {
         t.dock.item_height = 64.0;
         let f = vec![];
         let all = pages(&ctx(&t, &f));
-        let page = all.iter().find(|p| p.title == "Dock & Text").expect("Dock & Text page");
-        let Control::Stepper(p) = &page.rows[2].ctl else { panic!("Dock & Text row 2 is not a stepper") };
+        let page = all.iter().find(|p| p.title == "Dock").expect("Dock page");
+        let Control::Stepper(p) = &page.rows[2].ctl else { panic!("Dock row 2 is not a stepper") };
         assert!(p.inc.is_none() && p.dec.is_some());
         assert_eq!(p.label, "64 px");
     }
@@ -880,6 +916,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn adaptive_tabs_fit_all_default_pages_without_clipping_and_cap_long_titles() {
+        let (t, f) = (Theme::default(), vec!["Noto Sans".to_string()]);
+        let p = pages(&ctx(&t, &f));
+        let mut ts = TextSystem::new("", "");
+        assert_eq!(p.len(), 9);
+        for scale in [1.0, 1.45, 2.0] {
+            for active in 0..p.len() {
+                let built = build(&p, active, "ready", 14.0, scale, 0.0, &mut ts);
+                let tab_hots: Vec<&Hot> = built
+                    .hots
+                    .iter()
+                    .filter(|h| matches!(h.kind, HotKind::Tab(_)))
+                    .collect();
+                assert_eq!(tab_hots.len(), p.len());
+                let drawn_texts: Vec<&str> = built
+                    .prims
+                    .iter()
+                    .filter_map(|pr| match pr {
+                        Prim::Text { s, .. } => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                for (i, page) in p.iter().enumerate() {
+                    assert!(
+                        drawn_texts.contains(&page.title),
+                        "scale {scale}, active {active}: tab {:?} was clipped; texts={drawn_texts:?}",
+                        page.title
+                    );
+                    assert!(
+                        tab_hots[i].r.w <= MAX_TAB_WIDTH + 0.01,
+                        "scale {scale}: tab {:?} width {} exceeded MAX_TAB_WIDTH {}",
+                        page.title,
+                        tab_hots[i].r.w,
+                        MAX_TAB_WIDTH
+                    );
+                }
+                if active == 0 {
+                    let widths: Vec<(&str, f32)> = p
+                        .iter()
+                        .zip(tab_hots.iter())
+                        .map(|(pg, h)| (pg.title, h.r.w))
+                        .collect();
+                    let sum: f32 = tab_hots.iter().map(|h| h.r.w).sum();
+                    println!("TABS scale {scale}: sum={sum:.1} widths={widths:?}");
+                }
+            }
+        }
+
+        // An artificially long tab title is capped at MAX_TAB_WIDTH and clipped cleanly.
+        let long_pages = vec![
+            Page { title: "Display", rows: vec![] },
+            Page {
+                title: "Extraordinarily Long Experimental Compositor Settings Page",
+                rows: vec![],
+            },
+            Page { title: "Scroll", rows: vec![] },
+        ];
+        let built = build(&long_pages, 1, "ready", 14.0, 1.0, 0.0, &mut ts);
+        let tab_hots: Vec<&Hot> = built
+            .hots
+            .iter()
+            .filter(|h| matches!(h.kind, HotKind::Tab(_)))
+            .collect();
+        assert_eq!(tab_hots.len(), 3);
+        assert!(
+            (tab_hots[1].r.w - MAX_TAB_WIDTH).abs() < 0.01,
+            "long tab width {} should hit MAX_TAB_WIDTH {}",
+            tab_hots[1].r.w,
+            MAX_TAB_WIDTH
+        );
+        assert!(
+            tab_hots[0].r.w < tab_hots[1].r.w && tab_hots[2].r.w < tab_hots[1].r.w,
+            "short tabs should stay narrower than the capped long tab: {:?}",
+            tab_hots.iter().map(|h| h.r.w).collect::<Vec<_>>()
+        );
+        let long_drawn = built.prims.iter().any(|pr| match pr {
+            Prim::Text { s, .. } => s.starts_with("Extraord") && s.ends_with("..."),
+            _ => false,
+        });
+        assert!(long_drawn, "over-long tab title should be clipped with ellipsis");
     }
 }
 

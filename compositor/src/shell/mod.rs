@@ -131,7 +131,6 @@ pub struct Shell {
     /// `Space` (so nothing draws, hits or focuses them) but still listed by the Deskbar, marked hidden.
     pub hidden: Vec<(smithay::desktop::Window, smithay::utils::Point<i32, smithay::utils::Logical>)>,
     pub scale: f64,
-    start: Instant,
     /// The animated wallpaper is paused while an opaque fullscreen window
     /// covers the output. Keep its clock in active time so it resumes smoothly.
     background_occluded: bool,
@@ -259,7 +258,6 @@ impl Shell {
             deskbar_enabled: true,
             hidden: vec![],
             scale: 1.0,
-            start: Instant::now(),
             background_occluded: false,
             background_shader_time: 0.0,
             background_shader_last_tick: Instant::now(),

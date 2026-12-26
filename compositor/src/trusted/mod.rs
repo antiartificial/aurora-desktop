@@ -7,6 +7,7 @@
 //! is drawn so it cannot read it. See README.md, "Trusted path".
 
 pub mod attest;
+pub mod canvas;
 pub mod draw;
 pub mod dump;
 pub mod font;
