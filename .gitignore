@@ -62,3 +62,6 @@ harness/atlas-shots-out/
 # python caches from the rule scripts
 __pycache__/
 *.pyc
+
+# local pinned Haiku/Vitruvian worktree until kits/upstream is a pushed submodule
+/kits/upstream/

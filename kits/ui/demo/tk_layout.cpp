@@ -211,25 +211,32 @@ int main() {
         lay(s, e, box);
         // Grab the divider at its left edge and drag to x = 300.
         Node* hit = s->HitTest(a->frame.w + 1, 300);
-        eq("the divider takes the hit", hit == s.get());
+        eq("the divider takes the hit",
+           hit != nullptr && hit != a.get() && hit != b.get() &&
+           std::string(hit->Role()) == "separator");
         // Away from the divider the split must NOT take the hit. (A Spacer is deliberately
         // not a target at all, so the assertion is about the divider not swallowing the click,
         // which is the part that would move a selection the user was acting on.)
-        eq("the divider does not swallow a click away from it", s->HitTest(100, 300) != s.get());
-        s->OnPressAt(a->frame.w, 300, 1);
-        s->OnDragTo(300, 300);
-        lay(s, e, box);
-        near("drag moved the divider", a->frame.w, 300);
-        near("ratio followed", r.get(), 300.0f / (1000 - 4));
+        eq("the divider does not swallow a click away from it", s->HitTest(100, 300) != hit);
+        if (hit) {
+            hit->OnPressAt(a->frame.w, 300, 1);
+            hit->OnDragTo(300, 300);
+            hit->OnRelease(true);
+            lay(s, e, box);
+            near("drag moved the divider", a->frame.w, 300);
+            near("ratio followed", r.get(), 300.0f / (1000 - 4));
 
-        // Double-click collapses, and again restores: a collapse with no way back would be the
-        // only destructive gesture on this widget.
-        s->OnPressAt(a->frame.w, 300, 2);
-        lay(s, e, box);
-        near("double-click collapses pane a fully", a->frame.w, 0);
-        s->OnPressAt(a->frame.w, 300, 2);
-        lay(s, e, box);
-        near("restored to where it was", a->frame.w, 300);
+            // Double-click collapses, and again restores: a collapse with no way back would be the
+            // only destructive gesture on this widget.
+            hit->OnPressAt(a->frame.w, 300, 2);
+            hit->OnRelease(true);
+            lay(s, e, box);
+            near("double-click collapses pane a fully", a->frame.w, 0);
+            hit->OnPressAt(a->frame.w, 300, 2);
+            hit->OnRelease(true);
+            lay(s, e, box);
+            near("restored to where it was", a->frame.w, 300);
+        }
     }
 
     // ---- weight is per-axis, which is the bug this line exists for ----------------------------
