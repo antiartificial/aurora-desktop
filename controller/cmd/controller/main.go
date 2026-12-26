@@ -19,6 +19,7 @@ import (
 const usage = `usage: controller [--socket S] <command>
 
   apps                                       list loaded apps
+  refresh-apps                               add grant-free windowed apps from the configured manifest paths
   verbs [--accepts MIME]                     list verbs, optionally those accepting MIME
   describe <app> <verb>                      a verb's input/output schema and effect
   invoke <app> <verb> --input F [--output F] [--ticket T] [--output-ticket T] [--arg k=v ...]
@@ -71,6 +72,8 @@ func main() {
 	switch cmd {
 	case "apps":
 		call(sock, "registry.apps@v1", map[string]any{})
+	case "refresh-apps":
+		call(sock, "registry.refresh@v1", map[string]any{})
 	case "verbs":
 		acc := fs.String("accepts", "", "MIME type")
 		split(fs, rest)

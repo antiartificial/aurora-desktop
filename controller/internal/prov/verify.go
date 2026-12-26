@@ -59,6 +59,9 @@ const ModeUse = "use"
 
 // Resource is the name this grant's handle is minted for.
 func (g Grant) Resource() string {
+	if g.Host != "" {
+		return "net:" + g.Host
+	}
 	if g.Device != "" {
 		return "device:" + g.Device
 	}

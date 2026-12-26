@@ -33,15 +33,25 @@ type Limits struct {
 
 // Meta is the persisted record of a domain (domain.json).
 type Meta struct {
-	ID         string    `json:"id"`
-	Name       string    `json:"name"`
-	Created    time.Time `json:"created"`
-	Subvolumes bool      `json:"subvolumes"` // data/config/cache are btrfs subvolumes
-	Grants     []Grant   `json:"grants"`
-	Limits     Limits    `json:"limits"`
-	NS         *NSRecord `json:"ns,omitempty"`  // namespaces of the latest run (see nsrun.go)
-	UID        uint32    `json:"uid,omitempty"` // host-visible uid of the domain's processes (a subuid, see uid.go)
-	GID        uint32    `json:"gid,omitempty"`
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Created       time.Time `json:"created"`
+	Subvolumes    bool      `json:"subvolumes"` // data/config/cache are btrfs subvolumes
+	Grants        []Grant   `json:"grants"`
+	Limits        Limits    `json:"limits"`
+	NS            *NSRecord `json:"ns,omitempty"`  // namespaces of the long-lived run used for mounts (see nsrun.go)
+	UID           uint32    `json:"uid,omitempty"` // host-visible uid of the domain's processes (a subuid, see uid.go)
+	GID           uint32    `json:"gid,omitempty"`
+	AppID         string    `json:"app_id,omitempty"`         // manifest-bound identity, independent of config persistence
+	AppConfig     string    `json:"app_config,omitempty"`     // shared XDG_CONFIG_HOME for this app id
+	NetRestricted bool      `json:"net_restricted,omitempty"` // explicit host list is active, even when empty
+}
+
+// NetProfile is an operator-owned optional app policy. It lives outside the
+// app's writable config mount and is shared by all windows of the same app.
+type NetProfile struct {
+	AppID   string   `json:"app_id"`
+	Blocked []string `json:"blocked,omitempty"`
 }
 
 // Subdirs are the three trees every domain owns.
@@ -52,8 +62,83 @@ var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 // ValidName reports whether s is usable as a domain name or snapshot tag.
 func ValidName(s string) bool { return nameRe.MatchString(s) }
 
-// Store is a directory holding all domains.
-type Store struct{ Root string }
+// Store is a directory holding all domains. CABundles supplies the host trust
+// store to sandbox setup; nil selects this Linux adapter's standard-layout
+// discovery. Keeping discovery injectable makes distro integration explicit.
+type Store struct {
+	Root      string
+	CABundles CABundleProvider
+}
+
+func (s Store) caBundlePath() string {
+	if s.CABundles != nil {
+		return s.CABundles.BundlePath()
+	}
+	return HostCABundle()
+}
+
+func (s Store) caBundleDirectories() []string {
+	provider := s.CABundles
+	if provider == nil {
+		provider = hostCABundleProvider{}
+	}
+	dirs, ok := provider.(CADirectoryProvider)
+	if !ok {
+		return nil
+	}
+	return dirs.BundleDirectories()
+}
+
+var appIDPattern = regexp.MustCompile(`^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$`)
+
+// UseAppConfig opts one window domain into the app's persistent config tree. The tree is mounted
+// only at /domain/config; the app's data, cache, runtime socket and process identity remain private.
+func (s Store) UseAppConfig(name, appID string) error {
+	if !appIDPattern.MatchString(appID) {
+		return fmt.Errorf("invalid app id %q", appID)
+	}
+	if err := s.BindAppIdentity(name, appID); err != nil {
+		return err
+	}
+	m, err := s.Load(name)
+	if err != nil {
+		return err
+	}
+	root := filepath.Join(s.Root, "app-config")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return err
+	}
+	config := filepath.Join(root, appID)
+	if err := os.MkdirAll(config, 0o777); err != nil {
+		return err
+	}
+	if err := os.Chmod(config, 0o777); err != nil {
+		return err
+	}
+	if m.AppConfig != "" && m.AppConfig != appID {
+		return fmt.Errorf("domain %q is already bound to app config %q", name, m.AppConfig)
+	}
+	m.AppConfig = appID
+	return s.Save(m)
+}
+
+// BindAppIdentity records the validated manifest identity without mounting any
+// persistent app data. It is used for policies that must follow the app while
+// preserving private home/data/cache/config defaults.
+func (s Store) BindAppIdentity(name, appID string) error {
+	if !appIDPattern.MatchString(appID) {
+		return fmt.Errorf("invalid app id %q", appID)
+	}
+	m, err := s.Load(name)
+	if err != nil {
+		return err
+	}
+	if m.AppID != "" && m.AppID != appID {
+		return fmt.Errorf("domain %q is already bound to app identity %q", name, m.AppID)
+	}
+	m.AppID = appID
+	return s.Save(m)
+}
 
 // DefaultRoot returns $AURORA_DOMAINS_DIR or ${XDG_DATA_HOME:-~/.local/share}/aurora/domains.
 func DefaultRoot() string {
@@ -101,6 +186,63 @@ func (s Store) Save(m *Meta) error {
 		return err
 	}
 	return os.Rename(tmp, s.metaPath(m.Name))
+}
+
+func (s Store) netProfilePath(appID string) (string, error) {
+	if !appIDPattern.MatchString(appID) {
+		return "", fmt.Errorf("invalid app id %q", appID)
+	}
+	return filepath.Join(s.Root, "network-profiles", appID+".json"), nil
+}
+
+// LoadNetProfile returns nil when the operator has not created a profile.
+func (s Store) LoadNetProfile(appID string) (*NetProfile, error) {
+	path, err := s.netProfilePath(appID)
+	if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	p := &NetProfile{}
+	if err := json.Unmarshal(b, p); err != nil {
+		return nil, fmt.Errorf("corrupt network profile %s: %w", path, err)
+	}
+	if p.AppID != appID {
+		return nil, fmt.Errorf("network profile app id mismatch in %s", path)
+	}
+	return p, nil
+}
+
+// SaveNetProfile atomically persists an operator-owned app profile.
+func (s Store) SaveNetProfile(p *NetProfile) error {
+	path, err := s.netProfilePath(p.AppID)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // List returns all domains sorted by name. Kept (destroyed --keep-data) dirs are skipped.

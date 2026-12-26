@@ -45,19 +45,56 @@ func NormalizeHost(h string) (string, error) {
 	return h, nil
 }
 
-// NetPolicy is the set of hosts a domain may reach: exactly its net grants.
-type NetPolicy struct{ hosts map[string]bool }
+// NetPolicy is the set of hosts a domain may reach. With no explicit net
+// grants, the proxy is permissive and reports each observed destination. Once
+// any net grant is recorded, the list is an explicit allowlist for that run.
+// This keeps current manifest grants meaningful while making ordinary app
+// launches observable and usable by default.
+type NetPolicy struct {
+	hosts    map[string]bool
+	blocked  map[string]bool
+	allowAny bool
+}
 
-// NewNetPolicy reads the policy from the domain's recorded grants. A grant that
-// does not normalise is skipped, never widened: it allows nothing.
+// IsNetRestricted includes legacy metadata with net grants but no mode bit.
+func IsNetRestricted(m *Meta) bool {
+	if m.NetRestricted {
+		return true
+	}
+	for _, g := range m.Grants {
+		if g.Kind == "net" {
+			return true
+		}
+	}
+	return false
+}
+
+// NewNetPolicy reads the policy from the domain's recorded grants. No net grant
+// means permissive-by-default access through the proxy. If a net grant exists,
+// that is an explicit restrictive profile: malformed entries are skipped and
+// never widened.
 func NewNetPolicy(m *Meta) NetPolicy {
-	p := NetPolicy{hosts: map[string]bool{}}
+	return NewNetPolicyWithProfile(m, nil)
+}
+
+// NewNetPolicyWithProfile combines the domain's explicit host allowlist with
+// the operator-owned per-app block profile. A profile block always wins.
+func NewNetPolicyWithProfile(m *Meta, profile *NetProfile) NetPolicy {
+	p := NetPolicy{hosts: map[string]bool{}, blocked: map[string]bool{}, allowAny: !IsNetRestricted(m)}
 	for _, g := range m.Grants {
 		if g.Kind != "net" {
 			continue
 		}
+		p.allowAny = false
 		if h, err := NormalizeHost(g.Host); err == nil {
 			p.hosts[h] = true
+		}
+	}
+	if profile != nil {
+		for _, raw := range profile.Blocked {
+			if h, err := NormalizeHost(raw); err == nil {
+				p.blocked[h] = true
+			}
 		}
 	}
 	return p
@@ -68,7 +105,20 @@ func NewNetPolicy(m *Meta) NetPolicy {
 // and "a.example.com.evil.net" do not match "a.example.com".
 func (p NetPolicy) Allows(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(host, "."))
-	return h != "" && p.hosts[h]
+	return h != "" && !p.blocked[h] && (p.allowAny || p.hosts[h])
+}
+
+func (p NetPolicy) Blocked(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	return h != "" && p.blocked[h]
+}
+
+// Reason returns the operator-visible explanation for an allowed request.
+func (p NetPolicy) Reason() string {
+	if p.allowAny {
+		return "permissive default"
+	}
+	return "net grant"
 }
 
 // Hosts lists the granted hosts.

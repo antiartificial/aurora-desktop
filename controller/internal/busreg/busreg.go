@@ -31,14 +31,35 @@ func (b Client) call(verb string, payload any) error {
 }
 
 // AddDomain registers identity at the socket path with the domain's cgroup
-// (`domain cgroup <name>`), which is what lets busd attest connections to it
-// and lets the compositor verify the domain. An empty cgroup registers it
-// unattestable. surfaceOnly marks it as a launched window (see the invoke
-// DomainBus interface). A domain busd already has
-// under that identity counts as success (a controller restart, or a second
+// (`domain cgroup <name>`) and enables per-run namespace attestation. The
+// domain runner registers each sandbox's live namespace IDs before releasing
+// its payload, so busd can check both cgroup and namespace membership. An empty
+// cgroup still cannot be attested. surfaceOnly marks it as a launched window
+// (see the invoke DomainBus interface). If busd already has a domain under that
+// identity, re-adding it counts as success (a controller restart, or a second
 // controller); every other refusal is returned.
 func (b Client) AddDomain(identity, path, cgroup string, surfaceOnly bool) error {
-	err := b.call("bus.domain.add@v1", map[string]any{"identity": identity, "path": path, "cgroup": cgroup, "surface": surfaceOnly})
+	return b.addDomain(identity, path, cgroup, surfaceOnly, "")
+}
+
+// AddWindowDomain additionally authorizes one controller-validated ui.*
+// service for a launched window that opted into the accessibility tree.
+func (b Client) AddWindowDomain(identity, path, cgroup, uiService string) error {
+	return b.addDomain(identity, path, cgroup, true, uiService)
+}
+
+func (b Client) addDomain(identity, path, cgroup string, surfaceOnly bool, uiService string) error {
+	payload := map[string]any{
+		"identity": identity,
+		"path":     path,
+		"cgroup":   cgroup,
+		"ns":       true,
+		"surface":  surfaceOnly,
+	}
+	if uiService != "" {
+		payload["ui_service"] = uiService
+	}
+	err := b.call("bus.domain.add@v1", payload)
 	var re *client.RemoteError
 	if errors.As(err, &re) {
 		// With a cgroup, re-adding the same domain is reported by busd as an

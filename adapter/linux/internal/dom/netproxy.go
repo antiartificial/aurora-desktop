@@ -26,18 +26,34 @@ import (
 //
 // A host not in the domain's net grants is answered 403 at once and never
 // resolved: the name does not leave the machine, so a lookup cannot carry data.
-// Only an allowed name is resolved, here, by the host's resolver; the domain
-// has no resolver and no route.
+// Only a name allowed by the active policy is resolved by the host's resolver;
+// the domain has no resolver and no direct route.
 type NetProxy struct {
-	Domain   string
-	Policy   NetPolicy
-	Report   *NetReporter
-	Resolve  func(ctx context.Context, host string) ([]net.IP, error)
-	Dial     func(ctx context.Context, ip net.IP, port int) (net.Conn, error)
-	Timeout  time.Duration // dial and request-head deadline
-	wg       sync.WaitGroup
-	mu       sync.Mutex
-	listener net.Listener
+	Domain       string
+	Policy       NetPolicy
+	PolicyLoader func() (NetPolicy, error)
+	Report       *NetReporter
+	Resolve      func(ctx context.Context, host string) ([]net.IP, error)
+	Dial         func(ctx context.Context, ip net.IP, port int) (net.Conn, error)
+	Timeout      time.Duration // dial and request-head deadline
+	wg           sync.WaitGroup
+	mu           sync.Mutex
+	listener     net.Listener
+	closed       bool
+	stop         chan struct{}
+	stopOnce     sync.Once
+	monitorDone  chan struct{}
+	monitorLive  bool
+	clients      map[net.Conn]struct{}
+	active       map[uint64]activeTunnel
+	nextTunnel   uint64
+}
+
+type activeTunnel struct {
+	host     string
+	port     int
+	client   net.Conn
+	upstream net.Conn
 }
 
 // StaticResolutions parses AURORA_NET_RESOLVE ("name=ip,name=ip"): names the
@@ -61,6 +77,8 @@ func NewNetProxy(m *Meta, rep *NetReporter) *NetProxy {
 	static := StaticResolutions(os.Getenv("AURORA_NET_RESOLVE"))
 	return &NetProxy{
 		Domain: m.Name, Policy: NewNetPolicy(m), Report: rep, Timeout: 10 * time.Second,
+		stop: make(chan struct{}), monitorDone: make(chan struct{}),
+		clients: make(map[net.Conn]struct{}), active: make(map[uint64]activeTunnel),
 		Resolve: func(ctx context.Context, host string) ([]net.IP, error) {
 			if ip, ok := static[host]; ok {
 				return []net.IP{ip}, nil
@@ -76,29 +94,156 @@ func NewNetProxy(m *Meta, rep *NetReporter) *NetProxy {
 // Serve accepts connections until ln is closed.
 func (p *NetProxy) Serve(ln net.Listener) {
 	p.mu.Lock()
+	if p.closed || p.listener != nil {
+		p.mu.Unlock()
+		_ = ln.Close()
+		return
+	}
 	p.listener = ln
+	monitorLive := p.PolicyLoader != nil
+	p.monitorLive = monitorLive
 	p.mu.Unlock()
+	if monitorLive {
+		go p.monitorPolicies()
+	}
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
+		// Serialize admission with Close. Once closed is set, no positive Add
+		// can race the Wait in Close; connections returned by an Accept already
+		// in progress are rejected here instead.
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			_ = c.Close()
+			return
+		}
 		p.wg.Add(1)
+		p.clients[c] = struct{}{}
+		p.mu.Unlock()
 		go func() {
 			defer p.wg.Done()
-			defer c.Close()
+			defer func() {
+				_ = c.Close()
+				p.mu.Lock()
+				delete(p.clients, c)
+				p.mu.Unlock()
+			}()
 			p.handle(c)
 		}()
 	}
 }
 
-// Close stops accepting; established tunnels end when their peers do.
+// Close stops accepting and closes active tunnels. Policy changes also close
+// tunnels that are no longer permitted, so an operator block takes effect on
+// established connections as well as new ones.
 func (p *NetProxy) Close() {
 	p.mu.Lock()
-	if p.listener != nil {
-		p.listener.Close()
+	p.closed = true
+	p.stopOnce.Do(func() { close(p.stop) })
+	listener := p.listener
+	monitorLive := p.monitorLive
+	clients := make([]net.Conn, 0, len(p.clients))
+	for c := range p.clients {
+		clients = append(clients, c)
+	}
+	active := make([]activeTunnel, 0, len(p.active))
+	for id, tunnel := range p.active {
+		active = append(active, tunnel)
+		delete(p.active, id)
 	}
 	p.mu.Unlock()
+	if listener != nil {
+		_ = listener.Close()
+	}
+	for _, c := range clients {
+		_ = c.Close()
+	}
+	for _, tunnel := range active {
+		closeTunnel(tunnel)
+	}
+	if monitorLive {
+		<-p.monitorDone
+	}
+	// The reporter is closed after this method. Joining every accepted client
+	// ensures no handler can emit a connection decision after its final flush.
+	p.wg.Wait()
+}
+
+func (p *NetProxy) monitorPolicies() {
+	defer close(p.monitorDone)
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.stop:
+			return
+		case <-ticker.C:
+			p.enforceActivePolicy()
+		}
+	}
+}
+
+func (p *NetProxy) enforceActivePolicy() {
+	if p.PolicyLoader == nil {
+		return
+	}
+	p.mu.Lock()
+	if len(p.active) == 0 || p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+	policy, err := p.PolicyLoader()
+	p.mu.Lock()
+	var revoked []activeTunnel
+	for id, tunnel := range p.active {
+		if err == nil && policy.Allows(tunnel.host) {
+			continue
+		}
+		revoked = append(revoked, tunnel)
+		delete(p.active, id)
+	}
+	p.mu.Unlock()
+	for _, tunnel := range revoked {
+		reason, verdict := "network policy unavailable", "failed"
+		if err == nil {
+			verdict = "refused"
+			reason = "network policy revoked"
+			if policy.Blocked(tunnel.host) {
+				reason = "blocked by operator app profile"
+			}
+		}
+		p.record(tunnel.host, tunnel.port, verdict, reason)
+		closeTunnel(tunnel)
+	}
+}
+
+func (p *NetProxy) trackTunnel(t activeTunnel) (uint64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0, false
+	}
+	p.nextTunnel++
+	if p.nextTunnel == 0 {
+		p.nextTunnel++
+	}
+	p.active[p.nextTunnel] = t
+	return p.nextTunnel, true
+}
+
+func (p *NetProxy) untrackTunnel(id uint64) {
+	p.mu.Lock()
+	delete(p.active, id)
+	p.mu.Unlock()
+}
+
+func closeTunnel(t activeTunnel) {
+	_ = t.client.Close()
+	_ = t.upstream.Close()
 }
 
 func (p *NetProxy) record(host string, port int, verdict, reason string) {
@@ -144,8 +289,21 @@ func (p *NetProxy) handle(c net.Conn) {
 		p.fail(c, "", 0, 400, "bad target: "+err.Error())
 		return
 	}
-	if !p.Policy.Allows(host) {
-		p.refuse(c, host, port, "no net grant for this host")
+	policy := p.Policy
+	if p.PolicyLoader != nil {
+		var loadErr error
+		policy, loadErr = p.PolicyLoader()
+		if loadErr != nil {
+			p.fail(c, host, port, 503, "network policy unavailable")
+			return
+		}
+	}
+	if !policy.Allows(host) {
+		reason := "no net grant for this host"
+		if policy.Blocked(host) {
+			reason = "blocked by operator app profile"
+		}
+		p.refuse(c, host, port, reason)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), p.Timeout)
@@ -166,6 +324,11 @@ func (p *NetProxy) handle(c net.Conn) {
 				return // the tunnel is already open; a TLS client sees EOF, the event names the reason
 			}
 		}
+		id, ok := p.trackTunnel(activeTunnel{host: host, port: port, client: c, upstream: up})
+		if !ok {
+			return
+		}
+		defer p.untrackTunnel(id)
 	} else {
 		req.Host = req.URL.Host
 		req.Header.Del("Proxy-Connection")
@@ -176,7 +339,7 @@ func (p *NetProxy) handle(c net.Conn) {
 			return
 		}
 	}
-	p.record(host, port, "allowed", "net grant")
+	p.record(host, port, "allowed", policy.Reason())
 	splice(c, br, up)
 }
 

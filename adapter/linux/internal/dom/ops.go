@@ -251,11 +251,110 @@ func (s Store) GrantNet(name, host string) error {
 	}
 	for _, g := range m.Grants {
 		if g.Kind == "net" && g.Host == host {
+			m.NetRestricted = true
+			if err := s.Save(m); err != nil {
+				return err
+			}
 			return nil
 		}
 	}
+	m.NetRestricted = true
 	m.Grants = append(m.Grants, Grant{Kind: "net", Host: host})
 	return s.Save(m)
+}
+
+// BlockNet adds an observed host to the operator-owned per-app deny profile.
+// It requires a manifest-bound app identity, never an app id from user input.
+func (s Store) BlockNet(name, host string) error {
+	host, err := NormalizeHost(host)
+	if err != nil {
+		return err
+	}
+	m, err := s.Load(name)
+	if err != nil {
+		return err
+	}
+	if m.AppID == "" {
+		return fmt.Errorf("domain %q has no manifest-bound app identity; per-app profiles are unavailable", name)
+	}
+	p, err := s.LoadNetProfile(m.AppID)
+	if err != nil {
+		return err
+	}
+	if p == nil {
+		p = &NetProfile{AppID: m.AppID}
+	}
+	for _, h := range p.Blocked {
+		if h == host {
+			return nil
+		}
+	}
+	p.Blocked = append(p.Blocked, host)
+	sort.Strings(p.Blocked)
+	return s.SaveNetProfile(p)
+}
+
+// UnblockNet removes a host from the app profile, restoring the domain's base
+// policy for it. Removing the final rule deletes the optional profile.
+func (s Store) UnblockNet(name, host string) error {
+	host, err := NormalizeHost(host)
+	if err != nil {
+		return err
+	}
+	m, err := s.Load(name)
+	if err != nil {
+		return err
+	}
+	if m.AppID == "" {
+		return fmt.Errorf("domain %q has no manifest-bound app identity; per-app profiles are unavailable", name)
+	}
+	p, err := s.LoadNetProfile(m.AppID)
+	if err != nil {
+		return err
+	}
+	if p == nil {
+		return fmt.Errorf("no network profile for app %s", m.AppID)
+	}
+	blocked := p.Blocked[:0]
+	found := false
+	for _, h := range p.Blocked {
+		if h == host {
+			found = true
+		} else {
+			blocked = append(blocked, h)
+		}
+	}
+	if !found {
+		return fmt.Errorf("host %s is not blocked", host)
+	}
+	p.Blocked = blocked
+	if len(p.Blocked) == 0 {
+		path, err := s.netProfilePath(m.AppID)
+		if err != nil {
+			return err
+		}
+		return os.Remove(path)
+	}
+	return s.SaveNetProfile(p)
+}
+
+func (s Store) ClearNetProfile(name string) error {
+	m, err := s.Load(name)
+	if err != nil {
+		return err
+	}
+	if m.AppID == "" {
+		return fmt.Errorf("domain %q has no manifest-bound app identity; per-app profiles are unavailable", name)
+	}
+	path, err := s.netProfilePath(m.AppID)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); os.IsNotExist(err) {
+		return nil
+	} else {
+		return err
+	}
 }
 
 // GrantDevice records a device grant. Only the classes in DeviceClasses are
@@ -307,6 +406,10 @@ func (s Store) Revoke(name, target string, net bool) error {
 	}
 	key := target
 	if net {
+		// Older domain records predate the explicit mode bit. Preserve their
+		// restrictive behavior when revoking the last host instead of falling
+		// back to the new permissive default.
+		m.NetRestricted = true
 		if h, err := NormalizeHost(target); err == nil {
 			key = h
 		}

@@ -2,6 +2,7 @@ package dom
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Per-domain host uids. A domain's processes run under their own SUBORDINATE
@@ -137,22 +139,102 @@ func (s Store) lock() (func(), error) {
 	return func() { f.Close() }, nil
 }
 
-// usernsPrefix is the command line that runs what follows inside a fresh user
-// namespace holding the two-range map for domain m, as namespace root (uid 0
-// = the real user, with full capabilities IN THAT NAMESPACE ONLY).
-func usernsPrefix(m *Meta) ([]string, error) {
+// usernsGate installs the UID/GID maps from the parent process. Older util-linux
+// releases lack the --map-users option, so mapping is deliberately done through
+// the stable newuidmap/newgidmap helpers instead of util-linux command syntax.
+type usernsGate struct {
+	uidRange, gidRange SubRange
+}
+
+func usernsCommand(argv []string) ([]string, *usernsGate, error) {
 	ur, err := subRange("/etc/subuid")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	gr, err := subRange("/etc/subgid")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	u := func(f string, id, start, n uint32) string { return fmt.Sprintf("--map-%s=%d:%d:%d", f, id, start, n) }
-	return []string{"unshare", "--user",
-		u("users", 0, uint32(os.Getuid()), 1), u("users", 1, ur.Start, ur.Count),
-		u("groups", 0, uint32(os.Getgid()), 1), u("groups", 1, gr.Start, gr.Count), "--"}, nil
+	// Stop before exec so the parent can discover this direct child through
+	// /proc/<unshare-pid>/task/<unshare-pid>/children and install its maps. No
+	// extra descriptors are introduced: bwrap's info/block fds remain 3 and 4.
+	script := `kill -STOP "$$"; exec "$@"`
+	wrapped := []string{"unshare", "--user", "--fork", "--kill-child", "--", "/bin/sh", "-c", script, "aurora-userns"}
+	wrapped = append(wrapped, argv...)
+	return wrapped, &usernsGate{uidRange: ur, gidRange: gr}, nil
+}
+
+func (g *usernsGate) mapChild(parentPID int) (int, error) {
+	deadline := time.Now().Add(5 * time.Second)
+	childPath := fmt.Sprintf("/proc/%d/task/%d/children", parentPID, parentPID)
+	parentNS, err := os.Stat(fmt.Sprintf("/proc/%d/ns/user", parentPID))
+	if err != nil {
+		return 0, fmt.Errorf("inspect unshare user namespace: %w", err)
+	}
+	parentInode := parentNS.Sys().(*syscall.Stat_t).Ino
+	var pid int
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(childPath); err == nil {
+			for _, field := range strings.Fields(string(b)) {
+				child, err := strconv.Atoi(field)
+				if err != nil || child <= 0 {
+					continue
+				}
+				state, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", child))
+				if err != nil {
+					continue
+				}
+				childNS, err := os.Stat(fmt.Sprintf("/proc/%d/ns/user", child))
+				if err != nil || childNS.Sys().(*syscall.Stat_t).Ino == parentInode {
+					continue
+				}
+				for _, line := range strings.Split(string(state), "\n") {
+					fields := strings.Fields(line)
+					if len(fields) >= 2 && fields[0] == "State:" && fields[1] == "T" {
+						pid = child
+						goto stopped
+					}
+				}
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return 0, fmt.Errorf("user namespace child of %d did not stop for mapping", parentPID)
+
+stopped:
+	uidArgs := []string{strconv.Itoa(pid), "0", strconv.Itoa(os.Getuid()), "1", "1", strconv.FormatUint(uint64(g.uidRange.Start), 10), strconv.FormatUint(uint64(g.uidRange.Count), 10)}
+	if out, err := exec.Command("newuidmap", uidArgs...).CombinedOutput(); err != nil {
+		return pid, fmt.Errorf("newuidmap for child %d: %v: %s", pid, err, strings.TrimSpace(string(out)))
+	}
+	gidArgs := []string{strconv.Itoa(pid), "0", strconv.Itoa(os.Getgid()), "1", "1", strconv.FormatUint(uint64(g.gidRange.Start), 10), strconv.FormatUint(uint64(g.gidRange.Count), 10)}
+	if out, err := exec.Command("newgidmap", gidArgs...).CombinedOutput(); err != nil {
+		return pid, fmt.Errorf("newgidmap for child %d: %v: %s", pid, err, strings.TrimSpace(string(out)))
+	}
+	// newgidmap is the setuid mapping authority; leave setgroups available so
+	// setpriv can clear inherited supplementary groups before dropping caps.
+	return pid, nil
+}
+
+func startMapped(cmd *exec.Cmd, gate *usernsGate) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pid, err := gate.mapChild(cmd.Process.Pid)
+	if err != nil {
+		if pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return err
+	}
+	if err := syscall.Kill(pid, syscall.SIGCONT); err != nil {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("resume mapped user namespace child %d: %w", pid, err)
+	}
+	return nil
 }
 
 // innerIDs are the domain's ids inside the namespace.
@@ -186,14 +268,19 @@ func rmInUserns(path string) error {
 	if subTools() != nil {
 		return errNoSubIDs
 	}
-	m := &Meta{}
-	pre, err := usernsPrefix(m)
+	wrapped, gate, err := usernsCommand([]string{"rm", "-rf", "--", path})
 	if err != nil {
 		return err
 	}
-	argv := append(pre, "rm", "-rf", "--", path)
-	if out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput(); err != nil {
-		return fmt.Errorf("remove %s in user namespace: %v: %s", path, err, strings.TrimSpace(string(out)))
+	var out bytes.Buffer
+	cmd := exec.Command(wrapped[0], wrapped[1:]...)
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := startMapped(cmd, gate); err != nil {
+		return fmt.Errorf("remove %s in user namespace: %v: %s", path, err, strings.TrimSpace(out.String()))
+	}
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("remove %s in user namespace: %v: %s", path, err, strings.TrimSpace(out.String()))
 	}
 	return nil
 }

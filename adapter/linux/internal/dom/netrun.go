@@ -27,6 +27,20 @@ func (s Store) startNetProxy(m *Meta, warn io.Writer) (func(), error) {
 	}
 	rep := NewNetReporter(ExecID(m), send, DefaultSummary, warn)
 	px := NewNetProxy(m, rep)
+	px.PolicyLoader = func() (NetPolicy, error) {
+		current, err := s.Load(m.Name)
+		if err != nil {
+			return NetPolicy{}, err
+		}
+		var profile *NetProfile
+		if current.AppID != "" {
+			profile, err = s.LoadNetProfile(current.AppID)
+			if err != nil {
+				return NetPolicy{}, err
+			}
+		}
+		return NewNetPolicyWithProfile(current, profile), nil
+	}
 	go px.Serve(ln)
 	return func() { px.Close(); rep.Close(); os.Remove(path) }, nil
 }

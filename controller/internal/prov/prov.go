@@ -88,10 +88,11 @@ type Approval struct {
 }
 
 // Grant is one grant given to the app's domain for one invoke: a filesystem
-// path (Mode "ro" or "rw") or a device (Device set, Path "device:<class>",
-// Mode ModeUse; decision 0014).
+// path (Mode "ro" or "rw"), a host name (Host; decision 0015), or a device
+// (Device set, Path "device:<class>", Mode ModeUse; decision 0014).
 type Grant struct {
 	Path   string `json:"path"`
+	Host   string `json:"host,omitempty"`
 	Mode   string `json:"mode"` // "ro" or "rw"; ModeUse for a device
 	Source string `json:"source"`
 	// Device is the device class ("gpu", "wayland") when this grant is a device grant.
@@ -132,7 +133,7 @@ const (
 // service to find, not a mount, but nothing has measured whether revoking it
 // is enforced, so it claims nothing.
 func (g Grant) AccessKind() string {
-	if g.UI != "" {
+	if g.UI != "" || g.Host != "" {
 		return AccessUnclassified
 	}
 	return AccessMounted

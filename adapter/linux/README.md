@@ -4,6 +4,66 @@ A `domain` CLI and a small Go library (`internal/dom`) that implement the
 unprivileged half of contract 3 on Linux with bubblewrap, user namespaces,
 cgroups v2 and Btrfs. Pure standard library, no root, no dependencies.
 
+This is a Linux host adapter, not an openSUSE adapter. Application and
+compositor code must not assume a specific package layout or a systemd service
+manager. Domain setup honors `AURORA_HOST_CA_BUNDLE` and the standard
+`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, and `REQUESTS_CA_BUNDLE` host settings, then
+discovers common CA bundle locations. An explicitly configured `SSL_CERT_DIR`
+is mounted read-only at stable paths inside network-enabled domains and
+rewritten to those in-domain paths; at most eight usable directories are used.
+Validated certificate PEMs from their OpenSSL hash entries are also merged into
+the stable bundle for clients that do not load the directory path reliably.
+The DRM backend asks libseat for an active
+logind or seatd session. Runtime code does not invoke a distribution package
+manager. Optional developer diagnostics may report host service state, but do
+not gate the desktop on systemd.
+
+On 2026-11-11, the CA provider was smoke-checked inside the cached Ubuntu
+container image: it selected Ubuntu's standard
+`/etc/ssl/certs/ca-certificates.crt` path and honored `SSL_CERT_FILE`. The
+minimal image had no CA bundle installed, so this checks path selection only.
+On 2026-11-12, the adapter's `create`/`show`/`destroy` lifecycle passed there
+using plain-directory storage. A later runtime smoke installed bubblewrap,
+uidmap, and a subordinate UID/GID range inside a disposable Ubuntu 22.04
+container. The parent-controlled UID/GID mapper now uses the stable
+`newuidmap`/`newgidmap` helpers rather than util-linux's newer `--map-users`
+option. The Ubuntu 22.04 util-linux 2.37.2 check successfully installs both
+maps and reaches bubblewrap; the container's outer namespace policy then
+rejects bubblewrap mount setup with `Failed to make / slave: Permission denied`,
+even with container-scoped `CAP_SYS_ADMIN`. The same mapped payload and cleanup
+pass on the development Linux host. A checksum-verified Ubuntu 22.04.5 KVM VM
+then completed the current adapter's `create`, subordinate-UID `run`, and
+`destroy` flow using Ubuntu's util-linux 2.37.2 and bubblewrap 0.6.1. The payload
+confirmed a non-root in-domain uid, readable Ubuntu CA bundle, and private mount
+namespace. A follow-up strict-attestation run registered the live domain cgroup,
+uid, and namespaces with busd, then completed `bus.ping@v1` from inside the
+domain with `cgroup=ok`, `namespaces=ok`, `ancestry=ok`, and `uid=ok` in the
+daemon log. This closes Ubuntu bus namespace attestation; granted-profile TLS
+validation is recorded below, and compositor validation remains open. Both runs used disposable VM
+overlays and seeds; no host packages or UID maps were changed.
+
+On the openSUSE development host, `demos/network-grants/run.sh` passed 89 checks
+in 15 steps. Curl 8.23 inside a real domain verifies a locally generated,
+SAN-matching private CA that is available only through the configured hashed
+`SSL_CERT_DIR`, without `-k`. OpenSSL independently verifies that CA with
+`SSL_CERT_FILE` disabled and the mounted directory enabled. To support curl
+builds that reject CA directories when a bundle is configured, domain setup
+adds validated certificate PEM blocks from hashed entries to the read-only
+compatibility bundle; unrelated filenames and private-key blocks are excluded.
+The demo also verifies that a denied host is never reached, mismatched TLS SNI
+is refused, telemetry is bus-stamped, policy revocation takes effect, and
+temporary domains are cleaned up. Two claims remain unproven by design: TLS
+tunnel contents and manifest verbs as a source of host grants.
+
+The curl run exposed that bubblewrap had created synthetic `/etc` parents with
+mode 0700. OpenSSL could read the mounted CA through the sandbox setup, but curl's
+stat/open as the app uid received `EACCES`. The adapter now sets the minimal
+`/etc` and `/etc/ssl` directories to searchable 0755; only selected public files
+are mounted there, and the CA bundle remains read-only. Ubuntu VM execution now
+confirms the bundle is readable, and a strict bus namespace smoke passes on the
+same Ubuntu release. The full network/TLS profile demo subsequently passed in
+Ubuntu KVM; live review of network controls and the compositor remains open.
+
     go build ./... && go test ./... && ./demo.sh
 
 Requires `bwrap`, and for snapshots `btrfs-progs` on a btrfs data dir. The
@@ -13,6 +73,7 @@ data dir is `$AURORA_DOMAINS_DIR` or `${XDG_DATA_HOME:-~/.local/share}/aurora/do
 
 | Contract 3 operation | Command | Linux mechanism | Status |
 | --- | --- | --- | --- |
+| Terminate domain processes | terminate <n> | writes 1 to the domain's cgroup v2 cgroup.kill atomically; returns an explicit error when the kernel lacks this operation rather than signaling a racy PID list | implemented; controller invokes only after the five-second close deadline |
 | Create / destroy domain | `create`, `destroy [--keep-data]` | dir tree with `config/ data/ cache/` as btrfs subvolumes (plain dirs elsewhere, said in the output); metadata in `domain.json` | implemented |
 | Run in domain | `run <n> -- cmd` | `unshare` makes a user namespace and maps the domain's subuid (`newuidmap`), `bwrap` makes new pid, ipc, uts, cgroup (and net) namespaces inside it, tmpfs root, new session, read-only `/usr` + merged-usr links, minimal `/etc`; `setpriv` drops to the domain's uid with two capabilities (see "Per-domain uid") | implemented |
 | Restrict filesystem and syscalls | (none) | the mount namespace is the filesystem restriction; Landlock and seccomp are **not** applied | partial (mount ns only) |
@@ -76,6 +137,18 @@ The cgroup is named after the domain only, so two stores on one host with a
 domain of the same name share it. The path is as seen from the host cgroup
 namespace; a bus daemon in another cgroup namespace would see different paths.
 
+### User fonts in the sandbox
+
+`domain run` exposes conventional per-user font directories under
+`/run/aurora/fonts/` as read-only mounts, so apps can use installed families
+without receiving the user's full data directory. Before mounting, the adapter
+resolves each font path and accepts it only when its target is beneath the
+canonical `HOME` or an explicitly configured `XDG_DATA_HOME`. A font-directory
+symlink that escapes those roots is skipped, and the same canonical target is
+mounted only once when the configured and conventional font roots overlap. The
+Linux adapter builds with this check; selecting and rendering a user-installed
+font such as Hack still needs live desktop review.
+
 ### Namespace identity (`domain nsid`)
 
 A process in the cgroup is not necessarily the domain: the cgroup directory is
@@ -85,9 +158,13 @@ own pid, mount, ipc and uts namespaces, which the kernel names by the inode of
 `/proc/<pid>/ns/<type>`. `domain run` starts bwrap with `--info-fd` (to learn
 the sandbox init pid) and `--block-fd` (to hold the payload), reads
 `/proc/<init>/ns/{pid,mnt,ipc,uts}`, records `{pid, start time, ids}` in
-`domain.json` (`ns`), and, if `AURORA_BUS_SOCK` is set, sends
+`domain.json` (`ns`) for the long-lived run, and, if `AURORA_BUS_SOCK` is set, sends
 `bus.domain.ns@v1` to that daemon BEFORE releasing the payload, then removes
-the registration when the run ends. `domain nsid <name>` prints the live run's
+the registration when the run ends. `domain run --transient <name> -- <cmd...>`
+registers a short-lived helper with busd for attestation but leaves `domain.json`
+pointing at the long-lived window run. The controller uses this for approval
+preflight helpers, so a finished helper cannot overwrite the namespace that a
+later file drop must mount into. `domain nsid <name>` prints the live run's
 `type:inode` pairs and fails if the recorded init pid is gone (the identity is
 PER RUN: every run makes new namespaces, and pinning them would need
 CAP_SYS_ADMIN, so there is no per-domain namespace). The user namespace is not
@@ -112,16 +189,35 @@ probing upward past ids other domains hold (under a lock on
 (`uid`, `gid`) when the domain is created (or on first use for older domains)
 and kept while still inside the user's range. `domain uid <name>` prints it.
 
-*Sequence.* `run` execs `unshare --user --map-users=0:<real uid>:1
---map-users=1:<subuid start>:<count>` (and the same for groups): `unshare`
-forks, the parent calls `newuidmap`/`newgidmap` for the child, the child (now
-namespace root, with full capabilities in that namespace only) execs `bwrap`
-WITHOUT `--unshare-user`, which does the mounts and namespaces and execs
-`setpriv --reuid 1+off --regid 1+off --clear-groups`, which keeps only
+*Sequence.* `run` execs `unshare --user --fork --kill-child` around a small
+host-side shell gate. The child stops itself before exec; the parent finds its
+PID through `/proc`, calls `newuidmap`/`newgidmap` to install both ranges, then
+resumes it. This avoids depending on util-linux's newer `--map-users` option
+syntax and leaves `setgroups` available long enough for the child to clear
+inherited supplementary groups. The mapped child (now namespace root, with full
+capabilities in that namespace only) execs `bwrap` WITHOUT `--unshare-user`,
+which does the mounts and namespaces and execs `setpriv --reuid 1+off --regid 1+off --clear-groups`, which keeps only
 `CAP_DAC_OVERRIDE` and `CAP_FOWNER` (bounding, inheritable, ambient),
 sets no-new-privs and execs the payload. cgroup placement, `--info-fd` /
 `--block-fd`, namespace registration and grants are unchanged (the cgroup fd
-goes to the `unshare` process; its children inherit).
+goes to the `unshare` process; its children inherit). Bubblewrap still holds
+the payload until the controller has recorded and registered its namespaces.
+
+*Compatibility status (2026-11-12).* The parent-controlled mapping path builds
+and completes a full `domain run` payload and `domain destroy` cleanup in an
+isolated temporary store on the development Linux host. Ubuntu 22.04's
+util-linux 2.37.2 also passes UID/GID map setup and reaches bubblewrap in a
+disposable container, confirming the older option syntax is handled. The
+container's outer namespace policy rejects bubblewrap's mount setup
+(`Failed to make / slave: Permission denied`), even with `CAP_SYS_ADMIN` added
+to that container. A checksum-verified Ubuntu 22.04.5 KVM VM subsequently
+completed domain create, subordinate-UID payload execution, CA-bundle access,
+private mount namespace creation, and destroy. A second Ubuntu VM run now
+passes strict bus namespace attestation with live namespace registration and
+cgroup, namespace, ancestry, and UID checks. The full 89-check network-grants
+demo also passes in the Ubuntu VM, including private-CA TLS through an explicit
+host grant. The live desktop host was not changed; Deskbar interaction and
+established-tunnel revocation through a real client still need review.
 
 *Files (chosen: map the real uid, give the domain DAC_OVERRIDE/FOWNER; not
 chown).* The domain's subvolumes and every path grant are owned by the real
@@ -199,6 +295,19 @@ default. Not done:
 - `/etc/passwd`, `group`, `nsswitch.conf`, `ld.so.cache` (plus certificate
   stores with a net grant; no resolv.conf or hosts) and all of `/usr` are
   readable. `/usr` is not secret, but it is not nothing.
+- The Linux adapter finds common host CA bundle paths and binds one at
+  `/etc/ssl/cert.pem`; set `AURORA_HOST_CA_BUNDLE` when a distribution
+  or local trust setup uses another path. If no usable bundle is found,
+  `domain run` warns that TLS verification may fail unless a usable
+  `SSL_CERT_DIR` is configured. An explicit directory is exposed read-only
+  under `/etc/ssl/aurora-certs/dirs/` and the guest variable points only to those
+  mounts. Standard `/etc` trust directories are still mounted for clients that
+  use their normal defaults.
+  Go/OpenSSL-backed curl, Python requests, Git, and Node receive the stable
+  bundle path through their conventional environment variables. The adapter
+  leaves `CURL_CA_BUNDLE` unset because curl 8.23 rejected the same bundle when
+  that variable overrode the working `SSL_CERT_FILE` setting; verify this with
+  each supported curl TLS backend on the target distribution.
 - Granting a directory exposes everything below it; a granted path is
   canonicalised (symlinks resolved) when granted. `grant --exact` is for a
   caller that already resolved and authorised the path (the controller): it

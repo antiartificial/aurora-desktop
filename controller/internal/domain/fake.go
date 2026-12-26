@@ -54,6 +54,14 @@ func (f *Fake) Ensure(n string) error {
 	f.rec("ensure %s", n)
 	return nil
 }
+func (f *Fake) BindAppIdentity(n, appID string) error {
+	f.rec("app-identity %s %s", n, appID)
+	return nil
+}
+func (f *Fake) UseAppConfig(n, appID string) error {
+	f.rec("app-config %s %s", n, appID)
+	return nil
+}
 func (f *Fake) InstallImage(n, src, exe string) (string, error) {
 	f.rec("install %s", n)
 	return "/domain/data/app/" + filepath.Base(exe), nil
@@ -71,6 +79,10 @@ func (f *Fake) Identity(n string) (string, string, error) {
 func (f *Fake) Cgroup(n string) (string, error) { return f.CgroupPath, nil }
 func (f *Fake) Grant(n, p, m string) error {
 	f.rec("grant %s %s %s", n, p, m)
+	return f.GrantErr
+}
+func (f *Fake) GrantNet(n, host string) error {
+	f.rec("grant-net %s %s", n, host)
 	return f.GrantErr
 }
 func (f *Fake) Revoke(n, p string) error {

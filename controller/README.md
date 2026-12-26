@@ -14,7 +14,18 @@ Requests go to service `registry` with the verb in the envelope's `verb` field. 
 
 `registry.apps@v1`, request `{}`:
 
-    {"apps":[{"id":"org.aurora.lumen","name":"Lumen","version":"0.1.0","verbs":["resize@v1","export@v1","histogram@v1"]}]}
+    {"apps":[{"id":"org.aurora.lumen","name":"Lumen","version":"0.1.0","verbs":["resize@v1","export@v1","histogram@v1"],"atlas_columns":[{"id":"created-by","title":"Created by","type":"string","width":160,"verb":"describe@v1"}]}]}
+
+`atlas_columns` is omitted when an app declares none. It is presentation metadata only; listing a
+column does not grant filesystem access or authorize its provider verb. Atlas/provider requests
+must still pass their own caller and current-path authority checks.
+
+`registry.refresh@v1`, request `{}` (session socket only), re-reads the configured app paths and
+adds new, executable windowed apps that declare no verbs and request only `device:wayland`. A
+malformed/unreadable catalog or a new app with broader capabilities refuses the whole refresh.
+Existing app manifests and removals stay unchanged until controller restart; changed existing
+manifests are reported in `deferred`, including whether `manifest.Diff` says fresh consent is
+required, and uninstalls are listed in `removed_pending`. The CLI form is `controller refresh-apps`.
 
 `registry.verbs@v1`, request `{"accepts":"image/png"}` (`accepts` optional; omitted means all verbs of all apps):
 
@@ -26,6 +37,18 @@ Requests go to service `registry` with the verb in the envelope's `verb` field. 
      "input":{"width":"int","height":"int?"},"output":{"image":"image/*"},"capabilities":["path:~/Pictures"]}
 
 `input`/`output` are the manifest's field-to-type maps; a `?` suffix means optional.
+
+`registry.provenance.describe@v1` accepts one path or a bounded batch, request
+`{"paths":["/run/aurora/drops/17/report.pdf","/run/aurora/drops/17/photo.png"]}`:
+
+    {"scope":"paths covered by this window's current read-only file drops","descriptions":[{"path":"/run/aurora/drops/17/report.pdf","known":true,"app":"org.aurora.magick","verb":"convert@v1","domain_attested":false,"verification":"controller-claim; not independently verified","source":"..."},{"path":"/run/aurora/drops/17/photo.png","known":false}]}
+
+This domain-only bridge rejects paths outside the caller's live read-only drop and serializes the
+lookup against drop release. A batch is limited to 256 unique clean absolute guest paths, all of
+which must be covered by live read-only drops owned by the caller window. The controller resolves
+the guest paths to host index keys internally, then rewrites the responses to guest paths so host
+mount locations are not disclosed. The endpoint does not grant ongoing index access or expose
+other files' records. A one-path request retains the `description` response field for compatibility.
 
 `registry.invoke@v1`, request:
 

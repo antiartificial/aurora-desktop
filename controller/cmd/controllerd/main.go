@@ -115,7 +115,7 @@ func main() {
 		log.Printf("approval enforced: destructive/external verbs on non-ambient grants wait %s on approval.requested for approval.decide@v1 from the session socket, then are denied", *apprTimeout)
 	}
 
-	runner := domain.CLI{Bin: domain.Locate(*dbin, "")}
+	runner := domain.CLI{Bin: domain.Locate(*dbin, ""), BusSocket: *sock}
 	if err := runner.Available(); err != nil {
 		log.Printf("WARNING: domain tooling unavailable: %v", err)
 		if *require {
@@ -167,7 +167,7 @@ func main() {
 	}
 	log.Printf("registered service %q on %s", config.Service, *sock)
 
-	svc := &service.Service{Reg: reg, Inv: inv, ThemeDir: *themeDir, Actions: c,
+	svc := &service.Service{Reg: reg, Inv: inv, AppDirs: strings.Split(*appsDirs, ","), ThemeDir: *themeDir, Actions: c,
 		// The lifetime rule for surface.publish@v1: a publication ends when the
 		// bus connection that carried it is gone, and busd's client table is
 		// the only account of that (lifetime.go).

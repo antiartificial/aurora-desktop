@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -21,14 +22,17 @@ func SockDir(name string) string {
 	return filepath.Join(rt, "aurora", "domains", name)
 }
 
-// HasNet reports whether any net grant exists.
+// HasNet reports whether the domain should receive the observable network
+// proxy. Every sandbox gets the proxy: with no explicit net grants its policy
+// is permissive, and with grants the proxy enforces the declared host list.
 func HasNet(m *Meta) bool {
-	for _, g := range m.Grants {
-		if g.Kind == "net" {
-			return true
-		}
-	}
-	return false
+	return true
+}
+
+func (s Store) sandboxCABundle(name string) (string, error) {
+	dirs := s.caBundleDirectories()
+	return buildCABundle(s.caBundlePath(), dirs,
+		filepath.Join(SockDir(name), "ca-bundle.pem"))
 }
 
 // BwrapArgs builds the bubblewrap argument vector (without the command). With
@@ -36,15 +40,27 @@ func HasNet(m *Meta) bool {
 // uid.go): it makes no user namespace of its own, and the payload drops to the
 // domain's subuid via setpriv instead of bwrap's --cap-drop.
 func (s Store) BwrapArgs(m *Meta, ownUID bool) []string {
+	bundle, err := s.sandboxCABundle(m.Name)
+	if err != nil {
+		bundle = s.caBundlePath()
+	}
+	return s.bwrapArgs(m, ownUID, bundle)
+}
+
+func (s Store) bwrapArgs(m *Meta, ownUID bool, bundlePath string) []string {
 	a := []string{"--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
 		"--die-with-parent", "--new-session", "--hostname", m.Name}
 	if !ownUID {
 		a = append(a, "--unshare-user", "--cap-drop", "ALL")
 	}
-	// ALWAYS --unshare-net (decision 0015). A net grant no longer shares the host
-	// network: it lets the domain ask the host-side proxy (netproxy.go) for the
-	// granted names, through a unix socket, and nothing else.
+	// ALWAYS --unshare-net. Each domain can only use the host-side proxy
+	// (netproxy.go), which is observable and applies either permissive default
+	// policy or an explicit host-grant allowlist.
 	hasNet := HasNet(m)
+	caBundle := ""
+	type caDirectoryMount struct{ source, guest string }
+	caDirectoryMounts := []caDirectoryMount{}
+	caDirectoryTargets := []string{}
 	a = append(a, "--unshare-net")
 	// minimal read-only system: /usr plus the merged-usr links
 	a = append(a, "--ro-bind", "/usr", "/usr")
@@ -59,15 +75,54 @@ func (s Store) BwrapArgs(m *Meta, ownUID bool) []string {
 	a = append(a, "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp")
 	etc := []string{"passwd", "group", "ld.so.cache", "nsswitch.conf"}
 	if hasNet {
-		// certificates so TLS to a granted host verifies; no resolv.conf or hosts:
-		// the domain does not resolve names, the proxy does, and only granted ones
-		etc = append(etc, "ssl", "ca-certificates", "pki")
+		// Keep host trust material available without exposing adjacent private-key
+		// directories such as /etc/ssl/private or /etc/pki/tls/private. TLS clients
+		// also get the resolved CA bundle at a stable system certificate path.
+		// crypto-policies is an optional host TLS-policy directory used by several
+		// Linux OpenSSL builds; it is harmless when a distro lacks it.
+		etc = append(etc, "crypto-policies")
+		// Resolve the host trust bundle through the Linux adapter and expose it at
+		// one stable path, independent of the distribution's /etc/ssl layout.
+		if bundlePath != "" {
+			caBundle = bundlePath
+		}
 		if exe, err := os.Executable(); err == nil {
 			a = append(a, "--ro-bind", exe, NetFwdPath)
+		}
+		// Preserve an explicitly configured OpenSSL/GnuTLS CA directory without
+		// passing the host's environment through --clearenv. Each directory gets
+		// a stable in-domain target, and the number of targets is bounded by the
+		// Linux trust-store provider.
+		for i, source := range s.caBundleDirectories() {
+			target := filepath.Join(SockDir(m.Name), "ca-dirs", fmt.Sprint(i))
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				continue
+			}
+			guest := fmt.Sprintf("/etc/ssl/aurora-certs/dirs/%d", i)
+			caDirectoryMounts = append(caDirectoryMounts, caDirectoryMount{source, guest})
 		}
 	}
 	for _, f := range etc {
 		a = append(a, "--ro-bind-try", "/etc/"+f, "/etc/"+f)
+	}
+	// Binding individual files into a minimal root makes bubblewrap synthesize
+	// /etc with private parent permissions. Restore the conventional searchable
+	// directory mode so the domain's subordinate uid can read the mounted public
+	// configuration files; only the explicitly mounted entries are present.
+	a = append(a, "--chmod", "0755", "/etc")
+	if hasNet {
+		// Mount only public trust-store locations. Binding /etc/ssl or /etc/pki
+		// wholesale would also expose private keys stored in sibling directories.
+		for _, path := range []string{
+			"/etc/ssl/certs",
+			"/etc/ssl/cert.pem",
+			"/etc/ssl/ca-bundle.pem",
+			"/etc/pki/ca-trust",
+			"/etc/pki/tls/certs",
+			"/etc/ca-certificates",
+		} {
+			a = append(a, "--ro-bind-try", path, path)
+		}
 	}
 	for _, g := range m.Grants {
 		if g.Kind != "path" {
@@ -80,9 +135,75 @@ func (s Store) BwrapArgs(m *Meta, ownUID bool) []string {
 		a = append(a, flag, g.Path, g.Path)
 	}
 	for _, sd := range Subdirs {
-		a = append(a, "--bind", filepath.Join(s.Dir(m.Name), sd), "/domain/"+sd)
+		source := filepath.Join(s.Dir(m.Name), sd)
+		if sd == "config" && m.AppConfig != "" {
+			source = filepath.Join(s.Root, "app-config", m.AppConfig)
+		}
+		a = append(a, "--bind", source, "/domain/"+sd)
 	}
 	a = append(a, "--bind", SockDir(m.Name), "/run/aurora")
+	// Public trust roots are exposed at conventional certificate paths instead
+	// of below the mode-0700 per-domain runtime directory. /etc and /etc/ssl stay
+	// searchable by the app uid, while each selected host bundle remains read-only.
+	if caBundle != "" || len(caDirectoryMounts) > 0 {
+		a = append(a, "--chmod", "0755", "/etc/ssl")
+		a = append(a, "--dir", "/etc/ssl/aurora-certs")
+		if len(caDirectoryMounts) > 0 {
+			a = append(a, "--dir", "/etc/ssl/aurora-certs/dirs")
+			for _, mount := range caDirectoryMounts {
+				a = append(a, "--dir", mount.guest)
+			}
+		}
+	}
+	if caBundle != "" {
+		a = append(a, "--ro-bind", caBundle, "/etc/ssl/cert.pem")
+	}
+	for _, mount := range caDirectoryMounts {
+		a = append(a, "--ro-bind", mount.source, mount.guest)
+		caDirectoryTargets = append(caDirectoryTargets, mount.guest)
+	}
+	// User-installed fonts are part of the desktop's normal presentation data. Keep them
+	// available to sandboxed clients as read-only directories, without exposing the rest of
+	// XDG_DATA_HOME or the user's home. The targets live inside the already-bound per-domain
+	// runtime directory and the renderer scans /run/aurora/fonts in addition to system roots.
+	fontRoot := filepath.Join(SockDir(m.Name), "fonts")
+	if os.MkdirAll(fontRoot, 0o700) == nil {
+		fontIndex := 0
+		seenFonts := make(map[string]struct{})
+		allowedRoots := userFontRoots()
+		for _, source := range userFontDirs() {
+			resolved, err := filepath.EvalSymlinks(source)
+			if err != nil {
+				continue
+			}
+			resolved, err = filepath.Abs(resolved)
+			if err != nil {
+				continue
+			}
+			// A conventional font path may itself be a symlink. Resolve it before
+			// mounting and refuse targets outside HOME or an explicitly configured
+			// XDG_DATA_HOME; otherwise a font-directory symlink could expose an
+			// unrelated host directory to every sandboxed app.
+			if !pathWithinAnyRoot(resolved, allowedRoots) {
+				continue
+			}
+			if _, duplicate := seenFonts[resolved]; duplicate {
+				continue
+			}
+			st, err := os.Stat(resolved)
+			if err != nil || !st.IsDir() {
+				continue
+			}
+			target := filepath.Join(fontRoot, fmt.Sprintf("%d", fontIndex))
+			if os.MkdirAll(target, 0o700) != nil {
+				continue
+			}
+			a = append(a, "--ro-bind", resolved,
+				filepath.Join("/run/aurora/fonts", fmt.Sprintf("%d", fontIndex)))
+			seenFonts[resolved] = struct{}{}
+			fontIndex++
+		}
+	}
 	devArgs, devEnv := DeviceArgs(m)
 	a = append(a, devArgs...)
 	a = append(a, "--clearenv",
@@ -102,14 +223,118 @@ func (s Store) BwrapArgs(m *Meta, ownUID bool) []string {
 		"--setenv", "AURORA_BUS_SOCK", "/run/aurora/bus.sock",
 		"--setenv", "TERM", termOr(),
 		"--chdir", "/domain/data")
+	// The terminal is the only first-party app that needs the user's selected
+	// command interpreter. Keep the rest of the sandbox environment scrubbed;
+	// pass SHELL only when its resolved executable is inside the read-only /usr
+	// tree this domain actually receives.
+	if m.AppID == "org.aurora.terminal" {
+		if shell := terminalShell(); shell != "" {
+			a = append(a, "--setenv", "SHELL", shell)
+		}
+	}
+	if m.AppConfig != "" {
+		a = append(a, "--setenv", "AURORA_APP_CONFIG_SHARED", "1")
+	}
 	if hasNet {
 		px := "http://" + NetFwdAddr
 		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
 			a = append(a, "--setenv", k, px)
 		}
 		a = append(a, "--setenv", "NO_PROXY", "", "--setenv", "no_proxy", "")
+		if caBundle != "" {
+			// SSL_CERT_FILE is used by Go and OpenSSL-based clients, including
+			// OpenSSL-backed curl. Do not set CURL_CA_BUNDLE as well: curl 8.23
+			// on the development host rejects this same bundle through that
+			// variable (error 77), but accepts SSL_CERT_FILE and proceeds to TLS.
+			a = append(a, "--setenv", "SSL_CERT_FILE", "/etc/ssl/cert.pem",
+				"--setenv", "REQUESTS_CA_BUNDLE", "/etc/ssl/cert.pem",
+				"--setenv", "GIT_SSL_CAINFO", "/etc/ssl/cert.pem",
+				"--setenv", "NODE_EXTRA_CA_CERTS", "/etc/ssl/cert.pem")
+		}
+		if len(caDirectoryTargets) > 0 {
+			a = append(a, "--setenv", "SSL_CERT_DIR", strings.Join(caDirectoryTargets, string(os.PathListSeparator)))
+		}
 	}
 	return append(a, devEnv...)
+}
+
+func terminalShell() string {
+	shell := os.Getenv("SHELL")
+	if !filepath.IsAbs(shell) {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(shell)
+	if err != nil {
+		return ""
+	}
+	resolved, err = filepath.Abs(resolved)
+	if err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel("/usr", resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return ""
+	}
+	return resolved
+}
+
+func userFontRoots() []string {
+	var roots []string
+	home := os.Getenv("HOME")
+	if home != "" {
+		if resolved, err := filepath.EvalSymlinks(home); err == nil {
+			if absolute, err := filepath.Abs(resolved); err == nil {
+				roots = append(roots, absolute)
+			}
+		}
+	}
+	if configured := os.Getenv("XDG_DATA_HOME"); configured != "" {
+		if resolved, err := filepath.EvalSymlinks(configured); err == nil {
+			if absolute, err := filepath.Abs(resolved); err == nil {
+				roots = append(roots, absolute)
+			}
+		}
+	}
+	return roots
+}
+
+func pathWithinAnyRoot(path string, roots []string) bool {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			continue
+		}
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return true
+		}
+	}
+	return false
+}
+
+// userFontDirs returns only conventional per-user font directories. Applications
+// can render with installed fonts without gaining access to the user's other data.
+func userFontDirs() []string {
+	home := os.Getenv("HOME")
+	if home == "" {
+		return nil
+	}
+	dataHome := os.Getenv("XDG_DATA_HOME")
+	if dataHome == "" {
+		dataHome = filepath.Join(home, ".local", "share")
+	}
+	return []string{
+		filepath.Join(dataHome, "fonts"),
+		filepath.Join(home, ".local", "share", "fonts"),
+		filepath.Join(home, ".fonts"),
+	}
 }
 
 func termOr() string {
@@ -122,6 +347,18 @@ func termOr() string {
 // Run executes argv inside the domain and returns its exit code.
 // Warnings (e.g. unenforced limits) are written to stderr.
 func (s Store) Run(name string, argv []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return s.run(name, argv, stdin, stdout, stderr, true)
+}
+
+// RunTransient executes a short-lived helper in the domain without replacing
+// the namespace record of the long-lived window run. It still registers its
+// namespace with busd for the duration of the helper, so its bus connection is
+// attested, but it is not a target for later file-drop mounts.
+func (s Store) RunTransient(name string, argv []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return s.run(name, argv, stdin, stdout, stderr, false)
+}
+
+func (s Store) run(name string, argv []string, stdin io.Reader, stdout, stderr io.Writer, persistent bool) (int, error) {
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -132,12 +369,20 @@ func (s Store) Run(name string, argv []string, stdin io.Reader, stdout, stderr i
 	if len(argv) == 0 {
 		return 0, errors.New("no command given")
 	}
+	if HasNet(m) && s.caBundlePath() == "" && len(s.caBundleDirectories()) == 0 {
+		fmt.Fprintln(stderr, "domain: warning: no usable host CA bundle or CA directory was found; TLS verification may fail. Set AURORA_HOST_CA_BUNDLE, SSL_CERT_FILE, or SSL_CERT_DIR, or install the host's CA certificates.")
+	}
 	bw, err := exec.LookPath("bwrap")
 	if err != nil {
 		return 0, errors.New("bwrap not found in PATH")
 	}
 	if err := os.MkdirAll(SockDir(name), 0o700); err != nil {
 		return 0, err
+	}
+	bundle, caErr := s.sandboxCABundle(name)
+	if caErr != nil {
+		fmt.Fprintf(stderr, "domain: warning: could not combine configured CA-directory certificates into the compatibility bundle: %v\n", caErr)
+		bundle = s.caBundlePath()
 	}
 	for _, g := range m.Grants {
 		if g.Kind == "path" {
@@ -171,17 +416,17 @@ func (s Store) Run(name string, argv []string, stdin io.Reader, stdout, stderr i
 	} else {
 		own = true
 	}
-	args := append([]string{"--info-fd", "3", "--block-fd", "4"}, s.BwrapArgs(m, own)...)
+	args := append([]string{"--info-fd", "3", "--block-fd", "4"}, s.bwrapArgs(m, own, bundle)...)
 	full := append(append([]string{bw}, args...), "--")
 	if own {
-		pre, err1 := usernsPrefix(m)
-		drop, err2 := privDrop(m)
-		if err1 != nil || err2 != nil {
-			return 0, fmt.Errorf("per-domain uid: %v %v", err1, err2)
+		drop, err := privDrop(m)
+		if err != nil {
+			return 0, fmt.Errorf("per-domain uid: %v", err)
 		}
-		// unshare maps the ids and execs bwrap as namespace root; bwrap execs
-		// setpriv in the sandbox, which becomes the subuid and execs the payload.
-		full = append(append(pre, full...), drop...)
+		// The user namespace bootstrap installs its two-range map with
+		// newuidmap/newgidmap before it execs bubblewrap as namespace root.
+		// bwrap then execs setpriv in the sandbox as the domain's subuid.
+		full = append(full, drop...)
 	}
 	if HasNet(m) {
 		stop, err := s.startNetProxy(m, stderr)
@@ -192,6 +437,14 @@ func (s Store) Run(name string, argv []string, stdin io.Reader, stdout, stderr i
 		full = append(full, NetFwdPath, NetFwdCmd, "--")
 	}
 	full = append(full, argv...)
+	var gate *usernsGate
+	if own {
+		var err error
+		full, gate, err = usernsCommand(full)
+		if err != nil {
+			return 0, fmt.Errorf("per-domain uid: %w", err)
+		}
+	}
 	cmd := exec.Command(full[0], full[1:]...)
 	cmd.ExtraFiles = []*os.File{infoW, blockR}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
@@ -213,13 +466,17 @@ func (s Store) Run(name string, argv []string, stdin io.Reader, stdout, stderr i
 		defer syscall.Close(fd)
 		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd}
 	}
-	err = cmd.Start()
+	if gate != nil {
+		err = startMapped(cmd, gate)
+	} else {
+		err = cmd.Start()
+	}
 	infoW.Close()
 	blockR.Close()
 	if err != nil {
 		return 0, err
 	}
-	unregister := s.recordRun(name, infoR, stderr)
+	unregister := s.recordRun(name, infoR, stderr, persistent)
 	blockW.Close() // release the payload
 	err = cmd.Wait()
 	unregister()

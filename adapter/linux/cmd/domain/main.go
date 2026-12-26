@@ -14,25 +14,32 @@ import (
 const usage = `usage: domain <command> [args]
 
   create <name>                         create a domain (btrfs subvolumes if available)
-  run <name> -- <cmd...>                run a command inside the domain
+  app-config <name> <app-id>            mount persistent XDG_CONFIG_HOME for an opted-in app
+  app-identity <name> <app-id>          bind the validated manifest identity without shared config
+  run [--transient] <name> -- <cmd...> run a command inside the domain
   grant <name> <path> [--ro|--rw] [--exact]
                                         grant one file or directory (default --ro); --exact binds
                                         the path as given and refuses it unless already canonical
-  grant <name> --net <host>             let the domain reach one host by name, through a host-side proxy
+  grant <name> --net <host>             restrict proxy access to this host (and other listed hosts)
                                         (the domain keeps an empty network namespace; no wildcards, no ports)
   grant <name> --device <class>         grant a device: gpu (render node) or wayland (the compositor socket)
   revoke <name> --device <class>        remove a device grant
   revoke <name> <path>                  remove a path grant
   revoke <name> --net <host>            remove a net grant
+  net-profile <name> list               show the app profile's observed-host blocks
+  net-profile <name> block <host>       block a host for every window of the app
+  net-profile <name> unblock <host>     remove a host block
+  net-profile <name> clear              remove the app's optional block profile
   list                                  list domains
   show <name>                           grants, storage paths, limits, snapshots
   snapshot <name> [--tag t]             btrfs snapshot of data/config/cache
   rollback <name> <snapshot>            restore a snapshot
   limit <name> [--memory 512M] [--pids N] [--cpu PCT]   cgroup2 limits
+  terminate <name>                     kill every process in the domain cgroup
   destroy <name> [--keep-data]          remove the domain
   exec-id <name>                        print the attested domain identity
   cgroup <name>                         print the domain's cgroup (as /proc/<pid>/cgroup shows it); the bus attests membership
-  nsid <name>                           print the namespaces (type:inode) of the domain's live run; the bus attests them too
+  nsid <name>                           print the namespaces (type:inode) of the long-lived run; the bus attests them too
   uid <name>                            print the host uid (a subordinate uid) the domain's processes run as; the bus attests it
   drop <name> <path> [--ro|--rw]        mount one canonical file or directory into the RUNNING domain at
                                         /run/aurora/drops/<n>/<name> (read-only by default); prints one JSON line
@@ -98,14 +105,37 @@ func main() {
 		}
 		fmt.Printf("created domain %s (id %s)\n  path: %s\n  %s\n", m.Name, m.ID, st.Dir(m.Name), note)
 	case "run":
-		if len(args) < 3 || args[1] != "--" {
-			die("usage: domain run <name> -- <command...>")
+		transient := false
+		if len(args) > 0 && args[0] == "--transient" {
+			transient = true
+			args = args[1:]
 		}
-		code, err := st.Run(args[0], args[2:], os.Stdin, os.Stdout, os.Stderr)
+		if len(args) < 3 || args[1] != "--" {
+			die("usage: domain run [--transient] <name> -- <command...>")
+		}
+		var code int
+		var err error
+		if transient {
+			code, err = st.RunTransient(args[0], args[2:], os.Stdin, os.Stdout, os.Stderr)
+		} else {
+			code, err = st.Run(args[0], args[2:], os.Stdin, os.Stdout, os.Stderr)
+		}
 		if err != nil {
 			die("%v", err)
 		}
 		os.Exit(code)
+	case "app-config":
+		pos := parse(fs, args)
+		need(pos, 2, "app-config <name> <app-id>")
+		if err := st.UseAppConfig(pos[0], pos[1]); err != nil {
+			die("%v", err)
+		}
+	case "app-identity":
+		pos := parse(fs, args)
+		need(pos, 2, "app-identity <name> <app-id>")
+		if err := st.BindAppIdentity(pos[0], pos[1]); err != nil {
+			die("%v", err)
+		}
 	case "grant":
 		ro, rw := fs.Bool("ro", false, "read-only (default)"), fs.Bool("rw", false, "read-write")
 		net := fs.String("net", "", "network host to grant")
@@ -117,7 +147,7 @@ func main() {
 			if err := st.GrantNet(pos[0], *net); err != nil {
 				die("%v", err)
 			}
-			fmt.Printf("granted net %s to %s\n  enforced by name: the domain has no network of its own, only a proxy that allows the granted hosts.\n  Raw sockets, other names and hard-coded IPs get nothing (decision 0015).\n", *net, pos[0])
+			fmt.Printf("granted net %s to %s\n  restricted mode is active: the domain has no direct network, and the proxy allows only listed hosts.\n  Raw sockets and unlisted names get nothing (decision 0015).\n", *net, pos[0])
 			return
 		}
 		if *device != "" {
@@ -200,6 +230,57 @@ func main() {
 		pos := parse(fs, args)
 		need(pos, 1, "show <name>")
 		show(st, pos[0])
+	case "net-profile":
+		pos := parse(fs, args)
+		if len(pos) < 2 || len(pos) > 3 {
+			die("expected net-profile <domain> list|block <host>|unblock <host>|clear")
+		}
+		m, err := st.Load(pos[0])
+		if err != nil {
+			die("%v", err)
+		}
+		if m.AppID == "" {
+			die("domain %q has no manifest-bound app identity; launch it through controllerd first", m.Name)
+		}
+		switch pos[1] {
+		case "list":
+			if len(pos) != 2 {
+				die("net-profile <domain> list takes no host")
+			}
+			profile, err := st.LoadNetProfile(m.AppID)
+			if err != nil {
+				die("%v", err)
+			}
+			fmt.Printf("app: %s\n", m.AppID)
+			if profile == nil || len(profile.Blocked) == 0 {
+				fmt.Println("blocked hosts: (none; no app block profile)")
+				return
+			}
+			fmt.Println("blocked hosts:")
+			for _, host := range profile.Blocked {
+				fmt.Printf("  %s\n", host)
+			}
+		case "block":
+			need(pos, 3, "net-profile <domain> block <host>")
+			if err := st.BlockNet(m.Name, pos[2]); err != nil {
+				die("%v", err)
+			}
+			fmt.Printf("blocked %s for app %s (applies to running windows on their next request)\n", pos[2], m.AppID)
+		case "unblock":
+			need(pos, 3, "net-profile <domain> unblock <host>")
+			if err := st.UnblockNet(m.Name, pos[2]); err != nil {
+				die("%v", err)
+			}
+			fmt.Printf("unblocked %s for app %s\n", pos[2], m.AppID)
+		case "clear":
+			need(pos, 2, "net-profile <domain> clear")
+			if err := st.ClearNetProfile(m.Name); err != nil {
+				die("%v", err)
+			}
+			fmt.Printf("cleared network profile for app %s\n", m.AppID)
+		default:
+			die("unknown net-profile action %q", pos[1])
+		}
 	case "snapshot":
 		tag := fs.String("tag", "", "snapshot tag")
 		pos := parse(fs, args)
@@ -236,6 +317,16 @@ func main() {
 		} else {
 			fmt.Printf("destroyed %s\n", pos[0])
 		}
+	case "terminate":
+		pos := parse(fs, args)
+		need(pos, 1, "terminate <name>")
+		if _, err := st.Load(pos[0]); err != nil {
+			die("%v", err)
+		}
+		if err := dom.KillCgroup(pos[0]); err != nil {
+			die("%v", err)
+		}
+		fmt.Printf("terminated processes in %s\n", pos[0])
 	case "exec-id":
 		pos := parse(fs, args)
 		need(pos, 1, "exec-id <name>")
@@ -297,6 +388,23 @@ func show(st dom.Store, name string) {
 		die("%v", err)
 	}
 	fmt.Printf("name:      %s\nid:        %s\nexec-id:   %s\ncreated:   %s\nstorage:   %s\n", m.Name, m.ID, dom.ExecID(m), m.Created.Format("2006-01-02 15:04:05Z"), storage(m))
+	if m.AppID != "" {
+		fmt.Printf("app id:    %s\n", m.AppID)
+	}
+	if dom.IsNetRestricted(m) {
+		fmt.Println("network:   restricted (explicit host allowlist; an empty list denies all)")
+	} else {
+		fmt.Println("network:   permissive (through the observable host proxy)")
+	}
+	if m.AppID != "" {
+		profile, err := st.LoadNetProfile(m.AppID)
+		if err != nil {
+			die("cannot read network profile: %v", err)
+		}
+		if profile != nil {
+			fmt.Printf("network profile: %s (%d blocked hosts)\n", m.AppID, len(profile.Blocked))
+		}
+	}
 	for _, sd := range dom.Subdirs {
 		fmt.Printf("  %-7s  %s\n", sd, st.Dir(name)+"/"+sd)
 	}

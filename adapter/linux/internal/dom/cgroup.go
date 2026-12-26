@@ -1,11 +1,13 @@
 package dom
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // LimitResult reports whether one controller's limit is actually enforced.
@@ -98,6 +100,23 @@ func removeCgroup(name string) {
 		_ = os.Remove(d)
 		_ = os.Remove(filepath.Dir(d)) // only succeeds when no domain cgroups remain
 	}
+}
+
+// KillCgroup terminates every process in a domain's cgroup. It uses cgroup v2's
+// atomic cgroup.kill control rather than signaling PIDs read from cgroup.procs,
+// which could be reused between enumeration and signal delivery.
+func KillCgroup(name string) error {
+	dir, err := CgroupDir(name)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cgroup.kill"), []byte("1"), 0); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EOPNOTSUPP) {
+			return fmt.Errorf("kernel does not support atomic cgroup termination for %s: %w", name, err)
+		}
+		return fmt.Errorf("write cgroup.kill: %w", err)
+	}
+	return nil
 }
 
 func enable(dir, ctrl string) error {

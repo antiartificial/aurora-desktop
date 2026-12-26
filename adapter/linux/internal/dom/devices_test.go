@@ -2,12 +2,25 @@ package dom
 
 import (
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func joined(a []string) string { return strings.Join(a, " ") }
+
+type testCABundle string
+
+func (p testCABundle) BundlePath() string { return string(p) }
+
+type testCAStore struct {
+	bundle string
+	dirs   []string
+}
+
+func (p testCAStore) BundlePath() string          { return p.bundle }
+func (p testCAStore) BundleDirectories() []string { return p.dirs }
 
 func TestNoDeviceGrantNoDeviceArgs(t *testing.T) {
 	s := Store{Root: t.TempDir()}
@@ -17,6 +30,93 @@ func TestNoDeviceGrantNoDeviceArgs(t *testing.T) {
 		if strings.Contains(got, bad) {
 			t.Fatalf("ungranted domain's argv contains %q: %s", bad, got)
 		}
+	}
+}
+
+func TestCABundleEnvironmentSupportsOpenSSLBackedCurl(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	s := Store{Root: t.TempDir(), CABundles: testCABundle("/host/public-ca.pem")}
+	m := &Meta{Name: "ca-test", Grants: []Grant{}}
+	if err := os.MkdirAll(SockDir(m.Name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := s.BwrapArgs(m, false)
+	values := make(map[string]string)
+	for i := 0; i+2 < len(a); i++ {
+		if a[i] == "--setenv" {
+			values[a[i+1]] = a[i+2]
+		}
+	}
+	if got := values["SSL_CERT_FILE"]; got != "/etc/ssl/cert.pem" {
+		t.Fatalf("SSL_CERT_FILE = %q, want the mounted bundle", got)
+	}
+	if _, exists := values["CURL_CA_BUNDLE"]; exists {
+		t.Fatal("CURL_CA_BUNDLE overrides SSL_CERT_FILE and makes OpenSSL-backed curl reject the bundle")
+	}
+	for _, key := range []string{"REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"} {
+		if got := values[key]; got != "/etc/ssl/cert.pem" {
+			t.Errorf("%s = %q, want the mounted bundle", key, got)
+		}
+	}
+	if got := joined(a); !strings.Contains(got, "--ro-bind /host/public-ca.pem /etc/ssl/cert.pem") {
+		t.Fatalf("CA bundle must override the stable guest trust path read-only: %s", got)
+	}
+	if got := joined(a); !strings.Contains(got, "--chmod 0755 /etc") ||
+		!strings.Contains(got, "--chmod 0755 /etc/ssl") {
+		t.Fatalf("minimal etc parents must be searchable by the sandbox uid: %s", got)
+	}
+}
+
+func TestCADirectoriesUseSearchableReadOnlyGuestMounts(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	s := Store{Root: t.TempDir(), CABundles: testCAStore{bundle: "/host/public-ca.pem", dirs: []string{"/host/ca-dir"}}}
+	m := &Meta{Name: "ca-dir-test", Grants: []Grant{}}
+	if err := os.MkdirAll(SockDir(m.Name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := s.BwrapArgs(m, false)
+	got := joined(a)
+	if !strings.Contains(got, "--dir /etc/ssl/aurora-certs --dir /etc/ssl/aurora-certs/dirs --dir /etc/ssl/aurora-certs/dirs/0") {
+		t.Fatalf("CA directory target parents missing: %s", got)
+	}
+	if !strings.Contains(got, "--ro-bind /host/ca-dir /etc/ssl/aurora-certs/dirs/0") {
+		t.Fatalf("CA directory must be mounted read-only at its guest path: %s", got)
+	}
+	values := make(map[string]string)
+	for i := 0; i+2 < len(a); i++ {
+		if a[i] == "--setenv" {
+			values[a[i+1]] = a[i+2]
+		}
+	}
+	if got := values["SSL_CERT_DIR"]; got != "/etc/ssl/aurora-certs/dirs/0" {
+		t.Fatalf("SSL_CERT_DIR = %q, want the mounted CA directory", got)
+	}
+}
+
+func TestAppConfigMountIsBoundAndFlagSetAfterClearenv(t *testing.T) {
+	s := Store{Root: "/domains"}
+	m := &Meta{Name: "win-atlas", ID: "0011223344556677", AppConfig: "org.example.atlas"}
+	a := s.BwrapArgs(m, false)
+	joined := strings.Join(a, " ")
+	if !strings.Contains(joined, "--bind /domains/app-config/org.example.atlas /domain/config") {
+		t.Fatalf("app config mount missing: %s", joined)
+	}
+	clear := -1
+	for i, arg := range a {
+		if arg == "--clearenv" {
+			clear = i
+			break
+		}
+	}
+	flag := -1
+	for i, arg := range a {
+		if arg == "AURORA_APP_CONFIG_SHARED" {
+			flag = i
+			break
+		}
+	}
+	if clear < 0 || flag <= clear || flag+1 >= len(a) || a[flag+1] != "1" {
+		t.Fatalf("shared-config flag must follow --clearenv: %v", a)
 	}
 }
 

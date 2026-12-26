@@ -22,12 +22,12 @@ import (
 // payload's. pid, mnt, ipc and uts do not change at that step (verified).
 var NSTypes = []string{"pid", "mnt", "ipc", "uts"}
 
-// NSRecord is the namespace identity of the domain's most recent `domain run`
-// (kept in domain.json). Identity is PER RUN: the namespaces die with the run
-// and cannot be pinned without privilege, so the record is only meaningful
-// while PID (the sandbox's init, as seen from the host) is alive with the same
-// start time. `domain nsid` checks exactly that, so a stale record is never
-// printed and a recycled namespace inode cannot masquerade as the domain.
+// NSRecord is the namespace identity of the domain's long-lived run (kept in
+// domain.json). Identity is PER RUN: the namespaces die with the run and
+// cannot be pinned without privilege, so the record is only meaningful while
+// PID (the sandbox's init, as seen from the host) is alive with the same start
+// time. `domain nsid` checks exactly that, so a stale record is never printed
+// and a recycled namespace inode cannot masquerade as the domain.
 type NSRecord struct {
 	PID   int32             `json:"pid"`
 	Start uint64            `json:"start"` // /proc/<pid>/stat field 22
@@ -71,8 +71,9 @@ func childPID(r io.Reader) (int32, error) {
 	return 0, errors.New("bwrap reported no child pid")
 }
 
-// NSID prints the namespace identity of the domain's live run as type:inode
-// pairs, one per line.
+// NSID prints the namespace identity of the domain's recorded long-lived run
+// as type:inode pairs, one per line. Transient helpers are attested separately
+// with busd and never replace this target for controller-managed file drops.
 func (s Store) NSID(name string) ([]string, error) {
 	m, err := s.Load(name)
 	if err != nil {
@@ -100,12 +101,12 @@ func (s Store) NSID(name string) ([]string, error) {
 	return out, nil
 }
 
-// recordRun stores the run's namespace identity in domain.json and, when
-// AURORA_BUS_SOCK names a bus daemon, registers it there BEFORE the caller
-// releases the sandbox's payload, so the payload cannot connect first. The
-// returned func unregisters. Failures are warnings: without registration a
-// daemon that attests namespaces simply refuses the domain's connections.
-func (s Store) recordRun(name string, info io.Reader, warn io.Writer) func() {
+// recordRun stores a long-lived run's namespace identity in domain.json and,
+// when AURORA_BUS_SOCK names a bus daemon, registers every run there BEFORE
+// the caller releases the payload, so the payload cannot connect first.
+// Transient helpers are attested while they run but do not replace the window
+// namespace that future file drops must target. The returned func unregisters.
+func (s Store) recordRun(name string, info io.Reader, warn io.Writer, persistent bool) func() {
 	if f, ok := info.(*os.File); ok {
 		// A plain blocking read, not the netpoller: with the poller, a payload that
 		// connects and exits within ~2ms made TestRunPlacesProcessInDomainCgroup
@@ -124,9 +125,11 @@ func (s Store) recordRun(name string, info io.Reader, warn io.Writer) func() {
 		return func() {}
 	}
 	if m, err := s.Load(name); err == nil {
-		m.NS = &NSRecord{PID: pid, Start: start, IDs: ids}
-		if err := s.Save(m); err != nil {
-			fmt.Fprintf(warn, "domain: warning: cannot record namespaces: %v\n", err)
+		if persistent {
+			m.NS = &NSRecord{PID: pid, Start: start, IDs: ids}
+			if err := s.Save(m); err != nil {
+				fmt.Fprintf(warn, "domain: warning: cannot record namespaces: %v\n", err)
+			}
 		}
 		if sock := os.Getenv("AURORA_BUS_SOCK"); sock != "" {
 			p := map[string]any{"identity": ExecID(m), "pid": pid, "ns": ids}

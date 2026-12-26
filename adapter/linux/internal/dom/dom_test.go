@@ -1,9 +1,13 @@
 package dom
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +96,120 @@ func TestDefaultDomainSeesNoUserFiles(t *testing.T) {
 	}
 }
 
+func TestAppConfigIsSharedAcrossEphemeralWindowDomains(t *testing.T) {
+	st := Store{Root: filepath.Join(t.TempDir(), "domains")}
+	for _, name := range []string{"win-a", "win-b"} {
+		if _, _, err := st.Create(name); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UseAppConfig(name, "org.example.atlas"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shared := filepath.Join(st.Root, "app-config", "org.example.atlas")
+	if err := os.WriteFile(filepath.Join(shared, "state.json"), []byte("persisted"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Destroy("win-a", false); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(shared, "state.json"))
+	if err != nil || string(b) != "persisted" {
+		t.Fatalf("shared app config did not survive domain teardown: %q, %v", b, err)
+	}
+	m, err := st.Load("win-b")
+	if err != nil || m.AppConfig != "org.example.atlas" {
+		t.Fatalf("second window config binding = %+v, %v", m, err)
+	}
+	if err := st.UseAppConfig("win-b", "org.other.app"); err == nil {
+		t.Fatal("accepted rebinding to another app id")
+	}
+}
+
+func TestOperatorNetworkProfileIsSharedAcrossAppWindowsAndLivesOutsideConfig(t *testing.T) {
+	st := Store{Root: filepath.Join(t.TempDir(), "domains")}
+	for _, name := range []string{"win-atlas-a", "win-atlas-b"} {
+		if _, _, err := st.Create(name); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.BindAppIdentity(name, "org.example.atlas"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.BlockNet("win-atlas-a", "Telemetry.Example."); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := st.LoadNetProfile("org.example.atlas")
+	if err != nil || profile == nil || len(profile.Blocked) != 1 || profile.Blocked[0] != "telemetry.example" {
+		t.Fatalf("saved app profile = %+v, %v", profile, err)
+	}
+	if _, err := os.Stat(filepath.Join(st.Root, "app-config", "org.example.atlas", "network-profiles", "org.example.atlas.json")); !os.IsNotExist(err) {
+		t.Fatalf("network policy was placed in app-writable config: %v", err)
+	}
+	if err := st.UnblockNet("win-atlas-b", "telemetry.example"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.LoadNetProfile("org.example.atlas"); err != nil || got != nil {
+		t.Fatalf("last unblock should remove optional profile: %+v, %v", got, err)
+	}
+	if err := st.BlockNet("unbound", "telemetry.example"); err == nil {
+		t.Fatal("accepted per-app policy mutation without a manifest-bound app id")
+	}
+}
+
+func TestOperatorBlockUpdatesRunningProxyOnNextConnection(t *testing.T) {
+	st := Store{Root: filepath.Join(t.TempDir(), "domains")}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("AURORA_NET_RESOLVE", "tracker.example=127.0.0.1")
+	if _, _, err := st.Create("win-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.BindAppIdentity("win-a", "org.example.app"); err != nil {
+		t.Fatal(err)
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "upstream") }))
+	defer up.Close()
+	port := up.Listener.Addr().(*net.TCPAddr).Port
+	if err := os.MkdirAll(SockDir("win-a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m, err := st.Load("win-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := st.startNetProxy(m, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	request := func() (int, string) {
+		t.Helper()
+		c, err := net.Dial("unix", SockDir("win-a")+"/net.sock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		fmt.Fprintf(c, "GET http://tracker.example:%d/ HTTP/1.1\r\nHost: tracker.example:%d\r\n\r\n", port, port)
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(body)
+	}
+	if code, body := request(); code != http.StatusOK || body != "upstream" {
+		t.Fatalf("before profile block: %d %q", code, body)
+	}
+	if err := st.BlockNet("win-a", "tracker.example"); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := request(); code != http.StatusForbidden || !strings.Contains(body, "blocked by operator app profile") {
+		t.Fatalf("running proxy did not apply updated app profile: %d %q", code, body)
+	}
+}
+
 func TestGrantExactFileOnly(t *testing.T) {
 	st, scratch := sandboxed(t)
 	a, b := filepath.Join(scratch, "a.txt"), filepath.Join(scratch, "b.txt")
@@ -142,7 +260,7 @@ func TestReadOnlyAndReadWriteGrants(t *testing.T) {
 	}
 }
 
-func TestNoNetworkByDefault(t *testing.T) {
+func TestNetworkDefaultUsesProxyAndKeepsRawSocketsIsolated(t *testing.T) {
 	st, scratch := sandboxed(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -162,6 +280,9 @@ func TestNoNetworkByDefault(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	probe := fmt.Sprintf("exec 3<>/dev/tcp/127.0.0.1/%d", port)
 	st.Create("n")
+	if !HasNet(mustLoad(t, st, "n")) {
+		t.Fatal("domain without host grants was not configured for the observable proxy")
+	}
 	if code, _ := run(t, st, "n", "bash", "-c", probe); code == 0 {
 		t.Fatal("domain without net grant reached host loopback")
 	}
@@ -170,11 +291,17 @@ func TestNoNetworkByDefault(t *testing.T) {
 	if err := st.GrantNet("n", "example.org"); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.Revoke("n", "example.org", true); err != nil {
+		t.Fatal(err)
+	}
+	if NewNetPolicy(mustLoad(t, st, "n")).Allows("example.org") {
+		t.Fatal("revoking the last explicit host grant reopened permissive network access")
+	}
 	if code, _ := run(t, st, "n", "bash", "-c", probe); code == 0 {
 		t.Fatal("a net grant gave the domain the host network: a direct connect to loopback worked")
 	}
 	if _, err := st.Load("n"); err != nil || !HasNet(mustLoad(t, st, "n")) {
-		t.Fatalf("the grant was not recorded: %v", err)
+		t.Fatalf("the proxy was not configured after adding a grant: %v", err)
 	}
 }
 

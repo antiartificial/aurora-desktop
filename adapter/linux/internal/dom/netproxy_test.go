@@ -42,6 +42,43 @@ func TestPolicyIsWholeNameEquality(t *testing.T) {
 	}
 }
 
+func TestPolicyIsPermissiveWithoutExplicitHostGrants(t *testing.T) {
+	p := NewNetPolicy(&Meta{})
+	for _, host := range []string{"example.com", "127.0.0.1", "sub.example.com"} {
+		if !p.Allows(host) {
+			t.Errorf("default policy refused %q", host)
+		}
+	}
+	if got := p.Reason(); got != "permissive default" {
+		t.Fatalf("default policy reason = %q", got)
+	}
+}
+
+func TestMalformedExplicitHostGrantDoesNotFallBackToPermissive(t *testing.T) {
+	p := NewNetPolicy(&Meta{Grants: []Grant{{Kind: "net", Host: "*.example.com"}}})
+	if p.Allows("example.com") || p.Allows("sub.example.com") {
+		t.Fatal("malformed explicit grant widened to the permissive default")
+	}
+	if got := p.Reason(); got != "net grant" {
+		t.Fatalf("restricted policy reason = %q", got)
+	}
+}
+
+func TestAppProfileBlocksAndCanRestoreBasePolicy(t *testing.T) {
+	m := &Meta{}
+	p := NewNetPolicyWithProfile(m, &NetProfile{AppID: "org.example.app", Blocked: []string{"ads.example"}})
+	if p.Allows("ads.example") || !p.Blocked("ads.example") {
+		t.Fatal("profile block did not override permissive default")
+	}
+	if !p.Allows("content.example") {
+		t.Fatal("block profile unexpectedly changed the permissive default")
+	}
+	strict := NewNetPolicyWithProfile(&Meta{NetRestricted: true}, &NetProfile{AppID: "org.example.app", Blocked: []string{"a.example"}})
+	if strict.Allows("a.example") || strict.Allows("b.example") {
+		t.Fatal("profile unexpectedly widened an explicit strict domain policy")
+	}
+}
+
 // helloFor makes a real ClientHello for the given server name.
 func helloFor(t *testing.T, name string) []byte {
 	t.Helper()
@@ -118,6 +155,60 @@ func proxyFor(t *testing.T, target string, hosts ...string) (addr string, rec *r
 	return ln.Addr().String(), rec
 }
 
+func TestProxyCloseClosesAndJoinsAcceptedClients(t *testing.T) {
+	px := NewNetProxy(&Meta{Name: "shutdown"}, nil)
+	px.Timeout = 10 * time.Second
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip("no loopback")
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		px.Serve(ln)
+		close(serveDone)
+	}()
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// Leave the request head incomplete so the proxy handler remains blocked
+	// in ReadRequest until Close interrupts the accepted client socket.
+	if _, err := io.WriteString(c, "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		px.mu.Lock()
+		accepted := len(px.clients) != 0
+		px.mu.Unlock()
+		if accepted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("proxy did not register the accepted client")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		px.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not interrupt and join the blocked request handler")
+	}
+	select {
+	case <-serveDone:
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not return after its listener closed")
+	}
+}
+
 func TestProxyAllowsGrantedAndRefusesOthersByName(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, "host=%s", r.Host) }))
 	defer up.Close()
@@ -148,6 +239,146 @@ func TestProxyAllowsGrantedAndRefusesOthersByName(t *testing.T) {
 	}
 	if got := rec.all(); len(got) != 4 {
 		t.Errorf("events = %v, want one first-seen per (host, verdict)", got)
+	}
+}
+
+func TestProxyAllowsWithoutExplicitHostGrants(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "host=%s", r.Host)
+	}))
+	defer up.Close()
+	addr, _ := proxyFor(t, strings.TrimPrefix(up.URL, "http://"))
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	fmt.Fprint(c, "GET http://observed.example:8080/ HTTP/1.1\r\nHost: observed.example:8080\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "host=observed.example:8080" {
+		t.Fatalf("permissive default response = %d %q, %v", resp.StatusCode, body, err)
+	}
+}
+
+func TestProxyReloadsAppPolicyForNewConnections(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
+	defer up.Close()
+	target := strings.TrimPrefix(up.URL, "http://")
+	tcp, err := net.ResolveTCPAddr("tcp", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := NewNetPolicy(&Meta{})
+	var mu sync.Mutex
+	rec := &recorder{}
+	rep := NewNetReporter("domain:t:00112233", rec.send, time.Hour, nil)
+	px := NewNetProxy(&Meta{Name: "t"}, rep)
+	px.PolicyLoader = func() (NetPolicy, error) { mu.Lock(); defer mu.Unlock(); return policy, nil }
+	px.Resolve = func(context.Context, string) ([]net.IP, error) { return []net.IP{tcp.IP}, nil }
+	px.Dial = func(ctx context.Context, ip net.IP, port int) (net.Conn, error) { return net.Dial("tcp", target) }
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip("no loopback")
+	}
+	go px.Serve(ln)
+	t.Cleanup(func() { px.Close(); rep.Close() })
+	get := func() int {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		fmt.Fprint(c, "GET http://tracker.example/ HTTP/1.1\r\nHost: tracker.example\r\n\r\n")
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := get(); code != http.StatusOK {
+		t.Fatalf("before block status=%d", code)
+	}
+	mu.Lock()
+	policy = NewNetPolicyWithProfile(&Meta{}, &NetProfile{AppID: "org.example.app", Blocked: []string{"tracker.example"}})
+	mu.Unlock()
+	if code := get(); code != http.StatusForbidden {
+		t.Fatalf("after block status=%d", code)
+	}
+	if !strings.Contains(strings.Join(rec.all(), " "), "blocked by operator app profile") {
+		t.Fatalf("missing block attribution: %v", rec.all())
+	}
+}
+
+func TestProxyRevokesEstablishedConnectTunnelWhenAppProfileBlocksHost(t *testing.T) {
+	policy := NewNetPolicy(&Meta{})
+	var mu sync.Mutex
+	rec := &recorder{}
+	rep := NewNetReporter("domain:t:00112233", rec.send, time.Hour, nil)
+	px := NewNetProxy(&Meta{Name: "t"}, rep)
+	px.PolicyLoader = func() (NetPolicy, error) { mu.Lock(); defer mu.Unlock(); return policy, nil }
+	px.Resolve = func(context.Context, string) ([]net.IP, error) { return []net.IP{net.ParseIP("127.0.0.1")}, nil }
+	px.Dial = func(context.Context, net.IP, int) (net.Conn, error) {
+		client, upstream := net.Pipe()
+		go func() { defer upstream.Close(); _, _ = io.Copy(io.Discard, upstream) }()
+		return client, nil
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip("no loopback")
+	}
+	go px.Serve(ln)
+	t.Cleanup(func() { px.Close(); rep.Close() })
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprint(c, "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v, %v", resp, err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		px.mu.Lock()
+		active := len(px.active)
+		px.mu.Unlock()
+		if active == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CONNECT tunnel was not registered as active")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	mu.Lock()
+	policy = NewNetPolicyWithProfile(&Meta{}, &NetProfile{AppID: "org.example.app", Blocked: []string{"127.0.0.1"}})
+	mu.Unlock()
+	if err := c.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := c.Read(b[:]); err == nil {
+		t.Fatal("established CONNECT tunnel stayed open after the operator blocked its host")
+	}
+	if got := strings.Join(rec.all(), " "); !strings.Contains(got, "127.0.0.1/refused/blocked by operator app profile") {
+		t.Fatalf("missing established-tunnel revocation attribution: %v", rec.all())
 	}
 }
 
