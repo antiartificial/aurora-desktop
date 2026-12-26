@@ -32,6 +32,8 @@ type Tool struct {
 	system            bool
 	surface           bool
 	publisher         string
+	ui                bool
+	uiService         string
 }
 
 var badToolChar = regexp.MustCompile(`[^A-Za-z0-9_.-]`)
@@ -207,9 +209,87 @@ func buildSurfaceTool(app, publisher, action, label, effect string) Tool {
 	}
 }
 
+func buildUITool(service, verb string) Tool {
+	var schema map[string]any
+	var summary string
+	switch verb {
+	case "tree@v1":
+		summary = fmt.Sprintf("Read the accessibility tree of %s", service)
+		schema = map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"window": map[string]any{"type": "integer", "description": "Optional window creation index to filter to one window."},
+				"root":   map[string]any{"type": "integer", "description": "Optional view token to return only that subtree."},
+				"depth":  map[string]any{"type": "integer", "description": "Levels below the start (-1 for all, 0 for just the root)."},
+				"text":   map[string]any{"type": "boolean", "description": "Include drawn text runs (default true)."},
+			},
+			"additionalProperties": false,
+		}
+	case "node@v1":
+		summary = fmt.Sprintf("Read one accessibility tree node of %s", service)
+		schema = map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"window": map[string]any{"type": "integer", "description": "Window creation index."},
+				"token":  map[string]any{"type": "integer", "description": "View token."},
+			},
+			"required":             []string{"token", "window"},
+			"additionalProperties": false,
+		}
+	case "text@v1":
+		summary = fmt.Sprintf("Read drawn text from a view or subtree of %s", service)
+		schema = map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"window": map[string]any{"type": "integer", "description": "Window creation index."},
+				"token":  map[string]any{"type": "integer", "description": "View token."},
+				"deep":   map[string]any{"type": "boolean", "description": "Include text from descendant views in reading order."},
+			},
+			"required":             []string{"token", "window"},
+			"additionalProperties": false,
+		}
+	}
+	return Tool{
+		Name:        toolName("aurora."+service, verb),
+		Title:       verb + " (" + service + ")",
+		Description: fmt.Sprintf("%s [effect: %s]. Ephemeral read-only query; drawn window text is never logged.", summary, invoke.EffectRead),
+		InputSchema: schema,
+		Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
+		Meta: map[string]any{
+			"aurora/ui":         true,
+			"aurora/ui_service": service,
+			"aurora/verb":       verb,
+			"aurora/effect":     invoke.EffectRead,
+			"aurora/ephemeral":  true,
+		},
+		verb: verb, effect: invoke.EffectRead, ui: true, uiService: service,
+	}
+}
+
 // Tools generates the tool list for this policy, fresh from the registry on
-// every call: one tool per allowed verb, plus aurora_result.
+// every call: one tool per allowed verb, plus aurora_result. When live
+// capability inspection is active, the effective policy is refreshed from
+// InspectCaps before filtering.
 func (g *Gateway) Tools(ctx context.Context) ([]Tool, error) {
+	pol, live, err := g.resolvePolicy(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out, err := g.toolsForPolicy(ctx, pol)
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	if live {
+		g.cache = nil
+	} else {
+		g.cache, g.cacheAt = out, time.Now()
+	}
+	g.mu.Unlock()
+	return out, nil
+}
+
+func (g *Gateway) toolsForPolicy(ctx context.Context, pol *Policy) ([]Tool, error) {
 	verbs, err := g.Ctl.Verbs(ctx)
 	if err != nil {
 		return nil, err
@@ -217,7 +297,7 @@ func (g *Gateway) Tools(ctx context.Context) ([]Tool, error) {
 	var out []Tool
 	seen := map[string]bool{}
 	for _, v := range verbs {
-		if !g.Policy.Allows(v.App, v.Effect) {
+		if !pol.Allows(v.App, v.Effect) {
 			continue
 		}
 		d, err := g.Ctl.Describe(ctx, v.App, v.Name)
@@ -245,7 +325,7 @@ func (g *Gateway) Tools(ctx context.Context) ([]Tool, error) {
 				case invoke.EffectWrite:
 					policyEffect = invoke.EffectDestructive
 				}
-				if !g.Policy.Allows(d.App, policyEffect) || d.Publisher == "" {
+				if !pol.Allows(d.App, policyEffect) || d.Publisher == "" {
 					continue
 				}
 				t := buildSurfaceTool(d.App, d.Publisher, a.ID, a.Label, a.Effect)
@@ -257,7 +337,7 @@ func (g *Gateway) Tools(ctx context.Context) ([]Tool, error) {
 			}
 		}
 	}
-	if len(g.Policy.SystemVerbs) > 0 {
+	if len(pol.SystemVerbs) > 0 {
 		sc, ok := g.Ctl.(SystemController)
 		if !ok {
 			return nil, fmt.Errorf("controller does not support system verbs requested by policy")
@@ -267,7 +347,7 @@ func (g *Gateway) Tools(ctx context.Context) ([]Tool, error) {
 			return nil, fmt.Errorf("list system verbs: %w", err)
 		}
 		for _, v := range systemVerbs {
-			if !g.Policy.AllowsSystem(v.Name) {
+			if !pol.AllowsSystem(v.Name) {
 				continue
 			}
 			if v.Effect != invoke.EffectRead {
@@ -281,10 +361,20 @@ func (g *Gateway) Tools(ctx context.Context) ([]Tool, error) {
 			out = append(out, t)
 		}
 	}
+	for _, svc := range pol.UIServices {
+		if !pol.AllowsUI(svc) {
+			continue
+		}
+		for _, verb := range allowedUIVerbs {
+			t := buildUITool(svc, verb)
+			for seen[t.Name] {
+				t.Name += "_"
+			}
+			seen[t.Name] = true
+			out = append(out, t)
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	out = append(out, resultTool())
-	g.mu.Lock()
-	g.cache, g.cacheAt = out, time.Now()
-	g.mu.Unlock()
 	return out, nil
 }

@@ -7,6 +7,7 @@ replace github.com/antiartificial/aurora/bus => ../bus
 require (
 	github.com/antiartificial/aurora/bus v0.0.0
 	github.com/antiartificial/aurora/contracts/invoke v0.0.0
+	github.com/antiartificial/aurora/contracts/object v0.0.0
 	github.com/antiartificial/aurora/contracts/surface v0.0.0
 	github.com/antiartificial/aurora/registry v0.0.0
 )

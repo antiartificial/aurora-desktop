@@ -49,6 +49,20 @@ type SurfaceController interface {
 	Act(ctx context.Context, app, publisher, action, input, gatewayCallID string, wait time.Duration) (json.RawMessage, error)
 }
 
+// CapController is the optional live capability inspection surface. When wired
+// on Gateway, the gateway refreshes its effective policy from busd's handle
+// table on Tools() and Call() entry.
+type CapController interface {
+	InspectCaps(ctx context.Context) ([]CapHandle, error)
+}
+
+// UIController is the optional read-only accessibility tree surface (ADR 0017).
+// Calls to ui.* services must be ephemeral so drawn window text never enters
+// the bus log.
+type UIController interface {
+	CallUI(ctx context.Context, service, verb string, args map[string]any) (json.RawMessage, error)
+}
+
 type SystemVerb struct {
 	Name           string `json:"name"`
 	Effect         string `json:"effect"`
@@ -178,6 +192,56 @@ func (b *BusConn) Act(ctx context.Context, app, publisher, action, input, gatewa
 
 func (b *BusConn) WatchApprovals(ctx context.Context) (<-chan invoke.ApprovalRequest, error) {
 	return b.apr.WatchApprovals(ctx)
+}
+
+// InspectCaps queries bus.inspect@v1 for the daemon's live capability handle table.
+func (b *BusConn) InspectCaps(ctx context.Context) ([]CapHandle, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+	raw, err := b.c.Control(ctx, "bus.inspect@v1", nil)
+	if err != nil {
+		return nil, err
+	}
+	var reply struct {
+		Handles []CapHandle `json:"handles"`
+	}
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return nil, fmt.Errorf("bus.inspect@v1 reply: %w", err)
+	}
+	return reply.Handles, nil
+}
+
+// CallUI sends an ephemeral read-only request to an application's ui.* service.
+func (b *BusConn) CallUI(ctx context.Context, service, verb string, args map[string]any) (json.RawMessage, error) {
+	if !validUIService(service) {
+		return nil, fmt.Errorf("invalid ui service %q", service)
+	}
+	if !isAllowedUIVerb(verb) {
+		return nil, fmt.Errorf("unsupported ui verb %q", verb)
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	payload, err := json.Marshal(args)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+	r, err := b.c.Call(ctx, proto.Envelope{
+		To:        service,
+		Verb:      verb,
+		Payload:   payload,
+		Ephemeral: true,
+	})
+	if err != nil {
+		var remote *client.RemoteError
+		if errors.As(err, &remote) {
+			return nil, &invoke.Error{Verb: verb, Msg: remote.Code, Detail: remote.Message}
+		}
+		return nil, err
+	}
+	return json.RawMessage(r.Payload), nil
 }
 
 // Publish sends a logged (non-ephemeral) event.

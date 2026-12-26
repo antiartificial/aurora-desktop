@@ -31,6 +31,7 @@ type fakeSurfaceCtl struct {
 	surfaces []surface.Descriptor
 	acts     []surfaceActCall
 	reply    json.RawMessage
+	actFn    func(app, publisher, action, input, gatewayCallID string) (json.RawMessage, error)
 }
 
 type surfaceActCall struct {
@@ -40,9 +41,66 @@ type surfaceActCall struct {
 func (f *fakeSurfaceCtl) Surfaces(context.Context) ([]surface.Descriptor, error) {
 	return f.surfaces, nil
 }
-func (f *fakeSurfaceCtl) Act(_ context.Context, app, publisher, action, input, _ string, _ time.Duration) (json.RawMessage, error) {
+func (f *fakeSurfaceCtl) Act(_ context.Context, app, publisher, action, input, gatewayCallID string, _ time.Duration) (json.RawMessage, error) {
+	f.mu.Lock()
 	f.acts = append(f.acts, surfaceActCall{app, publisher, action, input})
-	return f.reply, nil
+	fn := f.actFn
+	reply := f.reply
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(app, publisher, action, input, gatewayCallID)
+	}
+	return reply, nil
+}
+
+type fakeCapCtl struct {
+	*fakeCtl
+	capMu   sync.Mutex
+	handles []CapHandle
+	capErr  error
+}
+
+func (f *fakeCapCtl) InspectCaps(context.Context) ([]CapHandle, error) {
+	f.capMu.Lock()
+	defer f.capMu.Unlock()
+	if f.capErr != nil {
+		return nil, f.capErr
+	}
+	out := make([]CapHandle, len(f.handles))
+	copy(out, f.handles)
+	return out, nil
+}
+
+func (f *fakeCapCtl) setHandles(hs []CapHandle) {
+	f.capMu.Lock()
+	f.handles = hs
+	f.capMu.Unlock()
+}
+
+type uiCallRecord struct {
+	service, verb string
+	args          map[string]any
+}
+
+type fakeUICtl struct {
+	*fakeCtl
+	uiMu    sync.Mutex
+	calls   []uiCallRecord
+	replies map[string]json.RawMessage
+	uiErr   error
+}
+
+func (f *fakeUICtl) CallUI(_ context.Context, service, verb string, args map[string]any) (json.RawMessage, error) {
+	f.uiMu.Lock()
+	defer f.uiMu.Unlock()
+	f.calls = append(f.calls, uiCallRecord{service: service, verb: verb, args: args})
+	if f.uiErr != nil {
+		return nil, f.uiErr
+	}
+	if r, ok := f.replies[service+"/"+verb]; ok {
+		return r, nil
+	}
+	return json.RawMessage(`{"schema":"aurora.ui.tree/1","windows":[]}`), nil
 }
 
 func (f *fakeCtl) Verbs(context.Context) ([]invoke.Verb, error) { return f.verbs, nil }
@@ -498,4 +556,334 @@ func TestMCPProtocol(t *testing.T) {
 	}
 	cw.Close()
 	<-done
+}
+
+func TestLiveCapabilityRevocationRemovesToolsAndRefusesCalls(t *testing.T) {
+	g, f, _, root := rig(t)
+	png := mk(t, filepath.Join(root, "a.png"), "x")
+	holder := "domain:agent-live:1234"
+	capCtl := &fakeCapCtl{
+		fakeCtl: f,
+		handles: []CapHandle{
+			{ID: "c1", Resource: "file:" + root, Rights: "read", Holder: holder, Minter: "uid1000:controllerd"},
+			{ID: "c2", Resource: "service:app.a", Rights: "use", Holder: holder, Minter: "uid1000:controllerd"},
+			{ID: "c3", Resource: "ui:read:ui.kitchensink", Rights: "read", Holder: holder, Minter: "uid1000:controllerd"},
+		},
+	}
+	g.Ctl = capCtl
+	g.CapHolder = holder
+	g.BasePolicy = &Policy{
+		Label:      "live-agent",
+		Apps:       []string{"app.a"},
+		Effects:    []string{"read", "write"},
+		Roots:      []string{root},
+		UIServices: []string{"ui.kitchensink"},
+	}
+
+	tools, err := g.Tools(context.Background())
+	if err != nil {
+		t.Fatalf("Tools before revocation: %v", err)
+	}
+	has := func(ts []Tool, name string) bool {
+		for _, tl := range ts {
+			if tl.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(tools, "app.a.identify_v1") || !has(tools, "aurora.ui.kitchensink.tree_v1") {
+		t.Fatalf("expected app.a.identify_v1 and ui tools before revocation, got %+v", tools)
+	}
+	if has(tools, "app.a.resize_v1") {
+		t.Fatalf("write verb must not be exposed when file handle carries only read rights")
+	}
+
+	// Call succeeds while handle is held.
+	res := g.Call(context.Background(), "agent-x", "app.a.identify_v1", args(map[string]any{"input": png}))
+	if res.Status != StatusOK || f.count() != 1 {
+		t.Fatalf("expected read call to succeed before revocation: %+v count=%d", res, f.count())
+	}
+
+	// Revoke all handles: tools must immediately disappear and calls must immediately fail closed (no TTL wait).
+	capCtl.setHandles(nil)
+	tools, err = g.Tools(context.Background())
+	if err != nil {
+		t.Fatalf("Tools after full revocation: %v", err)
+	}
+	if len(tools) != 1 || tools[0].Name != ResultTool {
+		t.Fatalf("after revoking all handles only aurora_result may remain, got %+v", tools)
+	}
+	refused := g.Call(context.Background(), "agent-x", "app.a.identify_v1", args(map[string]any{"input": png}))
+	if refused.Status != StatusRefused || !refused.IsError() || f.count() != 1 {
+		t.Fatalf("revoked tool call must fail closed immediately without reaching controller: %+v count=%d", refused, f.count())
+	}
+
+	// InspectCaps transport failure must also fail closed.
+	capCtl.capMu.Lock()
+	capCtl.capErr = errors.New("bus inspect unavailable")
+	capCtl.capMu.Unlock()
+	if _, err := g.Tools(context.Background()); err == nil {
+		t.Fatal("Tools must fail when InspectCaps fails")
+	}
+	errRes := g.Call(context.Background(), "agent-x", "app.a.identify_v1", args(map[string]any{"input": png}))
+	if errRes.Status != StatusError || !errRes.IsError() || f.count() != 1 {
+		t.Fatalf("Call must fail closed when InspectCaps fails: %+v count=%d", errRes, f.count())
+	}
+}
+
+func TestOfferRejectsMismatchedEffect(t *testing.T) {
+	g, f, _, root := rig(t)
+	g.ApprovalWait = 120 * time.Millisecond
+	txt := mk(t, filepath.Join(root, "n.txt"), "secret")
+	out := filepath.Join(root, "n.red.txt")
+	release := make(chan struct{})
+	defer close(release)
+
+	f.invoke = func(r invoke.Request) (invoke.Result, error) {
+		// Same GatewayCallID, App, Verb, Args — but wrong Effect ("external" instead of "destructive").
+		f.appr <- invoke.ApprovalRequest{
+			RequestID:      "req-wrong-effect",
+			GatewayCallID:  r.GatewayCallID,
+			App:            r.App,
+			Verb:           r.Verb,
+			Effect:         "external",
+			Args:           json.RawMessage(`{"word":"secret"}`),
+			TimeoutSeconds: 60,
+		}
+		<-release
+		return invoke.Result{}, &invoke.Error{Verb: r.Verb, Msg: "approval_denied"}
+	}
+
+	r := g.Call(context.Background(), "x", "app.a.redact_v1", args(map[string]any{"input": txt, "output": out, "word": "secret"}))
+	if r.Status == StatusAwaiting {
+		t.Fatalf("offer() must reject approval.requested with mismatched effect, got awaiting: %+v", r)
+	}
+	if r.Status != StatusRunning {
+		t.Fatalf("expected StatusRunning after mismatched effect was ignored, got %+v", r)
+	}
+	g.mu.Lock()
+	cs := g.calls[r.CallID]
+	req := cs.req
+	g.mu.Unlock()
+	if req != nil {
+		t.Fatalf("mismatched approval request must not bind to callState, got %+v", req)
+	}
+}
+
+func TestApprovalRequestIDRecordedInRunAndSurfaceAuditAndResult(t *testing.T) {
+	t.Run("verb invoke records approval_request_id on denial and ok", func(t *testing.T) {
+		g, f, a, root := rig(t)
+		txt := mk(t, filepath.Join(root, "n.txt"), "secret")
+		out := filepath.Join(root, "n.red.txt")
+		release := make(chan struct{})
+		f.invoke = func(r invoke.Request) (invoke.Result, error) {
+			f.appr <- invoke.ApprovalRequest{
+				RequestID:      "req-verb-42",
+				GatewayCallID:  r.GatewayCallID,
+				App:            r.App,
+				Verb:           r.Verb,
+				Effect:         "destructive",
+				Args:           json.RawMessage(`{"word":"secret"}`),
+				TimeoutSeconds: 60,
+				Domain:         "domain:a",
+				DomainSource:   "bus",
+				DomainAttested: true,
+			}
+			<-release
+			return invoke.Result{}, &invoke.Error{Verb: r.Verb, Msg: "approval_denied: denied"}
+		}
+		r := g.Call(context.Background(), "agent-x", "app.a.redact_v1", args(map[string]any{"input": txt, "output": out, "word": "secret"}))
+		if r.Status != StatusAwaiting {
+			t.Fatalf("want awaiting, got %+v", r)
+		}
+		close(release)
+		var final CallResult
+		for i := 0; i < 100; i++ {
+			final = g.Call(context.Background(), "agent-x", ResultTool, args(map[string]any{"call_id": r.CallID}))
+			if final.Status != StatusAwaiting {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if final.Status != StatusDenied {
+			t.Fatalf("want denied, got %+v", final)
+		}
+		if !strings.Contains(string(final.Approval), `"request_id":"req-verb-42"`) {
+			t.Fatalf("final CallResult.Approval missing request_id: %s", final.Approval)
+		}
+		if !strings.Contains(a.all(), `"approval_request_id":"req-verb-42"`) {
+			t.Fatalf("TopicResult audit missing approval_request_id:\n%s", a.all())
+		}
+	})
+
+	t.Run("surface action correlates approval_request_id and enforces receipt hygiene", func(t *testing.T) {
+		g, f, a, root := rig(t)
+		input := mk(t, filepath.Join(root, "target.txt"), "data")
+		const publisher = "domain:win-atlas-1:abcd"
+		const app = "app.a"
+		const action = "delete"
+		release := make(chan struct{})
+
+		sctl := &fakeSurfaceCtl{
+			fakeCtl: f,
+			surfaces: []surface.Descriptor{{
+				App: app, Title: "Atlas", Publisher: publisher,
+				Actions: []surface.Action{{ID: action, Label: "Delete", Effect: surface.EffectWrite}},
+			}},
+			actFn: func(app, publisher, action, input, gatewayCallID string) (json.RawMessage, error) {
+				f.appr <- invoke.ApprovalRequest{
+					RequestID:      "req-surf-77",
+					GatewayCallID:  gatewayCallID,
+					App:            app,
+					Verb:           action,
+					Effect:         invoke.EffectDestructive,
+					Args:           json.RawMessage(`{}`),
+					TimeoutSeconds: 60,
+					Domain:         publisher,
+					DomainSource:   "bus",
+					DomainAttested: true,
+				}
+				<-release
+				return json.RawMessage(`{"ok":true,"receipt":{"action":"delete","effect":"write"}}`), nil
+			},
+		}
+		g.Ctl = sctl
+		tools, err := g.Tools(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var surfTool string
+		for _, tl := range tools {
+			if tl.Meta["aurora/surface"] == true {
+				surfTool = tl.Name
+			}
+		}
+		if surfTool == "" {
+			t.Fatal("surface tool not found")
+		}
+
+		res := g.Call(context.Background(), "agent-x", surfTool, args(map[string]any{"input": input}))
+		if res.Status != StatusAwaiting || !strings.Contains(string(res.Approval), `"request_id":"req-surf-77"`) {
+			t.Fatalf("expected awaiting_approval for mutating surface action, got %+v", res)
+		}
+		close(release)
+		var final CallResult
+		for i := 0; i < 100; i++ {
+			final = g.Call(context.Background(), "agent-x", ResultTool, args(map[string]any{"call_id": res.CallID}))
+			if final.Status != StatusAwaiting {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if final.Status != StatusOK || final.Warning != "" {
+			t.Fatalf("approved surface action should succeed without warning: %+v", final)
+		}
+		if !strings.Contains(string(final.Approval), `"request_id":"req-surf-77"`) {
+			t.Fatalf("surface CallResult.Approval missing request_id: %s", final.Approval)
+		}
+		if !strings.Contains(a.all(), `"approval_request_id":"req-surf-77"`) {
+			t.Fatalf("surface TopicResult audit missing approval_request_id:\n%s", a.all())
+		}
+
+		// Now complete a gated surface action WITHOUT any approval.requested event:
+		// default mode flags a warning; strict mode fails closed.
+		sctl.actFn = func(app, publisher, action, input, gatewayCallID string) (json.RawMessage, error) {
+			return json.RawMessage(`{"ok":true}`), nil
+		}
+		unapproved := g.Call(context.Background(), "agent-x", surfTool, args(map[string]any{"input": input}))
+		if unapproved.Status != StatusOK || unapproved.Warning == "" {
+			t.Fatalf("unapproved mutating surface action must set Warning: %+v", unapproved)
+		}
+		if !strings.Contains(a.all(), `"warning":"this destructive surface action ran without a correlated approval request`) {
+			t.Fatalf("unapproved surface warning not audited:\n%s", a.all())
+		}
+
+		g.StrictSurfaceApproval = true
+		strictRes := g.Call(context.Background(), "agent-x", surfTool, args(map[string]any{"input": input}))
+		if strictRes.Status != StatusError || strictRes.Code != "unapproved_surface_action" || !strictRes.IsError() || strictRes.Warning == "" {
+			t.Fatalf("strict mode must fail closed when gated surface action lacks approval event: %+v", strictRes)
+		}
+	})
+}
+
+func TestUIToolsReturnCleanedTextAndAuditMetadataOnly(t *testing.T) {
+	g, f, a, _ := rig(t)
+	g.Policy.UIServices = []string{"ui.kitchensink"}
+	const secretWindowText = "TOP-SECRET-PASS-998877"
+	uiCtl := &fakeUICtl{
+		fakeCtl: f,
+		replies: map[string]json.RawMessage{
+			"ui.kitchensink/tree@v1": json.RawMessage(`{"schema":"aurora.ui.tree/1","service":"ui.kitchensink","windows":[{"index":0,"title":"Vault","root":{"token":1,"text":[{"text":"` + secretWindowText + `\u001b[31m"}]}}]}`),
+			"ui.kitchensink/node@v1": json.RawMessage(`{"schema":"aurora.ui.tree/1","window":0,"node":{"token":1,"name":"passField","text":[{"text":"` + secretWindowText + `"}]}}`),
+			"ui.kitchensink/text@v1": json.RawMessage(`{"schema":"aurora.ui.tree/1","window":0,"token":1,"deep":true,"text":"` + secretWindowText + `"}`),
+		},
+	}
+	g.Ctl = uiCtl
+
+	tools, err := g.Tools(context.Background())
+	if err != nil {
+		t.Fatalf("Tools: %v", err)
+	}
+	wantTools := map[string]bool{
+		"aurora.ui.kitchensink.tree_v1": false,
+		"aurora.ui.kitchensink.node_v1": false,
+		"aurora.ui.kitchensink.text_v1": false,
+	}
+	for _, tl := range tools {
+		if _, ok := wantTools[tl.Name]; ok {
+			wantTools[tl.Name] = true
+			if tl.Annotations["readOnlyHint"] != true || tl.Annotations["destructiveHint"] != false {
+				t.Errorf("%s annotations = %+v, want readOnlyHint=true destructiveHint=false", tl.Name, tl.Annotations)
+			}
+			if tl.Meta["aurora/ephemeral"] != true {
+				t.Errorf("%s missing aurora/ephemeral=true meta", tl.Name)
+			}
+		}
+	}
+	for name, seen := range wantTools {
+		if !seen {
+			t.Fatalf("missing expected UI tool %s", name)
+		}
+	}
+
+	// Call tree_v1, node_v1, and text_v1.
+	treeRes := g.Call(context.Background(), "agent-ui", "aurora.ui.kitchensink.tree_v1", args(map[string]any{"window": 0, "depth": 2, "text": true}))
+	if treeRes.Status != StatusOK || !strings.Contains(string(treeRes.Result), secretWindowText) {
+		t.Fatalf("tree_v1 failed: %+v", treeRes)
+	}
+	if strings.Contains(string(treeRes.Result), `\u001b`) || strings.Contains(string(treeRes.Result), "\x1b") {
+		t.Fatalf("terminal escape survived cleanJSON in tree_v1: %s", treeRes.Result)
+	}
+
+	nodeRes := g.Call(context.Background(), "agent-ui", "aurora.ui.kitchensink.node_v1", args(map[string]any{"window": 0, "token": 1}))
+	if nodeRes.Status != StatusOK || !strings.Contains(string(nodeRes.Result), "passField") {
+		t.Fatalf("node_v1 failed: %+v", nodeRes)
+	}
+
+	textRes := g.Call(context.Background(), "agent-ui", "aurora.ui.kitchensink.text_v1", args(map[string]any{"window": 0, "token": 1, "deep": true}))
+	if textRes.Status != StatusOK || !strings.Contains(string(textRes.Result), secretWindowText) {
+		t.Fatalf("text_v1 failed: %+v", textRes)
+	}
+
+	// Bad arguments are refused before reaching UIController.
+	badRes := g.Call(context.Background(), "agent-ui", "aurora.ui.kitchensink.node_v1", args(map[string]any{"window": 0}))
+	if badRes.Status != StatusRefused || !badRes.IsError() {
+		t.Fatalf("missing required token must be refused: %+v", badRes)
+	}
+	if len(uiCtl.calls) != 3 {
+		t.Fatalf("expected 3 UI calls to reach controller, got %d", len(uiCtl.calls))
+	}
+
+	// Audit events must carry metadata only and NEVER contain drawn window text (ADR 0017).
+	ev := a.all()
+	if strings.Contains(ev, secretWindowText) {
+		t.Fatalf("ADR 0017 violation: drawn window text leaked into audit log:\n%s", ev)
+	}
+	if !strings.Contains(ev, `"ui_service":"ui.kitchensink"`) || !strings.Contains(ev, `"ephemeral":true`) || !strings.Contains(ev, `"result_bytes":`) {
+		t.Fatalf("expected metadata-only ui audit fields:\n%s", ev)
+	}
+	if strings.Contains(ev, `"result":`) {
+		t.Fatalf("ui audit events must not include result field:\n%s", ev)
+	}
 }

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,6 +48,22 @@ type Gateway struct {
 	Ctl    Controller
 	Aud    Auditor
 	Policy *Policy
+	// Caps optionally supplies live capability handles. If nil and CapHolder is
+	// set, Gateway falls back to Ctl.(CapController).
+	Caps CapController
+	// UI optionally handles read-only ui.* accessibility tree queries. If nil,
+	// Gateway falls back to Ctl.(UIController).
+	UI UIController
+	// CapHolder names the bus identity whose live capability handles derive the
+	// effective policy when live capability inspection is active.
+	CapHolder string
+	// BasePolicy is an optional static upper-bound policy intersected with live
+	// capability handles. When nil in live-cap mode, Policy is used as the base.
+	BasePolicy *Policy
+	// StrictSurfaceApproval causes a gated/destructive surface action that
+	// completes without a correlated approval.requested event to fail closed
+	// with StatusError in addition to recording a warning.
+	StrictSurfaceApproval bool
 	// ApprovalWait is how long a destructive or external call waits for the
 	// controller to raise its approval before reporting "running".
 	ApprovalWait time.Duration
@@ -66,10 +83,86 @@ type Gateway struct {
 // resolves its tool from the list built for the last tools/list or call, so a
 // burst of calls does not put a verbs and describe round trip per call into
 // the bus log. The policy filter is applied when the list is built.
+// When live capability inspection is active, caching is bypassed so revocations
+// take effect immediately.
 const toolCacheTTL = 5 * time.Second
 const surfaceActionControllerWait = 65 * time.Second
 
-func (g *Gateway) cachedTools(ctx context.Context) ([]Tool, error) {
+func (g *Gateway) capController() CapController {
+	if g.Caps != nil {
+		return g.Caps
+	}
+	if cc, ok := g.Ctl.(CapController); ok {
+		return cc
+	}
+	return nil
+}
+
+func (g *Gateway) uiController() UIController {
+	if g.UI != nil {
+		return g.UI
+	}
+	if uc, ok := g.Ctl.(UIController); ok {
+		return uc
+	}
+	return nil
+}
+
+func (g *Gateway) policyLabel(pol *Policy) string {
+	if pol != nil && pol.Label != "" {
+		return pol.Label
+	}
+	if g.BasePolicy != nil && g.BasePolicy.Label != "" {
+		return g.BasePolicy.Label
+	}
+	if g.Policy != nil && g.Policy.Label != "" {
+		return g.Policy.Label
+	}
+	if g.CapHolder != "" {
+		return g.CapHolder
+	}
+	return "unlabelled"
+}
+
+// resolvePolicy returns the effective policy for the current request and
+// whether it was refreshed from live capabilities. When live capability
+// inspection is configured (Caps != nil or CapHolder != ""), InspectCaps is
+// queried every time; ErrNoCapabilities yields an empty policy so all
+// capability-backed tools disappear and calls fail closed.
+func (g *Gateway) resolvePolicy(ctx context.Context) (*Policy, bool, error) {
+	if g.Caps != nil || g.CapHolder != "" {
+		cc := g.capController()
+		if cc == nil {
+			return nil, true, errors.New("controller does not support live capability inspection")
+		}
+		base := g.BasePolicy
+		if base == nil {
+			base = g.Policy
+		}
+		holder := g.CapHolder
+		if holder == "" && base != nil {
+			holder = base.Label
+		}
+		handles, err := cc.InspectCaps(ctx)
+		if err != nil {
+			return nil, true, fmt.Errorf("inspect capabilities: %w", err)
+		}
+		pol, err := PolicyFromCaps(holder, handles, base)
+		if errors.Is(err, ErrNoCapabilities) {
+			return &Policy{Label: g.policyLabel(base)}, true, nil
+		}
+		if err != nil {
+			return nil, true, err
+		}
+		return pol, true, nil
+	}
+	if g.Policy == nil {
+		return nil, false, errors.New("gateway has no policy")
+	}
+	return g.Policy, false, nil
+}
+
+func (g *Gateway) cachedTools(ctx context.Context, pol *Policy) ([]Tool, error) {
 	g.mu.Lock()
 	if g.cache != nil && time.Since(g.cacheAt) < toolCacheTTL {
 		t := g.cache
@@ -77,15 +170,23 @@ func (g *Gateway) cachedTools(ctx context.Context) ([]Tool, error) {
 		return t, nil
 	}
 	g.mu.Unlock()
-	return g.Tools(ctx)
+	out, err := g.toolsForPolicy(ctx, pol)
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	g.cache, g.cacheAt = out, time.Now()
+	g.mu.Unlock()
+	return out, nil
 }
 
 type callState struct {
-	id, agent, tool, app, verb, effect, args string
-	approval                                 chan invoke.ApprovalRequest
-	done                                     chan struct{}
-	final                                    *CallResult
-	req                                      *invoke.ApprovalRequest
+	id, agent, label, tool, app, verb, effect, args string
+	approval                                        chan invoke.ApprovalRequest
+	done                                            chan struct{}
+	finished                                        bool
+	final                                           *CallResult
+	req                                             *invoke.ApprovalRequest
 }
 
 // CallResult is what a tool call returns. Strings that came from the agent or
@@ -153,9 +254,10 @@ func (g *Gateway) Start(ctx context.Context) error {
 }
 
 // offer matches an approval request to the gateway call id propagated through
-// the controller. App, verb and canonical arguments are checked as guards
-// against mismatched controller events. The id is reporting metadata only; it
-// does not participate in authorization or the controller's approval decision.
+// the controller. App, verb, effect and canonical arguments are checked as
+// guards against mismatched controller events. The id is reporting metadata
+// only; it does not participate in authorization or the controller's approval
+// decision.
 func (g *Gateway) offer(r invoke.ApprovalRequest) {
 	if r.GatewayCallID == "" {
 		return
@@ -164,7 +266,7 @@ func (g *Gateway) offer(r invoke.ApprovalRequest) {
 	defer g.mu.Unlock()
 	want := canonArgs(r.Args)
 	cs := g.calls[r.GatewayCallID]
-	if cs == nil || cs.final != nil || cs.req != nil || cs.app != r.App || cs.verb != r.Verb || cs.args != want {
+	if cs == nil || cs.finished || cs.final != nil || cs.req != nil || cs.app != r.App || cs.verb != r.Verb || cs.effect != r.Effect || cs.args != want {
 		return
 	}
 	rr := r
@@ -243,7 +345,16 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	if name == ResultTool {
 		return g.lookup(raw)
 	}
-	tools, err := g.cachedTools(ctx)
+	pol, live, err := g.resolvePolicy(ctx)
+	if err != nil {
+		return CallResult{Status: StatusError, Tool: clean(name), Message: clean("cannot refresh capability policy: " + err.Error())}
+	}
+	var tools []Tool
+	if live {
+		tools, err = g.toolsForPolicy(ctx, pol)
+	} else {
+		tools, err = g.cachedTools(ctx, pol)
+	}
 	if err != nil {
 		return CallResult{Status: StatusError, Tool: clean(name), Message: clean("cannot read the verb catalogue: " + err.Error())}
 	}
@@ -256,7 +367,7 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	args := map[string]any{}
 	if len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null" {
 		if err := json.Unmarshal(raw, &args); err != nil {
-			g.audit(TopicCall, map[string]any{"call_id": "", "agent": g.agentField(agent), "tool": name, "refused": "arguments are not a JSON object"})
+			g.audit(TopicCall, map[string]any{"call_id": "", "agent": g.agentField(agent, pol), "tool": name, "refused": "arguments are not a JSON object"})
 			return refuse(name, "arguments must be a JSON object")
 		}
 	}
@@ -264,38 +375,41 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	if tool == nil {
 		// Not offered to this policy: the same answer whether the verb does not
 		// exist or exists and is not allowed, so the call is not a probe of the catalogue.
-		g.audit(TopicCall, map[string]any{"call_id": id, "agent": g.agentField(agent), "tool": name, "refused": "no such tool for this policy", "args": args})
+		g.audit(TopicCall, map[string]any{"call_id": id, "agent": g.agentField(agent, pol), "tool": name, "refused": "no such tool for this policy", "args": args})
 		return refuse(name, "no such tool: %s", name)
 	}
+	if tool.ui {
+		return g.callUI(ctx, agent, pol, tool, id, args)
+	}
 	if tool.system {
-		return g.callSystem(ctx, agent, tool, id, args)
+		return g.callSystem(ctx, agent, pol, tool, id, args)
 	}
 	in, _ := args["input"].(string)
 	out, _ := args["output"].(string)
 	delete(args, "input")
 	delete(args, "output")
 	if tool.surface {
-		return g.callSurface(ctx, agent, tool, id, args, in, out)
+		return g.callSurface(ctx, agent, pol, tool, id, args, in, out)
 	}
 	var inPath, outPath string
 	if tool.takesInput || in != "" {
 		if in == "" {
-			return g.refused(id, agent, tool, args, in, out, "input is required")
+			return g.refused(id, agent, pol, tool, args, in, out, "input is required")
 		}
-		if inPath, err = g.Policy.Confine(in, true); err != nil {
-			return g.refused(id, agent, tool, args, in, out, "input: "+err.Error())
+		if inPath, err = pol.Confine(in, true); err != nil {
+			return g.refused(id, agent, pol, tool, args, in, out, "input: "+err.Error())
 		}
 	}
 	if tool.effect == invoke.EffectRead {
 		if out != "" {
-			return g.refused(id, agent, tool, args, in, out, "a read tool takes no output")
+			return g.refused(id, agent, pol, tool, args, in, out, "a read tool takes no output")
 		}
 	} else {
 		if out == "" {
-			return g.refused(id, agent, tool, args, in, out, "output is required")
+			return g.refused(id, agent, pol, tool, args, in, out, "output is required")
 		}
-		if outPath, err = g.Policy.Confine(out, false); err != nil {
-			return g.refused(id, agent, tool, args, in, out, "output: "+err.Error())
+		if outPath, err = pol.Confine(out, false); err != nil {
+			return g.refused(id, agent, pol, tool, args, in, out, "output: "+err.Error())
 		}
 	}
 	if gated(tool.effect) {
@@ -303,7 +417,7 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 		watching := g.watch
 		g.mu.Unlock()
 		if !watching {
-			return g.refused(id, agent, tool, args, in, out, "cannot watch approval requests, so this call could not be reported as awaiting approval; refusing rather than running it blind")
+			return g.refused(id, agent, pol, tool, args, in, out, "cannot watch approval requests, so this call could not be reported as awaiting approval; refusing rather than running it blind")
 		}
 		// The controller asks only when some grant is not declared by the app's
 		// manifest. If every path this call names is declared (or it names none),
@@ -315,15 +429,15 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 			}
 		}
 		if !nonAmbient {
-			return g.refused(id, agent, tool, args, in, out, "this "+tool.effect+" call would not reach an approval: the controller treats a path the app's manifest declares as consented at install time, and a call with no path has no grant to ask about. The gateway refuses it rather than run it unapproved")
+			return g.refused(id, agent, pol, tool, args, in, out, "this "+tool.effect+" call would not reach an approval: the controller treats a path the app's manifest declares as consented at install time, and a call with no path has no grant to ask about. The gateway refuses it rather than run it unapproved")
 		}
 	}
 	argsCanon, _ := json.Marshal(args)
-	cs := &callState{id: id, agent: agent, tool: tool.Name, app: tool.app, verb: tool.verb, effect: tool.effect,
+	cs := &callState{id: id, agent: agent, label: g.policyLabel(pol), tool: tool.Name, app: tool.app, verb: tool.verb, effect: tool.effect,
 		args: canonArgs(argsCanon), approval: make(chan invoke.ApprovalRequest, 1), done: make(chan struct{})}
 	// Audit first and fail closed: a call that cannot be recorded is not made.
 	if err := g.audit(TopicCall, map[string]any{
-		"call_id": id, "agent": g.agentField(agent), "tool": tool.Name, "app": tool.app, "verb": tool.verb, "effect": tool.effect,
+		"call_id": id, "agent": g.agentField(agent, pol), "tool": tool.Name, "app": tool.app, "verb": tool.verb, "effect": tool.effect,
 		"input": inPath, "output": outPath, "args": args, "gated": gated(tool.effect),
 	}); err != nil {
 		return CallResult{Status: StatusError, CallID: id, Tool: clean(tool.Name), Message: "audit event could not be published, so the call was not made: " + clean(err.Error())}
@@ -331,7 +445,7 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	g.record(cs)
 	rawArgs, err := invoke.EncodeArgs(args)
 	if err != nil {
-		return g.refused(id, agent, tool, args, in, out, "arguments: "+err.Error())
+		return g.refused(id, agent, pol, tool, args, in, out, "arguments: "+err.Error())
 	}
 	req := invoke.Request{App: tool.app, Verb: tool.verb, Input: inPath, Output: outPath, Args: rawArgs, GatewayCallID: id, MayBlock: gated(tool.effect)}
 	if !gated(tool.effect) {
@@ -356,39 +470,39 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	}
 }
 
-func (g *Gateway) callSurface(ctx context.Context, agent string, tool *Tool, id string,
+func (g *Gateway) callSurface(ctx context.Context, agent string, pol *Policy, tool *Tool, id string,
 	args map[string]any, input, output string) CallResult {
 	if len(args) != 0 {
-		return g.refused(id, agent, tool, args, input, output, "surface actions do not accept extra arguments")
+		return g.refused(id, agent, pol, tool, args, input, output, "surface actions do not accept extra arguments")
 	}
 	if input == "" {
-		return g.refused(id, agent, tool, args, input, output, "input is required")
+		return g.refused(id, agent, pol, tool, args, input, output, "input is required")
 	}
 	if output != "" {
-		return g.refused(id, agent, tool, args, input, output, "a surface action takes no output")
+		return g.refused(id, agent, pol, tool, args, input, output, "a surface action takes no output")
 	}
-	resolved, err := g.Policy.Confine(input, true)
+	resolved, err := pol.Confine(input, true)
 	if err != nil {
-		return g.refused(id, agent, tool, args, input, output, "input: "+err.Error())
+		return g.refused(id, agent, pol, tool, args, input, output, "input: "+err.Error())
 	}
 	sc, ok := g.Ctl.(SurfaceController)
 	if !ok {
-		return g.refused(id, agent, tool, args, input, output, "controller cannot run published surface actions")
+		return g.refused(id, agent, pol, tool, args, input, output, "controller cannot run published surface actions")
 	}
 	if gated(tool.effect) {
 		g.mu.Lock()
 		watching := g.watch
 		g.mu.Unlock()
 		if !watching {
-			return g.refused(id, agent, tool, args, input, output,
+			return g.refused(id, agent, pol, tool, args, input, output,
 				"cannot watch approval requests, so this mutating surface action is refused rather than run without person approval")
 		}
 	}
 	argsCanon, _ := json.Marshal(args)
-	cs := &callState{id: id, agent: agent, tool: tool.Name, app: tool.app, verb: tool.verb,
+	cs := &callState{id: id, agent: agent, label: g.policyLabel(pol), tool: tool.Name, app: tool.app, verb: tool.verb,
 		effect: tool.effect, args: canonArgs(argsCanon), approval: make(chan invoke.ApprovalRequest, 1), done: make(chan struct{})}
 	if err := g.audit(TopicCall, map[string]any{
-		"call_id": id, "agent": g.agentField(agent), "tool": tool.Name, "app": tool.app,
+		"call_id": id, "agent": g.agentField(agent, pol), "tool": tool.Name, "app": tool.app,
 		"action": tool.verb, "publisher": tool.publisher, "effect": tool.effect,
 		"input": resolved, "args": args, "gated": gated(tool.effect), "surface_action": true,
 	}); err != nil {
@@ -418,12 +532,29 @@ func (g *Gateway) callSurface(ctx context.Context, agent string, tool *Tool, id 
 			r.Status, r.Result = StatusOK, cleanJSON(raw)
 		}
 		g.mu.Lock()
+		cs.finished = true
+		req := cs.req
+		g.mu.Unlock()
+		if len(r.Approval) == 0 && req != nil {
+			r.Approval = approvalMetadata(*req)
+		}
+		if r.Status == StatusOK && gated(tool.effect) && req == nil {
+			r.Warning = "this " + tool.effect + " surface action ran without a correlated approval request on record; it is already done."
+			if g.StrictSurfaceApproval {
+				r.Status = StatusError
+				r.Code = "unapproved_surface_action"
+				r.Message = r.Warning
+			}
+		}
+		approvalReqID := approvalRequestID(req, r.Approval)
+		g.audit(TopicResult, map[string]any{"call_id": id, "agent": agentFieldWithLabel(agent, cs.label),
+			"tool": tool.Name, "status": r.Status, "code": r.Code, "surface_action": true,
+			"approval": json.RawMessage(orNull(r.Approval)), "approval_request_id": approvalReqID,
+			"warning": r.Warning, "result": json.RawMessage(orNull(r.Result))})
+		g.mu.Lock()
 		cs.final = &r
 		g.mu.Unlock()
 		close(cs.done)
-		g.audit(TopicResult, map[string]any{"call_id": id, "agent": g.agentField(agent),
-			"tool": tool.Name, "status": r.Status, "code": r.Code, "surface_action": true,
-			"result": json.RawMessage(orNull(r.Result))})
 	}
 	if !gated(tool.effect) {
 		finish()
@@ -446,18 +577,18 @@ func (g *Gateway) callSurface(ctx context.Context, agent string, tool *Tool, id 
 	}
 }
 
-func (g *Gateway) callSystem(ctx context.Context, agent string, tool *Tool, id string, args map[string]any) CallResult {
+func (g *Gateway) callSystem(ctx context.Context, agent string, pol *Policy, tool *Tool, id string, args map[string]any) CallResult {
 	if len(args) != 0 {
-		return g.refused(id, agent, tool, args, "", "", "system query takes no arguments")
+		return g.refused(id, agent, pol, tool, args, "", "", "system query takes no arguments")
 	}
 	sc, ok := g.Ctl.(SystemController)
 	if !ok {
-		return g.refused(id, agent, tool, args, "", "", "controller does not support system queries")
+		return g.refused(id, agent, pol, tool, args, "", "", "controller does not support system queries")
 	}
-	cs := &callState{id: id, agent: agent, tool: tool.Name, verb: tool.verb, effect: tool.effect,
+	cs := &callState{id: id, agent: agent, label: g.policyLabel(pol), tool: tool.Name, verb: tool.verb, effect: tool.effect,
 		args: "{}", approval: make(chan invoke.ApprovalRequest, 1), done: make(chan struct{})}
 	if err := g.audit(TopicCall, map[string]any{
-		"call_id": id, "agent": g.agentField(agent), "tool": tool.Name, "verb": tool.verb,
+		"call_id": id, "agent": g.agentField(agent, pol), "tool": tool.Name, "verb": tool.verb,
 		"effect": tool.effect, "system": true, "args": args, "gated": false,
 	}); err != nil {
 		return CallResult{Status: StatusError, CallID: id, Tool: clean(tool.Name), Message: "audit event could not be published, so the call was not made: " + clean(err.Error())}
@@ -474,31 +605,166 @@ func (g *Gateway) callSystem(ctx context.Context, agent string, tool *Tool, id s
 	cs.final = &r
 	g.mu.Unlock()
 	close(cs.done)
-	g.audit(TopicResult, map[string]any{"call_id": id, "agent": g.agentField(agent), "tool": tool.Name,
+	g.audit(TopicResult, map[string]any{"call_id": id, "agent": agentFieldWithLabel(agent, cs.label), "tool": tool.Name,
 		"status": r.Status, "code": r.Code, "system": true, "result": json.RawMessage(orNull(r.Result))})
 	return r
 }
 
-func awaitingResult(cs *callState, ar invoke.ApprovalRequest) CallResult {
+func parseJSONInt(v any) (int, bool) {
+	f, ok := v.(float64)
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
+		return 0, false
+	}
+	return int(f), true
+}
+
+func validateUIArgs(verb string, args map[string]any) (map[string]any, error) {
+	out := map[string]any{}
+	switch verb {
+	case "tree@v1":
+		for k, v := range args {
+			switch k {
+			case "window", "root", "depth":
+				n, ok := parseJSONInt(v)
+				if !ok {
+					return nil, fmt.Errorf("%s must be an integer", k)
+				}
+				out[k] = n
+			case "text":
+				b, ok := v.(bool)
+				if !ok {
+					return nil, fmt.Errorf("text must be a boolean")
+				}
+				out[k] = b
+			default:
+				return nil, fmt.Errorf("unknown argument %q", k)
+			}
+		}
+	case "node@v1", "text@v1":
+		for k, v := range args {
+			switch k {
+			case "window", "token":
+				n, ok := parseJSONInt(v)
+				if !ok {
+					return nil, fmt.Errorf("%s must be an integer", k)
+				}
+				out[k] = n
+			case "deep":
+				if verb != "text@v1" {
+					return nil, fmt.Errorf("unknown argument %q", k)
+				}
+				b, ok := v.(bool)
+				if !ok {
+					return nil, fmt.Errorf("deep must be a boolean")
+				}
+				out[k] = b
+			default:
+				return nil, fmt.Errorf("unknown argument %q", k)
+			}
+		}
+		if _, ok := out["window"]; !ok {
+			return nil, errors.New("window is required")
+		}
+		if _, ok := out["token"]; !ok {
+			return nil, errors.New("token is required")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported ui verb %q", verb)
+	}
+	return out, nil
+}
+
+// callUI dispatches a read-only accessibility tree query to a ui.* service.
+// Audit events carry metadata only (service, verb, query params, status, byte
+// count) and NEVER log drawn window text, preserving ADR 0017's ephemeral rule.
+func (g *Gateway) callUI(ctx context.Context, agent string, pol *Policy, tool *Tool, id string, args map[string]any) CallResult {
+	cleanArgs, err := validateUIArgs(tool.verb, args)
+	if err != nil {
+		return g.refused(id, agent, pol, tool, nil, "", "", "arguments: "+err.Error())
+	}
+	uc := g.uiController()
+	if uc == nil {
+		return g.refused(id, agent, pol, tool, cleanArgs, "", "", "controller does not support ui accessibility queries")
+	}
+	cs := &callState{id: id, agent: agent, label: g.policyLabel(pol), tool: tool.Name, app: tool.uiService, verb: tool.verb, effect: tool.effect,
+		args: "{}", approval: make(chan invoke.ApprovalRequest, 1), done: make(chan struct{})}
+	if err := g.audit(TopicCall, map[string]any{
+		"call_id": id, "agent": g.agentField(agent, pol), "tool": tool.Name,
+		"ui": true, "ui_service": tool.uiService, "verb": tool.verb, "effect": tool.effect,
+		"args": cleanArgs, "ephemeral": true, "gated": false,
+	}); err != nil {
+		return CallResult{Status: StatusError, CallID: id, Tool: clean(tool.Name), Message: "audit event could not be published, so the call was not made: " + clean(err.Error())}
+	}
+	g.record(cs)
+	raw, err := uc.CallUI(ctx, tool.uiService, tool.verb, cleanArgs)
+	r := CallResult{CallID: id, Tool: clean(tool.Name), Effect: tool.effect}
+	if err != nil {
+		r.Status, r.Code, r.Message = StatusError, "ui_query_failed", clean(err.Error())
+		var ie *invoke.Error
+		if errors.As(err, &ie) && ie.Msg != "" {
+			r.Code = clean(ie.Msg)
+		}
+	} else if !json.Valid(raw) {
+		r.Status, r.Code, r.Message = StatusError, "bad_ui_reply", "the ui service returned invalid JSON"
+	} else {
+		r.Status, r.Result = StatusOK, cleanJSON(raw)
+	}
+	g.mu.Lock()
+	cs.final = &r
+	g.mu.Unlock()
+	close(cs.done)
+	// Metadata-only audit: never include r.Result or r.Message (drawn window text must stay ephemeral).
+	g.audit(TopicResult, map[string]any{
+		"call_id": id, "agent": agentFieldWithLabel(agent, cs.label), "tool": tool.Name,
+		"ui": true, "ui_service": tool.uiService, "verb": tool.verb,
+		"status": r.Status, "code": r.Code, "ephemeral": true, "result_bytes": len(r.Result),
+	})
+	return r
+}
+
+func approvalMetadata(ar invoke.ApprovalRequest) json.RawMessage {
 	ap, _ := json.Marshal(map[string]any{
 		"request_id": clean(ar.RequestID), "timeout_seconds": ar.TimeoutSeconds,
 		// Reported by the controller in its approval.requested event. Not the agent's.
 		"controller_reported_domain": clean(ar.Domain), "domain_attested": ar.DomainAttested, "domain_source": clean(ar.DomainSource),
 	})
-	return CallResult{Status: StatusAwaiting, CallID: cs.id, Tool: clean(cs.tool), Effect: cs.effect, Approval: ap,
+	return ap
+}
+
+func approvalRequestID(req *invoke.ApprovalRequest, raw json.RawMessage) string {
+	if req != nil && req.RequestID != "" {
+		return clean(req.RequestID)
+	}
+	if len(raw) > 0 {
+		var a struct {
+			RequestID string `json:"request_id"`
+		}
+		if json.Unmarshal(raw, &a) == nil && a.RequestID != "" {
+			return clean(a.RequestID)
+		}
+	}
+	return ""
+}
+
+func awaitingResult(cs *callState, ar invoke.ApprovalRequest) CallResult {
+	return CallResult{Status: StatusAwaiting, CallID: cs.id, Tool: clean(cs.tool), Effect: cs.effect, Approval: approvalMetadata(ar),
 		Message: fmt.Sprintf("awaiting approval: a person must allow this %s call on their own approval prompt. This tool cannot approve it. The controller denies it if nobody answers within %ds. Poll %s with call_id %s.", cs.effect, ar.TimeoutSeconds, ResultTool, cs.id)}
 }
 
-func (g *Gateway) refused(id, agent string, t *Tool, args map[string]any, in, out, why string) CallResult {
-	g.audit(TopicCall, map[string]any{"call_id": id, "agent": g.agentField(agent), "tool": t.Name, "app": t.app, "verb": t.verb, "effect": t.effect,
+func (g *Gateway) refused(id, agent string, pol *Policy, t *Tool, args map[string]any, in, out, why string) CallResult {
+	g.audit(TopicCall, map[string]any{"call_id": id, "agent": g.agentField(agent, pol), "tool": t.Name, "app": t.app, "verb": t.verb, "effect": t.effect,
 		"input": in, "output": out, "args": args, "refused": why})
 	r := refuse(t.Name, "%s", why)
 	r.CallID, r.Effect = id, t.effect
 	return r
 }
 
-func (g *Gateway) agentField(claimed string) map[string]any {
-	return map[string]any{"claimed_by_client": claimed, "policy_label": g.Policy.Label, "authenticated": false}
+func (g *Gateway) agentField(claimed string, pol *Policy) map[string]any {
+	return agentFieldWithLabel(claimed, g.policyLabel(pol))
+}
+
+func agentFieldWithLabel(claimed, label string) map[string]any {
+	return map[string]any{"claimed_by_client": claimed, "policy_label": label, "authenticated": false}
 }
 
 func (g *Gateway) finalOf(cs *callState) *CallResult {
@@ -542,11 +808,19 @@ func (g *Gateway) run(ctx context.Context, cs *callState, req invoke.Request) {
 		}
 	}
 	g.mu.Lock()
+	cs.finished = true
+	apReq := cs.req
+	g.mu.Unlock()
+	if len(r.Approval) == 0 && apReq != nil {
+		r.Approval = approvalMetadata(*apReq)
+	}
+	approvalReqID := approvalRequestID(apReq, r.Approval)
+	g.audit(TopicResult, map[string]any{"call_id": cs.id, "agent": agentFieldWithLabel(cs.agent, cs.label), "tool": cs.tool, "status": r.Status, "code": r.Code,
+		"output": r.Output, "approval": json.RawMessage(orNull(r.Approval)), "approval_request_id": approvalReqID, "warning": r.Warning})
+	g.mu.Lock()
 	cs.final = &r
 	g.mu.Unlock()
 	close(cs.done)
-	g.audit(TopicResult, map[string]any{"call_id": cs.id, "agent": g.agentField(cs.agent), "tool": cs.tool, "status": r.Status, "code": r.Code,
-		"output": r.Output, "approval": json.RawMessage(orNull(r.Approval)), "warning": r.Warning})
 }
 
 func orNull(b json.RawMessage) json.RawMessage {
