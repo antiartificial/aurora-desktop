@@ -79,9 +79,12 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",
+ "wayland-scanner",
+ "wayland-server",
  "x11rb",
 ]
 

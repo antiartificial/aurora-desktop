@@ -241,3 +241,109 @@ outputs.
 `nested-up` gained `--compositor smallvil|anvil|aurora` (and `--headless[=WxH]` for aurora). Anvil needs
 `--no-default-features --features winit,egl`; its defaults (udev, x11,
 xwayland, libei) are off.
+
+## Atlas review
+
+`harness/atlas-focus` exercises the actual window key path on a headless compositor. It asserts
+that Tab leaves focus in the file pane while its cursor advances, and that ordinary Tab / Shift+Tab
+traversal continues from the filter field's current focus ring. Run it after building the `atlas`
+target and `compositor/target/release/aurora-compositor`.
+
+`harness/atlas-demo` records an Atlas walkthrough in a headless Aurora
+compositor. The Atlas UI client runs directly in the fixture home; preview
+decoder verbs go through the private controller and isolated domain runner.
+Build its dedicated review binary first with
+`cmake --build kits/build --target atlas-review -j4`. That binary alone accepts
+`AURORA_ATLAS_REVIEW_ACTION_DELAY_MS`; the harness sets a 500 ms delay on the
+first app-action request and leaves the menu open for three seconds to cover the registry
+request timeout. The current 135-frame capture at `harness/atlas-demo-out/atlas.mp4`
+shows the Preview pane and Quick Look each selecting 0:03 / 0:04 and rendering a frame distinct
+from the 0:02 midpoint, then the pending **Finding actions…** row refreshing to **10 actions**,
+the populated verb list, and a completed action. It also calls Atlas’s publisher-scoped `preview-frame`
+action through the controller at 1.25 seconds and captures the ready status after the isolated decode. The normal `atlas` executable does not contain
+this review-only delay seam.
+
+`harness/atlas-drop-review` composes host and guest headless compositors, launches Atlas
+through the real controller using the executable from `apps/atlas/manifest.toml`, and drags a
+host file into its file pane. Build the launched target with
+`cmake --build kits/build --target atlas -j4` first. It verifies that the compositor grants a
+regular host file read-only to the Atlas window, then captures the resulting temporary mount in
+Atlas at `atlas-drop-review-out/granted-drop.png` and `allowed-drop.png`. It opens the file's
+context menu, selects **Release access to this drop**, waits for controllerd to confirm the
+unmount, and captures Atlas back in its private Home at `revoke-menu.png` and `revoked-drop.png`.
+A regular file does not need a second prompt; directory and read-write drops use the separate
+approval flow. The harness also drops a directory, approves the compositor prompt, captures the
+mounted folder in Atlas at `directory-granted.png`, opens it and captures its child file at
+`directory-contents.png`. It then opens the Preview pane, selects a PNG inside the mounted
+directory, captures Atlas waiting on isolated-decoder approval, approves it, and captures the
+rendered preview at `directory-preview-pending.png` and `directory-preview.png`. Finally it releases the
+directory from the item menu and captures the return to private Home at `directory-revoked.png`.
+This covers temporary browse and decoder grants, plus the controller's short-lived
+approval-preflight run while preserving the launched window's mount namespace.
+The normal compositor capture deliberately omits the trusted prompt overlay, so the pending
+capture shows Atlas waiting. For this isolated review run only, `--dump-overlay` writes the
+compositor's own final prompt frame to `directory-approval-overlay.png`; the harness retains that
+image and then approves through the headless test-input keyboard path. Never enable this dump for a
+normal user session: it is an intentional read channel for trusted prompt contents.
+The reel captures the sort menu, preview pane, README preview, video Preview pane and Quick
+Look each at their midpoint and selected 75% timestamp, the controller-routed `preview-frame` action, file context menu, sidebar
+navigation, divider drag, the PNG **More actions…** group (discovery starts only when the group is selected), the pending and ready app-action row states in the same open menu, the focused registry verb list, and a successful ImageMagick `identify@v1`
+invocation to `harness/atlas-demo-out/atlas.mp4` and `.gif`,
+with the full desktop composition including Deskbar. `--live` opens the
+compositor as a window on the current desktop and launches Atlas through
+controllerd in its own isolated window domain. It uses a private bus socket,
+separate from the desktop session bus, and grants the manifest's declared
+window capabilities. The scripted fixture derives file row positions from
+the number of directories, so the optional Videos folder cannot shift a later
+click onto the wrong file.
+When ffmpeg is available, it creates a deterministic four-second video and a valid PNG action-menu fixture under `~/Pictures`, then invokes its read-only `identify@v1` action,
+seeds it into the fixture's `~/Pictures` and `~/Videos`, and captures both the
+Preview pane and Quick Look decoding first at 50% and then at 75%. The scripted scrubber and action
+coordinates are derived from the compositor-reported client size. In `--live` mode, the harness
+copies it into that window's private `~/Pictures` and `~/Videos` folders and
+mounts a separate read-only copy at `/run/aurora/drops/1/review.mp4`. Use
+**Ctrl+L** to open `/domain/data/Videos` or `/domain/data/Pictures`; in Masonry,
+the clip demonstrates its representative midpoint thumbnail, and Quick Look's
+scrubber plus **Preview frame** selects and decodes any timestamp. The drop copy
+supports the controller-mediated preview route independently. No host home
+directory is granted to the app. `--live` also gives the compositor and
+controller a private per-session drop socket. Drag a file from the host desktop
+onto the Atlas window to review the incoming read-only drop; Atlas can browse
+the mounted file under `/run/aurora/drops/` while the drop is live. A single
+regular file dropped read-only is authorized by the explicit drag gesture and
+does not open a second prompt. Drop a folder to review the compositor approval
+prompt; approval is required because it grants access to the folder's contents.
+Read-write drops also require approval. The live controller uses the nested compositor's trusted socket for media-preview
+approval dialogs, with `aurora-preflight` to identify the requesting domain.
+Close the compositor window to stop the review session and clean up its
+temporary services. Set `AURORA_UI_SCHEME=light` to record the light palette;
+the harness forwards that setting into its temporary app wrapper. Set
+`ATLAS_DEMO_VERBOSE=1` to print injected input replies and `ATLAS_DEMO_KEEP=1`
+to retain the fixture, runtime, and service directories for troubleshooting.
+
+`harness/atlas-drop-preview` exercises the controller-owned drop route with two
+separate Atlas windows: one allows the isolated FFmpeg preview and one denies
+it. It verifies the timestamped frame reply, absence of the host path in both
+replies, and release of each drop through Atlas's bus service. It uses the same
+private drop-socket protocol as the compositor; it does not simulate a host
+pointer drag, so live drag/drop presentation and browsing remain review items.
+
+For Atlas's live host-drop review, run `harness/atlas-demo --live` on a Wayland
+desktop. From the host desktop, drag a regular file onto the Atlas content pane.
+The explicit drag grants one read-only file without another prompt. Confirm Atlas
+navigates to the grant's parent, selects the dropped item, and keeps the
+**Temporary read-only access** status. Open the item's context menu and choose
+**Release access to this drop**; confirm Atlas leaves the revoked mount and returns
+to its private Home. Then drag a folder from the host desktop and approve the
+compositor prompt. Confirm the entire folder is accessible read-only and revoke
+the drop from one of its rows. Repeat with two files and revoke from either row.
+The DnD transport,
+grant/deny decision, and host-path redaction are covered by the compositor's
+`dnd` integration suite; this live sequence checks Atlas's own navigation and
+revocation presentation.
+
+Reel encoding uses ffmpeg's built-in MPEG-4 encoder so the capture works when
+the optional `libx264` encoder is absent. Output dimensions are rounded to the
+even sizes required by `yuv420p`. If encoding fails, the script reports that
+failure and retains the PNG frames rather than treating an empty MP4/GIF as a
+successful review artifact.

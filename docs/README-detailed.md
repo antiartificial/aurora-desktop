@@ -48,34 +48,43 @@ What each piece is for:
 Troubleshooting on this host:
 
 - **winit works; that claim was wrong three times over.** It was blamed on a locked screen, then on a panic, then on a blit. The real cause was that binding an offscreen texture makes Smithay go surfaceless, after which this NVIDIA driver never presents what we draw -- silently, with every call reporting success. It now uses two shared EGL contexts: one that only ever touches the window, one that does the scene, effects and capture. A real `ghostty` runs in it, is visible, and takes typed input. `compositor/README.md` has the bisection evidence. `aurora-up` still uses `--headless`, because the tests do and it needs no screen.
-- **`foot` is absent**, so `ghostty` is the terminal (`harness/nested-up` auto-detects it). Not a bug. To run a terminal in the compositor: `WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$AURORA_WAYLAND ghostty`, with `DISPLAY` unset.
-- **`capnp` and `zig` are absent on purpose.** The IDL choice (decision 0001) and libghostty are deferred; nothing here needs them.
+- **`foot` is absent**, so `ghostty` remains the host-terminal fallback for `harness/nested-up`. The first-party `aurora-terminal` uses bundled libvterm and PTY code, and its app manifest launches it in an isolated domain. It builds successfully, prefers Hack-family fonts, and has bounded 2,000-line scrollback controlled by the mouse wheel or Shift+PageUp/PageDown. The renderer now chooses default families from scanned font metadata, so its fallback no longer assumes Debian-specific font paths. Live typing, resize, scroll, exit, Hack rendering, and app-menu acceptance is still open.
+- **`capnp` and `zig` are absent on purpose.** The IDL choice (decision 0001) and a future libghostty backend are deferred; neither is required by the current terminal MVP.
 - **`domain limit --memory/--cpu` say NOT ENFORCED.** systemd delegates only `pids` to the user manager here; enforcing the rest needs root once.
 - **`aurora-up` says a stack is already running**: stop it, or use `--run DIR` for a second one. A stale run dir from a crash is swept on the next start.
 - **An approval never appears**: it needs the compositor (default) or `aurora watch` in a terminal (with `--no-compositor`). Unanswered prompts deny after `--approval-timeout`.
 
 ## Status
 
-What works, what is partial, what is not built. Evidence is in each component's README and `demos/`; decisions are in `contracts/decisions/`.
+The milestone ledger in [`ROADMAP.md`](../ROADMAP.md) is the current status source (snapshot
+reconciled 2026-11-12). It distinguishes implementation, recorded validation, live acceptance, and
+deferred scope. The older Works/Partial/Not built checklist that previously lived here described
+an early Phase 0 prototype and no longer matches this repository; component READMEs, demos, and
+the roadmap now carry the current evidence.
 
-**Works** (run end to end by `demos/full-stack/run.sh` unless noted)
-- Bus: typed envelopes, per-domain attested identity (uid, cgroup, namespaces), minted capability handles, sealed-memfd segments, a log, invariant-checked replay (0001, 0006; `bus/README.md`). Segment contents are not replayable.
-- Domains on Linux without root: bwrap, one subuid each, grants, cgroups, pids limit, btrfs snapshots where available (`adapter/linux/README.md`; snapshots not in the walkthrough).
-- Controller: manifests, verbs run in domains granted exactly input and output, provenance with grants, cap ids and approval, `--verify` against the daemon, powerbox tickets (0002, 0007; the powerbox is covered by `shell/demo-powerbox.sh`, not the walkthrough).
-- Launcher: apps, verbs by type, open, chain (chain and `--pick` are not in the walkthrough).
-- Lumen: resize, export, histogram on real PNG and JPEG.
-- Compositor, headless: real `ext-image-copy-capture-v1` frames, glass (a measured blur, not a tint), Flip 3D and grid switchers, a trusted approval overlay that is excluded from captures by draw order (0003).
-- Kits: BeOS primitives, a BApplication, and a Haiku app serving a bus verb through a bridge (0008). Haiku's own `Message.cpp` and `Looper.cpp` compile in `kits/haiku-compat/`; that is not part of the stack and not in the walkthrough.
+At this snapshot, Atlas implementation milestones 0–11 are complete; stages 0–1 are accepted, and
+interactive, visual, and security acceptance remains open across stages 2–11. Stage 12 is deferred
+scope. The Aurora desktop shell, categorized application menu,
+Flip 3D switcher, window controls, motion settings, shader/video wallpaper, and first-party
+terminal are implemented; host-desktop review of their interactions remains. Checksum-verified
+Ubuntu 22.04.5 KVM runs complete the subordinate-UID domain lifecycle and strict bus namespace
+attestation and the 89-check network/TLS profile demo. Live network-control review remains open.
+Isolated video frame
+extraction is implemented and service-validated for midpoint and selected timestamps: Quick Look
+starts at the clip midpoint, and the Preview pane and Quick Look scrubber can select any interior
+timestamp before **Preview frame** requests that frame. The Atlas walkthrough captures an interior
+seek and its returned frame. Hands-on seeking with user media and dropped-file flows remain review
+work, not missing decoder functionality. The roadmap lists the remaining gates and deferred work in
+detail.
 
-**Partial**
-- Approval is a compositor prompt only on the headless backend, with keys injected through a test-only socket. A real keyboard has never answered one. winit was not verified.
-- Isolation is a mount namespace and a distinct uid. No Landlock, no seccomp, network grants enforced by name through a proxy (0015; a domain that tunnels over a granted host is not stopped), memory and CPU limits are recorded but not enforced here.
-- Compositor: one output, scale 1, shm capture only, no XWayland, no window management beyond move and resize, no animation, no client-to-domain binding.
-- Provenance is a record the controller writes about itself; `--verify` proves the daemon issued the handles, not that the app used them.
-- Ginux: the harness (`harness/ginux-up`) is written and has never run; decision 0005 changed its goal.
-- Phase 0's recorded exit demo is still outstanding (`demos/phase-0/`).
-
-**Not built**: a shell beyond the CLI launcher (dock, notification area, layer-shell UI), a theme engine, the indexer and agent gateway, the kernel adapter on Ginux, app installation and consent, signed manifests, ports as bus endpoints (0008 Stage A), an app_server for Haiku apps, bare metal.
+**Video frame extraction:** yes, Atlas can select a frame in the middle of a video. In Quick Look
+or the Preview pane, set the scrubber to 50% for the temporal midpoint, or any other timestamp,
+including any point between the midpoint and either endpoint, then activate **Preview frame**. For
+example, 60% selects a point just past halfway. This is arbitrary timestamp seeking, not a
+midpoint-only feature. Decoding is on demand; variable-frame-rate clips return the frame at or
+immediately before the requested time.
+Masonry cards currently use an automatic midpoint thumbnail; selecting a different frame per
+Masonry card is deferred.
 
 **The security ceiling, plainly.**
 - **One uid owns everything.** Domains, the bus, the controller and the compositor all run as the same host user. A same-user host process can `setns` into a domain's namespaces, join its cgroup, take its subuid and speak to the bus as that domain (attack 8g, `bus/README.md`, `adapter/linux/README.md`). Per-domain uids stop the cheap attacks, not that one. Closing it needs a uid the user does not control (root-made namespaces) or a policy denying `setns` to the user's other processes. Nothing here defends a domain against its own owner.
@@ -87,11 +96,12 @@ This is a research prototype that demonstrates mechanisms and measures their lim
 
 ## About
 
-Aurora is a toy desktop OS that explores what a desktop could be in 2026, starting from BeOS and Haiku's ideas: one integrated design across the layers people actually touch. Most of the work lives in userspace, on a message bus that apps, the shell and agents share, with apps described by typed-verb manifests, isolated in domains, and drawn by a compositor that owns animation and trusted UI. The first target is openSUSE Tumbleweed on the host GPU, behind a small kernel-adapter interface; a parallel track brings the same userland up on Ginux. Ginux began as an independent Rust kernel but is now a userspace kernel that runs as an ordinary Linux process, providing isolated Linux-compatibility domains; see decision 0005. Running on bare metal, where the kernel-to-pixels framing would hold in full, remains a goal but is deferred.
+Aurora is a toy desktop OS that explores what a desktop could be in 2026, starting from BeOS and Haiku's ideas: one integrated design across the layers people actually touch. Most of the work lives in userspace, on a message bus that apps, the shell and agents share, with apps described by typed-verb manifests, isolated in domains, and drawn by a compositor that owns animation and trusted UI. openSUSE Tumbleweed is the current validation host for the Linux adapter, not a runtime requirement; distribution-specific host integration stays behind that adapter. A parallel track brings the same userland up on Ginux. Ginux began as an independent Rust kernel but is now a userspace kernel that runs as an ordinary Linux process, providing isolated Linux-compatibility domains; see decision 0005. Running on bare metal, where the kernel-to-pixels framing would hold in full, remains a goal but is deferred.
 
 Aurora is the working name for this repository; the plan still lists the project name as an open question.
 
-The plan lives in `docs/` (`docs/toy-desktop-os-plan.md`) and is exported from a living document. Current status: Phase 0 (Foundations).
+The original phase plan remains historical context; the current implementation and acceptance
+milestones are tracked in [`ROADMAP.md`](../ROADMAP.md).
 
 ## Repo layout
 

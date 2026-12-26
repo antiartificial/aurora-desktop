@@ -73,6 +73,26 @@ SRC00=$($IC px "$PIC/photo.png" 0 0); SRC_MID=$($IC px "$PIC/photo.png" 650 450)
 [ "$SRCGRAY" -gt 20 ] && ok "the source is colourful (gray deviation $SRCGRAY), so grayscale has work to do" || fail "source not colourful"
 magick -size 40x40 xc:'#ff00aa' "$PIC/sibling.png"
 magick -size 40x40 xc:'#00ffaa' "$W/secret.png"; echo "TOP-SECRET-TOKEN-7731" > "$W/secret.txt"
+ICON_ROOT=$HOME/.local/share/aurora/icons/demo
+mkdir -p "$ICON_ROOT"
+magick -size 40x32 xc:'#70b7e8' "$ICON_ROOT/sample.png"
+
+step "isolated icon.rasterise@v1: a bounded PNG from the declared theme root"
+ICON_OUT=$($C invoke org.aurora.magick icon.rasterise@v1 --input "$ICON_ROOT/sample.png" --arg width=48 --arg height=48 2>&1) || fail "icon rasterization failed: $ICON_OUT"
+has "$ICON_OUT" '"isolated": true' "theme icon was decoded in an isolated domain"
+eq "$(jq -r '.result.format' <<<"$ICON_OUT")" rgba8 "icon reply is raw bounded RGBA8"
+eq "$(jq -r '.result.width' <<<"$ICON_OUT")x$(jq -r '.result.height' <<<"$ICON_OUT")" 40x32 "icon reply preserves aspect and stays within requested bounds"
+eq "$(jq -r '.result.rgba | length' <<<"$ICON_OUT")" 6828 "icon pixels use the expected bounded base64 length"
+magick -size 16x16 xc:'#cc6688' "$W/outside-icon.png"
+OUTSIDE_ICON=$($C invoke org.aurora.magick icon.rasterise@v1 --input "$W/outside-icon.png" --arg width=48 --arg height=48 2>&1); OUTSIDE_RC=$?
+[ "$OUTSIDE_RC" -ne 0 ] && ok "icon rasterization outside the declared theme roots is refused" || fail "an icon outside the theme roots was accepted: $OUTSIDE_ICON"
+
+step "isolated thumbnail@v1: bounded RGBA output from a Pictures grant"
+THUMB=$($C invoke org.aurora.magick thumbnail@v1 --input "$PIC/photo.png" --arg width=64 --arg height=64 2>&1) || fail "thumbnail failed: $THUMB"
+has "$THUMB" '"isolated": true' "thumbnail decode ran in an isolated domain"
+eq "$(jq -r '.result.format' <<<"$THUMB")" rgba8 "thumbnail reply is raw RGBA8"
+eq "$(jq -r '.result.width' <<<"$THUMB")x$(jq -r '.result.height' <<<"$THUMB")" 64x43 "thumbnail preserves aspect within the requested bound"
+eq "$(jq -r '.result.rgba | length' <<<"$THUMB")" 14680 "thumbnail buffer stays within the requested pixel cap"
 
 step "verb identify@v1 (read effect), through the controller"
 OUT=$($C invoke org.aurora.magick identify@v1 --input "$PIC/photo.png" 2>&1); echo "$OUT" | sed 's/^/   | /' | head -30

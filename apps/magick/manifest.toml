@@ -3,8 +3,8 @@
 # For a wrapped tool the manifest is not enforced by the registry (0002): it
 # is enforced by the domain, which grants exactly the input (ro) and the one
 # output file (rw), plus etc/policy.xml which limits ImageMagick itself to
-# the formats claimed below. Every format claimed here is exercised by
-# demo.sh; nothing is claimed that was not decoded back from real output.
+# the image formats claimed below. Raster formats are exercised by demo.sh;
+# PDF uses Poppler separately because the ImageMagick policy denies delegates.
 # image_hash is a placeholder; real images do not exist yet (0002 open question 6).
 
 [app]
@@ -24,8 +24,16 @@ version = "7.1.2"
 path = "~/Pictures"
 access = "write"
 
+[[capabilities.paths]]
+path = "~/.local/share/aurora/icons"
+access = "read"
+
+[[capabilities.paths]]
+path = "/usr/share/aurora/icons"
+access = "read"
+
 [types]
-opens = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]
+opens = ["application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]
 creates = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]
 
 [[verb]]
@@ -62,3 +70,33 @@ accepts = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]
 # The default for every accepted type: read-only and takes no arguments, so opening a file can run it without asking.
 default = true
 output = { format = "string", width = "int", height = "int", colorspace = "string", depth = "int", frames = "int" }
+
+[[verb]]
+name = "thumbnail@v1"
+summary = "Decode one bounded RGBA thumbnail inside an isolated read-only domain"
+effect = "read"
+require_isolation = true
+accepts = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]
+capabilities = ["path:~/Pictures"]
+input = { width = "int?", height = "int?" }
+output = { format = "string", width = "int", height = "int", rgba = "bytes" }
+
+[[verb]]
+name = "pdf.thumbnail@v1"
+summary = "Render the first page of a PDF to a bounded image inside an isolated read-only domain"
+effect = "read"
+require_isolation = true
+accepts = ["application/pdf"]
+capabilities = ["path:~/Pictures"]
+input = { width = "int?", height = "int?" }
+output = { format = "string", width = "int", height = "int", rgba = "bytes" }
+
+[[verb]]
+name = "icon.rasterise@v1"
+summary = "Rasterise one PNG icon inside an isolated, read-only theme grant"
+effect = "read"
+require_isolation = true
+accepts = ["image/png"]
+capabilities = ["path:~/.local/share/aurora/icons", "path:/usr/share/aurora/icons"]
+input = { width = "int?", height = "int?" }
+output = { format = "string", width = "int", height = "int", rgba = "bytes" }

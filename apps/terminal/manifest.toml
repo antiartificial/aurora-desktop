@@ -1,0 +1,15 @@
+# Aurora Terminal is a first-party windowed app. It starts the selected shell
+# inside its own launch domain, so shell commands inherit that domain's private
+# home and the app's declared capabilities.
+
+[app]
+id = "org.aurora.terminal"
+name = "Aurora Terminal"
+version = "0.1.0"
+image_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+category = "development"
+windowed = true
+exec = "../../kits/build/terminal/aurora-terminal"
+
+[capabilities]
+devices = ["wayland"]

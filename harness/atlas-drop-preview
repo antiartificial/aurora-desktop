@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Headless end-to-end check for the controller-owned Atlas drop-preview route.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUS="$ROOT/build/bin/bus"; BUSED="$ROOT/build/bin/busd"
+CONTROLLER="$ROOT/build/bin/controller"; CONTROLLERD="$ROOT/build/bin/controllerd"
+DOMAIN="$ROOT/build/bin/domain"; COMP="$ROOT/compositor/target/release/aurora-compositor"
+CAP="$ROOT/harness/capture/target/release/aurora-capture"
+for bin in "$BUS" "$BUSED" "$CONTROLLER" "$CONTROLLERD" "$DOMAIN" "$COMP" "$CAP"; do
+  [[ -x "$bin" ]] || { echo "atlas-drop-preview: missing $bin; run make build" >&2; exit 2; }
+done
+command -v ffmpeg >/dev/null || { echo "atlas-drop-preview: ffmpeg is required" >&2; exit 2; }
+
+D=$(mktemp -d); W=$(mktemp -d); R=$(mktemp -d)
+LD=; BP=; CD=; CP=; RP=
+cleanup() {
+  [[ -z "${RP:-}" ]] || kill "$RP" 2>/dev/null || true
+  if [[ -n "${LD:-}" && -S "$AURORA_BUS_SOCK" ]]; then
+    env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$W/domains" AURORA_BUS_SOCK="$AURORA_BUS_SOCK" \
+      "$CONTROLLER" --socket "$AURORA_BUS_SOCK" stop --domain "$LD" >/dev/null 2>&1 || true
+    sleep 0.2
+    env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$W/domains" \
+      "$DOMAIN" destroy "$LD" >/dev/null 2>&1 || true
+  fi
+  kill ${CP:-} ${CD:-} ${BP:-} 2>/dev/null || true
+  wait 2>/dev/null || true
+  if [[ -n "${ATLAS_DROP_PREVIEW_KEEP:-}" ]]; then
+    echo "atlas-drop-preview: retained clips=$D services=$W runtime=$R"
+  else
+    python3 - "$D" "$W" "$R" <<'PY'
+import pathlib, shutil, sys
+for path in sys.argv[1:]: shutil.rmtree(pathlib.Path(path), ignore_errors=True)
+PY
+  fi
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$D" "$W/domains" "$R/xdg/aurora"
+chmod 700 "$D" "$W" "$R" "$R/xdg" "$R/xdg/aurora" "$W/domains"
+export AURORA_DOMAINS_DIR="$W/domains"
+AURORA_BUS_SOCK="$W/bus.sock"
+ffmpeg -nostdin -v error -y -f lavfi -i 'testsrc=size=320x240:rate=10:duration=4' -c:v mpeg4 -pix_fmt yuv420p "$D/allow.mp4"
+ffmpeg -nostdin -v error -y -f lavfi -i 'testsrc2=size=320x240:rate=10:duration=4' -c:v mpeg4 -pix_fmt yuv420p "$D/deny.mp4"
+chmod 644 "$D/allow.mp4" "$D/deny.mp4"
+
+"$BUSED" --socket "$AURORA_BUS_SOCK" --data-dir "$W/buslog" >"$W/busd.log" 2>&1 & BP=$!
+for _ in $(seq 100); do [[ -S "$AURORA_BUS_SOCK" ]] && break; sleep 0.05; done
+[[ -S "$AURORA_BUS_SOCK" ]] || { cat "$W/busd.log" >&2; exit 1; }
+env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" AURORA_BUS_SOCK="$AURORA_BUS_SOCK" \
+  "$CONTROLLERD" --socket "$AURORA_BUS_SOCK" --apps "$ROOT/apps" --domain-bin "$DOMAIN" \
+  --drop-socket "$R/aurora-drop.sock" --compositor-socket "$R/aurora-trusted.sock" \
+  --preflight-bin "$ROOT/build/bin/aurora-preflight" >"$W/controllerd.log" 2>&1 & CD=$!
+sleep 0.5
+env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" AURORA_BUS_SOCK="$AURORA_BUS_SOCK" RUST_LOG=info \
+  "$COMP" --headless=1600x1000 --test-input "$R/ti" --trusted-socket "$R/aurora-trusted.sock" \
+  --drop-socket "$R/aurora-drop.sock" --bus-socket "$AURORA_BUS_SOCK" \
+  --display-file "$R/xdg/aurora/display" >"$R/compositor.log" 2>&1 & CP=$!
+for _ in $(seq 200); do [[ -S "$R/ti" ]] && grep -aq 'socket wayland' "$R/compositor.log" && break; sleep 0.05; done
+[[ -S "$R/ti" ]] || { cat "$R/compositor.log" >&2; exit 1; }
+sock=$(grep -aoE 'socket wayland-[0-9]+' "$R/compositor.log" | head -1 | awk '{print $2}')
+request_preview() {
+  local source="$1" verdict="$2" guest payload capture="$R/$2-approval.png" rc=0 answer=a
+  local queued_before queued_after
+  local launch
+  launch=$(env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" AURORA_BUS_SOCK="$AURORA_BUS_SOCK" \
+    "$CONTROLLER" --socket "$AURORA_BUS_SOCK" launch org.example.atlas)
+  LD=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["domain"])' <<<"$launch")
+  [[ -n "$LD" ]] || { echo "atlas-drop-preview: Atlas launch returned no domain" >&2; return 1; }
+  local domain_data="$AURORA_DOMAINS_DIR/$LD/data"
+  mkdir -p "$domain_data"; cp "$BUS" "$domain_data/atlas-drop-bus"; chmod 755 "$domain_data" "$domain_data/atlas-drop-bus"
+  # Use the same private socket and JSON protocol as the compositor. A direct
+  # `domain drop` mount is intentionally insufficient: controllerd owns the
+  # live drop record used to resolve preview and release requests.
+  guest=$(python3 - "$R/aurora-drop.sock" "$LD" "$source" <<'PY'
+import json, socket, sys
+s=socket.socket(socket.AF_UNIX); s.settimeout(90); s.connect(sys.argv[1])
+s.sendall((json.dumps({"v":1,"op":"drop","domain":sys.argv[2],"paths":[sys.argv[3]],"mode":"ro"})+"\n").encode())
+reply=json.loads(s.makefile("rb").readline())
+if not reply.get("ok"): raise SystemExit("drop refused: "+str(reply))
+print(reply["grants"][0]["guest"])
+PY
+  )
+  echo "atlas-drop-preview: $verdict clip mounted at $guest"
+  payload=$(python3 -c 'import json,sys; print(json.dumps({"path":sys.argv[1],"kind":"video","at":1.5}))' "$guest")
+  queued_before=$(grep -ac 'trusted: approval .* queued' "$R/compositor.log" || true)
+  env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" AURORA_BUS_SOCK="$AURORA_BUS_SOCK" \
+    "$DOMAIN" run "$LD" -- /domain/data/atlas-drop-bus send --timeout 90s registry registry.media.preview@v1 "$payload" \
+    >"$W/$verdict.reply" 2>"$W/$verdict.stderr" & RP=$!
+  local ready=0
+  for _ in $(seq 200); do
+    queued_after=$(grep -ac 'trusted: approval .* queued' "$R/compositor.log" || true)
+    if (( queued_after > queued_before )); then ready=1; break; fi
+    if ! kill -0 "$RP" 2>/dev/null; then break; fi
+    sleep 0.05
+  done
+  if [[ "$ready" != 1 ]]; then cat "$W/$verdict.stderr" >&2; tail -60 "$R/compositor.log" >&2; return 1; fi
+  sleep 0.45
+  env XDG_RUNTIME_DIR="$R/xdg" WAYLAND_DISPLAY="$sock" "$CAP" -o "$capture" >/dev/null
+  [[ "$verdict" = deny ]] && answer=d
+  python3 -I "$ROOT/demos/kitchen-sink/ti.py" "$R/ti" "key $answer" >/dev/null
+  if wait "$RP"; then rc=0; else rc=$?; fi; RP=
+  if [[ "$verdict" = allow ]]; then
+    [[ "$rc" = 0 ]] || { cat "$W/$verdict.stderr" >&2; return 1; }
+    python3 - "$W/$verdict.reply" "$source" <<'PY'
+import json, pathlib, sys
+reply=json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert reply.get("ok") is True and reply.get("isolated") is True, reply
+assert isinstance(reply.get("result"), dict) and reply["result"], reply
+assert sys.argv[2] not in json.dumps(reply), "host path leaked in preview result"
+PY
+    echo "atlas-drop-preview: allowed result is isolated, timestamped, and hides the host path; approval=$capture"
+  else
+    [[ "$rc" -ne 0 ]] || { echo "atlas-drop-preview: denied preview unexpectedly succeeded" >&2; return 1; }
+    if grep -Fq "$source" "$W/$verdict.reply" "$W/$verdict.stderr"; then echo "atlas-drop-preview: denial leaked host path" >&2; return 1; fi
+    echo "atlas-drop-preview: denial stopped decoding without a host-path leak; approval=$capture"
+  fi
+  payload=$(python3 -c 'import json,sys; print(json.dumps({"path":sys.argv[1]}))' "$guest")
+  env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" AURORA_BUS_SOCK="$AURORA_BUS_SOCK" \
+    "$DOMAIN" run "$LD" -- /domain/data/atlas-drop-bus send registry registry.media.release@v1 "$payload" >"$W/$verdict.release"
+  python3 - "$W/$verdict.release" <<'PY'
+import json, pathlib, sys
+assert json.loads(pathlib.Path(sys.argv[1]).read_text()).get("ok") is True
+PY
+  echo "atlas-drop-preview: $verdict drop released through the Atlas service"
+  env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" AURORA_BUS_SOCK="$AURORA_BUS_SOCK" \
+    "$CONTROLLER" --socket "$AURORA_BUS_SOCK" stop --domain "$LD" >/dev/null 2>&1 || true
+  sleep 0.2
+  env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" \
+    "$DOMAIN" destroy "$LD" >/dev/null 2>&1 || true
+  LD=
+}
+
+request_preview "$D/allow.mp4" allow
+request_preview "$D/deny.mp4" deny
+echo "atlas-drop-preview: controller-owned drop, approval, isolated decode, denial, and release passed"

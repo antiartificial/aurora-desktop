@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# End-to-end Atlas host-file drop walkthrough using two isolated headless compositors.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+COMP="$ROOT/compositor/target/release/aurora-compositor"
+EX="$ROOT/compositor/target/release/examples/dndclient"
+CAP="$ROOT/harness/capture/target/release/aurora-capture"
+BUS="$ROOT/build/bin/bus"
+BUSED="$ROOT/build/bin/busd"
+CONTROLLER="$ROOT/build/bin/controller"
+CONTROLLERD="$ROOT/build/bin/controllerd"
+DOMAIN="$ROOT/build/bin/domain"
+# The controller launches the executable named by apps/atlas/manifest.toml. Keep
+# this check on that same path; checking atlas-review alone can silently run a
+# stale regular Atlas binary in the composed launch.
+ATLAS="$ROOT/kits/build/ui/atlas"
+for bin in "$COMP" "$EX" "$CAP" "$BUS" "$BUSED" "$CONTROLLER" "$CONTROLLERD" "$DOMAIN" "$ATLAS"; do
+  [[ -x "$bin" ]] || { echo "atlas-drop-review: missing $bin" >&2; exit 2; }
+done
+command -v socat >/dev/null || { echo "atlas-drop-review: socat is required" >&2; exit 2; }
+
+D=$(mktemp -d); H=$(mktemp -d); G=$(mktemp -d); W=$(mktemp -d)
+HP=; GP=; BP=; CD=; AP=; LD=; SRC=; SRC2=; OUT="${ATLAS_DROP_REVIEW_OUT:-$ROOT/harness/atlas-drop-review-out}"
+cleanup() {
+  if [[ -n "$LD" && -S "$W/bus.sock" ]]; then
+    env XDG_RUNTIME_DIR="$G" AURORA_DOMAINS_DIR="$W/domains" AURORA_BUS_SOCK="$W/bus.sock" \
+      "$CONTROLLER" --socket "$W/bus.sock" stop --domain "$LD" >/dev/null 2>&1 || true
+    sleep 0.2
+    env XDG_RUNTIME_DIR="$G" AURORA_DOMAINS_DIR="$W/domains" \
+      "$DOMAIN" destroy "$LD" >/dev/null 2>&1 || true
+  fi
+  for p in "$SRC2" "$SRC" "$AP" "$CD" "$GP" "$HP" "$BP"; do
+    [[ -z "$p" ]] || kill "$p" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+  if [[ -n "${ATLAS_DROP_REVIEW_KEEP:-}" ]]; then
+    echo "atlas-drop-review: retained fixture=$D host=$H guest=$G work=$W output=$OUT"
+  else
+    rm -rf "$D" "$H" "$G" "$W"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$H" "$G" "$W/domains" "$G/aurora" "$OUT"
+chmod 700 "$D" "$H" "$G" "$W" "$W/domains" "$G/aurora"
+rm -f "$OUT"/*.png
+printf 'A temporary host file delivered to Atlas through the compositor drop flow.\n' >"$D/host-note.txt"
+chmod 644 "$D/host-note.txt"
+mkdir -p "$D/host-folder"
+printf 'A file inside the approved host directory.\n' >"$D/host-folder/inside.txt"
+chmod 755 "$D/host-folder"
+chmod 644 "$D/host-folder/inside.txt"
+# A colorful PNG makes the dropped-media preview visible in the composed review. Generate it with
+# Python's standard library so this walkthrough does not need an image tool on the host.
+python3 - "$D/host-folder/preview.png" <<'PY'
+import binascii, struct, sys, zlib
+path = sys.argv[1]
+w, h = 96, 72
+rows = []
+for y in range(h):
+    row = bytearray([0])
+    for x in range(w):
+        band = (x // 12 + y // 12) % 3
+        row.extend(((56, 196, 255), (236, 91, 177), (249, 190, 75))[band])
+    rows.append(bytes(row))
+def chunk(kind, payload):
+    body = kind + payload
+    return struct.pack('!I', len(payload)) + body + struct.pack('!I', binascii.crc32(body) & 0xffffffff)
+png = b'\x89PNG\r\n\x1a\n'
+png += chunk(b'IHDR', struct.pack('!2I5B', w, h, 8, 2, 0, 0, 0))
+png += chunk(b'IDAT', zlib.compress(b''.join(rows), 9))
+png += chunk(b'IEND', b'')
+open(path, 'wb').write(png)
+PY
+chmod 644 "$D/host-folder/preview.png"
+
+export AURORA_DOMAINS_DIR="$W/domains"
+"$BUSED" --socket "$W/bus.sock" --data-dir "$W/buslog" >"$W/busd.log" 2>&1 & BP=$!
+for _ in $(seq 100); do [[ -S "$W/bus.sock" ]] && break; sleep 0.05; done
+[[ -S "$W/bus.sock" ]] || { cat "$W/busd.log" >&2; exit 1; }
+
+XDG_RUNTIME_DIR="$H" "$COMP" --headless=1280x800 --test-input "$H/ti" \
+  >"$H/compositor.out" 2>"$H/compositor.log" & HP=$!
+for _ in $(seq 200); do [[ -S "$H/ti" ]] && grep -aq 'socket wayland' "$H/compositor.out" && break; sleep 0.05; done
+host_display=$(grep -aoE 'socket wayland-[0-9]+' "$H/compositor.out" | head -1 | awk '{print $2}')
+[[ -n "$host_display" ]] || { cat "$H/compositor.log" >&2; exit 1; }
+
+env XDG_RUNTIME_DIR="$G" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" AURORA_BUS_SOCK="$W/bus.sock" \
+  "$CONTROLLERD" --socket "$W/bus.sock" --apps "$ROOT/apps" --domain-bin "$DOMAIN" \
+  --drop-socket "$W/drop.sock" --compositor-socket "$W/trusted.sock" \
+  --preflight-bin "$ROOT/build/bin/aurora-preflight" >"$W/controllerd.log" 2>&1 & CD=$!
+sleep 0.5
+env XDG_RUNTIME_DIR="$G" RUST_LOG=info "$COMP" --headless=1280x800 --test-input "$G/ti" \
+  --host-dnd-display "$H/$host_display" --trusted-socket "$W/trusted.sock" \
+  --drop-socket "$W/drop.sock" --bus-socket "$W/bus.sock" --display-file "$G/aurora/display" \
+  --dump-overlay "$OUT/trusted-overlay.png" \
+  >"$G/compositor.out" 2>"$G/compositor.log" & GP=$!
+for _ in $(seq 200); do [[ -S "$G/ti" ]] && grep -aq 'socket wayland' "$G/compositor.out" && break; sleep 0.05; done
+[[ -S "$G/ti" ]] || { cat "$G/compositor.log" >&2; exit 1; }
+guest_display=$(grep -aoE 'socket wayland-[0-9]+' "$G/compositor.out" | head -1 | awk '{print $2}')
+[[ -n "$guest_display" ]] || { cat "$G/compositor.log" >&2; exit 1; }
+grep -q 'host drag and drop bridging is on' "$G/compositor.log" || {
+  echo "atlas-drop-review: host drag bridge did not start" >&2; tail -60 "$G/compositor.log" >&2; exit 1;
+}
+
+launch=$(env XDG_RUNTIME_DIR="$G" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" AURORA_BUS_SOCK="$W/bus.sock" \
+  WAYLAND_DISPLAY="$guest_display" "$CONTROLLER" --socket "$W/bus.sock" launch org.example.atlas)
+LD=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["domain"])' <<<"$launch")
+[[ -n "$LD" ]] || { echo "atlas-drop-review: launch returned no domain" >&2; exit 1; }
+echo "atlas-drop-review: launched Atlas in $LD"
+
+state=""
+for _ in $(seq 200); do
+  state=$(printf 'state\n' | socat - "UNIX-CONNECT:$G/ti" | sed -n 's/^ok //p')
+  if python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if any(w.get("app_id")=="org.example.atlas" for w in d.get("windows",[])) else 1)' <<<"$state"; then break; fi
+  sleep 0.05
+done
+read -r ax ay aw ah < <(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); w=next(w for w in d["windows"] if w.get("app_id")=="org.example.atlas"); print(w["x"],w["y"],w["w"],w["h"])' <<<"$state")
+# Atlas runs with the guest compositor's output scale. Pointer/DnD coordinates delivered
+# by Wayland are logical, so map the pixel-space test window state back to logical coordinates.
+scale=$(python3 -c 'import json,sys; print(round(json.loads(sys.stdin.read()).get("scale",1.0)))' <<<"$state")
+(( scale < 1 )) && scale=1
+# In the default Atlas layout the list begins to the right of the sidebar and below the toolbar.
+# Keep the target within the test stand-in's 640x400 host surface.
+gx=$(( (ax + 320) / scale )); gy=$(( (ay + 150) / scale ))
+if (( gx < 0 || gx >= 640 || gy < 0 || gy >= 400 )); then
+  echo "atlas-drop-review: Atlas list point ($gx,$gy) falls outside the bridged window" >&2
+  exit 1
+fi
+
+uri=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).as_uri())' "$D/host-note.txt")
+XDG_RUNTIME_DIR="$H" WAYLAND_DISPLAY="$host_display" "$EX" source --size 200x200 \
+  "text/uri-list|$uri" >"$H/source.log" 2>"$H/source.err" & SRC=$!
+for _ in $(seq 200); do grep -q mapped "$H/source.log" 2>/dev/null && break; sleep 0.05; done
+grep -q mapped "$H/source.log" || { cat "$H/source.err" >&2; exit 1; }
+
+hostask() { printf '%s\n' "$1" | socat - "UNIX-CONNECT:$H/ti"; }
+guestask() { printf '%s\n' "$1" | socat - "UNIX-CONNECT:$G/ti" >/dev/null; }
+hostask "move 0 100 100"
+hostask "move 1 800 100"
+printf 'atlas-drop-review: host windows: %s\n' "$(printf 'state\n' | socat - "UNIX-CONNECT:$H/ti" | sed -n 's/^ok //p')"
+hostask "pointer 850 150"
+hostask press
+sleep 0.2
+hostask "pointer $((100 + gx)) $((100 + gy))"
+sleep 0.15
+hostask "pointer $((102 + gx)) $((102 + gy))"
+sleep 0.2
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/hover.png" >/dev/null
+hostask release
+
+queued=0
+for _ in $(seq 200); do
+  if grep -q "dnd: the controller granted 1 path(s) in domain $LD" "$G/compositor.log"; then queued=1; break; fi
+  sleep 0.05
+done
+[[ "$queued" = 1 ]] || {
+  echo "atlas-drop-review: no file grant appeared after the host drop" >&2
+  tail -80 "$G/compositor.log" >&2; cat "$H/source.log" >&2; exit 1;
+}
+
+rm -f "$OUT/granted-drop.png" "$OUT/allowed-drop.png"
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/granted-drop.png" >/dev/null
+echo "atlas-drop-review: captured granted Atlas state: $OUT/granted-drop.png"
+for _ in $(seq 200); do
+  if grep -q 'finished' "$H/source.log" 2>/dev/null; then break; fi
+  sleep 0.05
+done
+sleep 0.6
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/allowed-drop.png" >/dev/null
+echo "atlas-drop-review: captured allowed Atlas drop: $OUT/allowed-drop.png"
+# Open the dropped file's context menu so its explicit revoke path can be exercised as a user action.
+guestask "pointer $((ax + 230)) $((ay + 84))"
+guestask rpress
+guestask rrelease
+sleep 0.3
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/revoke-menu.png" >/dev/null
+echo "atlas-drop-review: captured drop revoke menu: $OUT/revoke-menu.png"
+# The release action is the final destructive row in this menu. Invoke it and wait for both the
+# controller's unmount record and Atlas's return to private Home before capturing the revoked state.
+guestask "pointer 350 310"
+guestask click
+released=0
+for _ in $(seq 200); do
+  if grep -Eq "drop: [0-9]+ of $LD \\(.*\\) released" "$W/controllerd.log"; then released=1; break; fi
+  sleep 0.05
+done
+[[ "$released" = 1 ]] || {
+  echo "atlas-drop-review: Atlas did not release the temporary drop" >&2
+  tail -80 "$W/controllerd.log" >&2; exit 1;
+}
+sleep 0.6
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/revoked-drop.png" >/dev/null
+echo "atlas-drop-review: captured revoked Atlas state: $OUT/revoked-drop.png"
+
+# A directory is intentionally a stronger grant: it must raise the trusted compositor prompt.
+dir_uri=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).as_uri())' "$D/host-folder")
+XDG_RUNTIME_DIR="$H" WAYLAND_DISPLAY="$host_display" "$EX" source --size 200x200 \
+  "text/uri-list|$dir_uri" >"$H/source-directory.log" 2>"$H/source-directory.err" & SRC2=$!
+for _ in $(seq 200); do grep -q mapped "$H/source-directory.log" 2>/dev/null && break; sleep 0.05; done
+grep -q mapped "$H/source-directory.log" || { cat "$H/source-directory.err" >&2; exit 1; }
+hostask "move 2 800 100"
+hostask "pointer 850 150"
+hostask press
+sleep 0.2
+hostask "pointer $((100 + gx)) $((100 + gy))"
+sleep 0.2
+hostask release
+
+approval=0
+for _ in $(seq 200); do
+  if grep -q 'trusted: approval .* queued' "$G/compositor.log"; then approval=1; break; fi
+  sleep 0.05
+done
+[[ "$approval" = 1 ]] || {
+  echo "atlas-drop-review: directory drop did not raise trusted approval" >&2
+  tail -80 "$G/compositor.log" >&2; cat "$H/source-directory.log" >&2; exit 1;
+}
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/directory-approval.png" >/dev/null
+for _ in $(seq 100); do [[ -s "$OUT/trusted-overlay.png" ]] && break; sleep 0.05; done
+[[ -s "$OUT/trusted-overlay.png" ]] || {
+  echo "atlas-drop-review: trusted approval overlay was not dumped" >&2
+  tail -80 "$G/compositor.log" >&2; exit 1;
+}
+cp "$OUT/trusted-overlay.png" "$OUT/directory-approval-overlay.png"
+echo "atlas-drop-review: captured directory approval: $OUT/directory-approval-overlay.png"
+sleep 0.6
+guestask 'key a'
+directory_granted=0
+for _ in $(seq 200); do
+  if grep -q "dnd: the controller granted 1 path(s) in domain $LD" "$G/compositor.log"; then directory_granted=1; break; fi
+  sleep 0.05
+done
+[[ "$directory_granted" = 1 ]] || {
+  echo "atlas-drop-review: approved directory did not produce a grant" >&2
+  tail -80 "$G/compositor.log" >&2; cat "$H/source-directory.log" >&2; exit 1;
+}
+sleep 0.6
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/directory-granted.png" >/dev/null
+echo "atlas-drop-review: captured approved directory in Atlas: $OUT/directory-granted.png"
+# Open the dropped directory itself and capture its child to prove the mounted
+# tree is browseable, then return to the drop root before releasing the grant.
+guestask "pointer $((ax + 250)) $((ay + 84))"
+guestask click
+sleep 0.12
+guestask click
+sleep 0.6
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/directory-contents.png" >/dev/null
+echo "atlas-drop-review: captured contents of approved directory: $OUT/directory-contents.png"
+# Turn on the Preview pane, select the dropped image, and exercise its separate consent prompt for
+# the isolated ImageMagick decoder. The file remains reachable only through this live drop.
+preview_queued_before=$(grep -ac 'trusted: approval .* queued' "$G/compositor.log" || true)
+guestask "pointer $((ax + 938)) $((ay + 22))"
+guestask click
+sleep 0.4
+guestask "pointer $((ax + 270)) $((ay + 112))"
+guestask click
+sleep 0.5
+preview_approval=0
+for _ in $(seq 200); do
+  preview_queued_after=$(grep -ac 'trusted: approval .* queued' "$G/compositor.log" || true)
+  if (( preview_queued_after > preview_queued_before )); then preview_approval=1; break; fi
+  sleep 0.05
+done
+[[ "$preview_approval" = 1 ]] || {
+  echo "atlas-drop-review: dropped image preview did not raise decoder approval" >&2
+  tail -80 "$G/compositor.log" >&2; exit 1;
+}
+sleep 0.6 # allow the trusted prompt's arm delay to elapse before capturing it
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/directory-preview-pending.png" >/dev/null
+echo "atlas-drop-review: captured Atlas waiting on dropped-image decoder approval: $OUT/directory-preview-pending.png"
+guestask 'key a'
+sleep 2
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/directory-preview.png" >/dev/null
+echo "atlas-drop-review: captured approved dropped-image preview: $OUT/directory-preview.png"
+guestask "pointer $((ax + 118)) $((ay + 22))"
+guestask click
+sleep 0.4
+guestask "pointer $((ax + 230)) $((ay + 84))"
+guestask rpress
+guestask rrelease
+sleep 0.3
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/directory-revoke-menu.png" >/dev/null
+guestask "pointer 350 310"
+guestask click
+directory_released=0
+for _ in $(seq 200); do
+  if grep -Eq "drop: [0-9]+ of $LD \\(.*host-folder.*\\) released" "$W/controllerd.log"; then directory_released=1; break; fi
+  sleep 0.05
+done
+[[ "$directory_released" = 1 ]] || {
+  echo "atlas-drop-review: Atlas did not release the approved directory" >&2
+  tail -80 "$W/controllerd.log" >&2; exit 1;
+}
+sleep 0.6
+XDG_RUNTIME_DIR="$G" WAYLAND_DISPLAY="$guest_display" "$CAP" -o "$OUT/directory-revoked.png" >/dev/null
+echo "atlas-drop-review: captured revoked directory state: $OUT/directory-revoked.png"
+echo "atlas-drop-review: source events:"
+cat "$H/source.log"
+cat "$H/source-directory.log"
+echo "atlas-drop-review: Atlas domain=$LD; file and approved-directory grant/revoke states are captured"
+echo "atlas-drop-review: retained output at $OUT (set ATLAS_DROP_REVIEW_KEEP=1 to retain service logs and fixture)"

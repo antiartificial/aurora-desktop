@@ -76,5 +76,135 @@ case $verb in
         jq -nc --arg f "$f" --arg cs "$cs" --argjson w "$w" --argjson h "$h" --argjson d "$depth" --argjson n "$frames" \
           '{ok:true,format:$f,width:$w,height:$h,colorspace:$cs,depth:$d,frames:$n}'; }
     ;;
+  thumbnail@v1)
+    # The controller mounts exactly the selected input read-only. Keep the decode bounded both
+    # here and by policy.xml: a small thumbnail is not permission to allocate the source image's
+    # full theoretical dimensions or to leave a large temporary behind.
+    [ -z "$out" ] || die "thumbnail@v1 does not write an output file"
+    case $in in *\[* ) die "path contains '['";; esac
+    w=$(arg width); h=$(arg height)
+    [ -n "$w" ] || w=256
+    [ -n "$h" ] || h=256
+    isint "$w" 256 || die "width must be 1..256"
+    isint "$h" 256 || die "height must be 1..256"
+    size=$(stat -c '%s' -- "$in" 2>/dev/null) || die "cannot inspect input size"
+    isint "$size" 67108864 || die "input must be between 1 byte and 64 MiB"
+    tmp_png=$(mktemp --suffix=.png /tmp/aurora-thumbnail.XXXXXX) || die "cannot create bounded thumbnail image"
+    tmp=$(mktemp --suffix=.rgba /tmp/aurora-thumbnail-rgba.XXXXXX) || die "cannot create bounded thumbnail buffer"
+    tmp_b64=$(mktemp --suffix=.b64 /tmp/aurora-thumbnail-b64.XXXXXX) || die "cannot create bounded thumbnail response"
+    trap 'rm -f "$tmp_png" "$tmp" "$tmp_b64"' EXIT HUP INT TERM
+    limits='-limit area 16MP -limit memory 64MiB -limit map 128MiB -limit disk 256MiB -limit time 5'
+    # ImageMagick's policy denies delegates and all but the manifest's raster formats. Decode the
+    # first frame only, honor EXIF orientation, and cap the canvas before materializing RGBA.
+    # shellcheck disable=SC2086
+    magick $limits "$in[0]" -auto-orient -thumbnail "${w}x${h}>" -strip "PNG:$tmp_png" 2>/dev/null || die "not a supported raster image"
+    dims=$(magick identify -format '%w %h' "$tmp_png" 2>/dev/null) || die "thumbnail encoder returned invalid dimensions"
+    set -- $dims
+    [ "$#" -eq 2 ] || die "decoder returned invalid dimensions"
+    rw=$1; rh=$2
+    isint "$rw" 256 && isint "$rh" 256 || die "decoded dimensions exceed thumbnail bounds"
+    expected=$((rw * rh * 4))
+    [ "$expected" -le 262144 ] || die "decoded thumbnail exceeds the 256 KiB pixel bound"
+    # shellcheck disable=SC2086
+    magick $limits "$tmp_png" -depth 8 "RGBA:$tmp" || die "thumbnail decode failed"
+    actual=$(wc -c < "$tmp" | tr -d '[:space:]')
+    [ "$actual" = "$expected" ] || die "decoder returned an unexpected RGBA buffer size"
+    base64 < "$tmp" | tr -d '\n' > "$tmp_b64"
+    jq -nc --rawfile rgba "$tmp_b64" --argjson width "$rw" --argjson height "$rh" \
+      '{ok:true,format:"rgba8",width:$width,height:$height,rgba:$rgba}'
+    ;;
+  pdf.thumbnail@v1)
+    # Poppler renders only page one. The PDF is mounted read-only by the controller; this domain
+    # has no PDF write authority. Bound input, page raster dimensions, temporary file size and
+    # execution time independently before returning the same capped RGBA contract as thumbnails.
+    [ -z "$out" ] || die "pdf.thumbnail@v1 does not write an output file"
+    command -v pdftocairo >/dev/null || die "Poppler pdftocairo is unavailable in the domain's /usr"
+    command -v timeout >/dev/null || die "coreutils timeout is unavailable in the domain's /usr"
+    w=$(arg width); h=$(arg height)
+    [ -n "$w" ] || w=256
+    [ -n "$h" ] || h=256
+    isint "$w" 256 || die "width must be 1..256"
+    isint "$h" 256 || die "height must be 1..256"
+    size=$(stat -c '%s' -- "$in" 2>/dev/null) || die "cannot inspect PDF size"
+    isint "$size" 67108864 || die "PDF must be between 1 byte and 64 MiB"
+    command -v magick >/dev/null || die "magick is unavailable in the domain's /usr"
+    tmp_dir=$(mktemp -d /tmp/aurora-pdf-preview.XXXXXX) || die "cannot create PDF preview workspace"
+    trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
+    # RLIMIT_FSIZE is per-process and inherited by Poppler/ImageMagick (2048 x 512 bytes = 1 MiB).
+    ulimit -f 2048 || die "cannot set PDF output size limit"
+    # Bound the address space of Poppler and its image converter even when the domain has no cgroup cap.
+    ulimit -v 524288 || die "cannot set PDF process memory limit"
+    timeout --signal=TERM 8s pdftocairo -f 1 -l 1 -singlefile -scale-to 256 -png \
+      "$in" "$tmp_dir/page" >/dev/null 2>&1 || die "could not render the first PDF page"
+    tmp_png="$tmp_dir/page.png"
+    [ -f "$tmp_png" ] || die "Poppler returned no page image"
+    dims=$(magick identify -format '%w %h' "$tmp_png" 2>/dev/null) || die "PDF page image is invalid"
+    set -- $dims
+    [ "$#" -eq 2 ] || die "renderer returned invalid dimensions"
+    rw=$1; rh=$2
+    isint "$rw" 256 && isint "$rh" 256 || die "rendered page exceeds thumbnail bounds"
+    expected=$((rw * rh * 4))
+    [ "$expected" -le 262144 ] || die "rendered page exceeds the RGBA byte bound"
+    tmp="$tmp_dir/page.rgba"
+    magick -limit area 65536 -limit memory 64MiB -limit map 128MiB \
+      "$tmp_png" -background white -alpha remove -alpha off -depth 8 "RGBA:$tmp" \
+      || die "PDF page RGBA conversion failed"
+    actual=$(wc -c < "$tmp" | tr -d '[:space:]')
+    [ "$actual" = "$expected" ] || die "renderer returned an unexpected RGBA buffer size"
+    tmp_b64="$tmp_dir/page.b64"
+    base64 < "$tmp" | tr -d '\n' > "$tmp_b64"
+    jq -nc --rawfile rgba "$tmp_b64" --argjson width "$rw" --argjson height "$rh" \
+      '{ok:true,format:"rgba8",width:$width,height:$height,rgba:$rgba}'
+    ;;
+  icon.rasterise@v1)
+    # Theme decodes are narrower than ordinary previews: only PNG, only beneath the two
+    # declared theme roots, at most 2 MiB of source and a 128 px square result.
+    [ -z "$out" ] || die "icon.rasterise@v1 does not write an output file"
+    case $in in *\[* ) die "path contains '['";; esac
+    resolved=$(realpath -e -- "$in") || die "cannot resolve icon path"
+    case $in in
+      */.local/share/aurora/icons/*)
+        user_root=${in%%/.local/share/aurora/icons/*}/.local/share/aurora/icons
+        allowed_root=$(realpath -e -- "$user_root") || die "cannot resolve user icon theme root"
+        ;;
+      /usr/share/aurora/icons/*)
+        allowed_root=$(realpath -e -- /usr/share/aurora/icons) || die "cannot resolve system icon theme root"
+        ;;
+      *) die "icon input is outside the authorized theme directories";;
+    esac
+    case $resolved in
+      "$allowed_root"/*) ;;
+      *) die "icon input resolves outside its authorized theme directory";;
+    esac
+    case $resolved in
+      *.png|*.PNG) icon_format=png; max_source=2097152 ;;
+      *) die "icon.rasterise@v1 accepts PNG theme files only";;
+    esac
+    w=$(arg width); h=$(arg height)
+    [ -n "$w" ] || w=48
+    [ -n "$h" ] || h=48
+    isint "$w" 128 || die "width must be 1..128"
+    isint "$h" 128 || die "height must be 1..128"
+    size=$(stat -c '%s' -- "$resolved" 2>/dev/null) || die "cannot inspect icon size"
+    isint "$size" "$max_source" || die "icon exceeds its source size limit"
+    tmp_png=$(mktemp --suffix=.png /tmp/aurora-icon.XXXXXX) || die "cannot create bounded icon image"
+    tmp=$(mktemp --suffix=.rgba /tmp/aurora-icon-rgba.XXXXXX) || die "cannot create bounded icon buffer"
+    trap 'rm -f "$tmp_png" "$tmp"' EXIT HUP INT TERM
+    limits='-limit area 1MP -limit memory 16MiB -limit map 32MiB -limit disk 32MiB -limit time 3'
+    magick $limits "$resolved[0]" -thumbnail "${w}x${h}>" -strip "PNG:$tmp_png" 2>/dev/null || die "not a supported PNG theme icon"
+    dims=$(magick identify -format '%w %h' "$tmp_png" 2>/dev/null) || die "icon encoder returned invalid dimensions"
+    set -- $dims
+    [ "$#" -eq 2 ] || die "decoder returned invalid icon dimensions"
+    rw=$1; rh=$2
+    isint "$rw" 128 && isint "$rh" 128 || die "decoded icon exceeds dimension bound"
+    expected=$((rw * rh * 4))
+    [ "$expected" -le 65536 ] || die "decoded icon exceeds 64 KiB"
+    magick $limits "$tmp_png" -depth 8 "RGBA:$tmp" || die "icon rasterization failed"
+    actual=$(wc -c < "$tmp" | tr -d '[:space:]')
+    [ "$actual" = "$expected" ] || die "decoder returned an unexpected icon buffer size"
+    rgba=$(base64 < "$tmp" | tr -d '\n')
+    jq -nc --argjson width "$rw" --argjson height "$rh" --arg rgba "$rgba" \
+      '{ok:true,format:"rgba8",width:$width,height:$height,rgba:$rgba}'
+    ;;
   *) echo "unknown verb $verb" >&2; exit 2;;
 esac

@@ -12,6 +12,7 @@
 // AURORA_SOCKET passed to it as --socket; AURORA_TERMINAL / BROWSER_NO_TERMINAL see Open(); BROWSER_LOG=1 prints
 // what the pane shows; BROWSER_SELECT=name selects that entry at start; HELLO_QUIT_AFTER_MS quits for scripted runs.
 #include <Application.h>
+#include <Button.h>
 #include <Window.h>
 #include <View.h>
 #include <ListView.h>
@@ -40,7 +41,7 @@
 
 namespace {
 
-enum { kSelected = 'bsel', kInvoked = 'binv', kGoUp = 'bup_', kProv = 'bprv' };
+enum { kSelected = 'bsel', kInvoked = 'binv', kGoUp = 'bup_', kProv = 'bprv', kNetwork = 'bnet', kNetworkResult = 'bnrs' };
 
 // ---- a small JSON reader, enough for `aurora query show --json` -------------------------------------------------
 struct J {
@@ -104,7 +105,7 @@ struct Prov { ProvState state = kProvNone; std::vector<std::string> lines; };
 std::string AuroraBin() { const char* b = getenv("AURORA_BIN"); return b && *b ? b : "aurora"; }
 
 // Run argv with stdout and stderr captured (no shell: the path is an argv element, never parsed). 3 s ceiling.
-bool Capture(const std::vector<std::string>& argv, std::string* out, std::string* err, int* status)
+bool Capture(const std::vector<std::string>& argv, std::string* out, std::string* err, int* status, int timeoutSeconds = 3)
 {
 	int po[2], pe[2];
 	if (pipe(po) || pipe(pe)) return false;
@@ -119,7 +120,7 @@ bool Capture(const std::vector<std::string>& argv, std::string* out, std::string
 	}
 	close(po[1]); close(pe[1]);
 	struct pollfd fds[2] = {{po[0], POLLIN, 0}, {pe[0], POLLIN, 0}};
-	time_t deadline = time(NULL) + 3;
+	time_t deadline = time(NULL) + timeoutSeconds;
 	char buf[4096];
 	while ((fds[0].fd >= 0 || fds[1].fd >= 0) && time(NULL) < deadline) {
 		if (poll(fds, 2, 200) < 0 && errno != EINTR) break;
@@ -269,9 +270,12 @@ public:
 		BView* bg = new BView(Bounds(), "bg", B_FOLLOW_ALL, B_WILL_DRAW);
 		bg->SetViewColor(ui_color(B_PANEL_BACKGROUND_COLOR));
 		AddChild(bg);
-		fPath = new BStringView(BRect(10, 8, 600, 26), "path", "");
+		fPath = new BStringView(BRect(10, 8, 410, 26), "path", "");
 		fPath->SetFont(be_bold_font);
 		bg->AddChild(fPath);
+		BButton* network = new BButton(BRect(430, 5, 610, 29), "network-demo", "Network demo", new BMessage(kNetwork));
+		network->SetTarget(this);
+		bg->AddChild(network);
 		fList = new FileList(BRect(0, 0, 280, 335));
 		fList->SetSelectionMessage(new BMessage(kSelected));
 		fList->SetInvocationMessage(new BMessage(kInvoked));
@@ -296,6 +300,8 @@ public:
 			case kInvoked: Invoke(m->GetInt32("index", -1)); break;
 			case kGoUp: GoUp(); break;
 			case kProv: ShowProv(m); break;
+			case kNetwork: NetworkDemo(); break;
+			case kNetworkResult: ShowNetwork(m); break;
 			default: BWindow::MessageReceived(m);
 		}
 	}
@@ -377,6 +383,50 @@ private:
 			for (size_t k = 0; k < l.size(); k++) printf("PANE %s\n", l[k].second.c_str());
 			printf("PANE-END\n"); fflush(stdout);
 		}
+	}
+
+	void NetworkDemo()
+	{
+		std::vector<std::pair<bool, std::string> > lines;
+		lines.push_back(std::make_pair(true, "Manifest network demo"));
+		lines.push_back(std::make_pair(false, "Probing allowed and ungranted hosts..."));
+		fPane->Set(lines);
+		BMessenger me(this);
+		std::thread([me] {
+			BMessage result(kNetworkResult);
+			const char* hosts[] = {"example.com", "example.org"};
+			for (const char* host : hosts) {
+				std::string out, err;
+				int status = 0;
+				Capture({"curl", "-I", "-sS", "--fail", "--max-time", "5", std::string("https://") + host}, &out, &err, &status, 6);
+				std::string detail = host;
+				if (status == 0)
+					detail += ": allowed; response received";
+				else if (status == 127)
+					detail += ": curl unavailable in this runtime";
+				else if (!strcmp(host, "example.com") && err.find("certificate") != std::string::npos)
+					detail += ": allowed; TLS certificate check failed";
+				else if (err.find("403") != std::string::npos || err.find("refused") != std::string::npos)
+					detail += ": refused; no network grant";
+				else if (!strcmp(host, "example.com"))
+					detail += ": allowed; no response received";
+				else
+					detail += ": request failed: " + err.substr(0, err.find('\n'));
+				result.AddString("line", detail.c_str());
+			}
+			BMessenger(me).SendMessage(&result);
+		}).detach();
+	}
+
+	void ShowNetwork(BMessage* m)
+	{
+		std::vector<std::pair<bool, std::string> > lines;
+		lines.push_back(std::make_pair(true, "Manifest network demo"));
+		const char* s;
+		for (int32 i = 0; m->FindString("line", i, &s) == B_OK; ++i)
+			lines.push_back(std::make_pair(false, std::string(s)));
+		lines.push_back(std::make_pair(false, "See host verdicts in the Deskbar."));
+		fPane->Set(lines);
 	}
 
 	void Invoke(int i)

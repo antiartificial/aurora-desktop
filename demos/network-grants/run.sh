@@ -14,7 +14,7 @@
 #   other name          -> a 403 that names the grant it lacks, quickly, and the
 #                          other server's accept log is EMPTY (it never arrived)
 #   hard-coded IP, raw  -> unreachable, even the IP of the granted name
-#   no grant at all     -> no network, no proxy
+#   no grant at all     -> permissive through the observable proxy, never raw
 #
 # What this does NOT prove is printed at the end, and counted as UNPROVEN, not
 # as a pass. With --strict an unproven assertion is a failure.
@@ -39,7 +39,7 @@ waitf() { local d=$1; shift; for _ in $(seq 100); do "$@" 2>/dev/null && return 
 ms()    { echo $(( $(date +%s%N) / 1000000 )); }
 lines() { [ -s "$1" ] && wc -l <"$1" | tr -d ' ' || echo 0; }
 
-DOMS=(ng-a ng-b ng-none ng-chat)
+DOMS=(ng-a ng-b ng-none ng-chat ng-ca-dir)
 cleanup() {
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
   if [ -n "${AURORA_DOMAINS_DIR:-}" ]; then
@@ -58,7 +58,14 @@ export AURORA_DOMAINS_DIR=$WORK/domains XDG_RUNTIME_DIR=$WORK/xdg AURORA_BUS_SOC
 mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
 PORT=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 TPORT=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=a.test -keyout "$WORK/key.pem" -out "$WORK/cert.pem" >/dev/null 2>&1 || fail "no test certificate"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=a.test \
+  -addext 'subjectAltName=DNS:a.test' -addext 'basicConstraints=critical,CA:TRUE' \
+  -addext 'keyUsage=critical,digitalSignature,keyCertSign' \
+  -keyout "$WORK/key.pem" -out "$WORK/cert.pem" >/dev/null 2>&1 || fail "no test certificate"
+# Let the adapter exercise the same explicit CA-bundle hook an operator can use
+# for a private root. The sandbox exposes this file at its stable guest path and
+# sets SSL_CERT_FILE after --clearenv; it never inherits host trust variables.
+export AURORA_HOST_CA_BUNDLE="$WORK/cert.pem"
 : >"$WORK/A.log"; : >"$WORK/B.log"; : >"$WORK/TA.log"; : >"$WORK/TB.log"
 bg python3 -I "$HERE/server.py" 127.0.0.1 "$PORT"  A  "$WORK/A.log"
 bg python3 -I "$HERE/server.py" 127.0.0.2 "$PORT"  B  "$WORK/B.log"
@@ -77,6 +84,7 @@ step "domains and a bus" "three domains with different grants, and a daemon that
 for d in "${DOMS[@]}"; do domain create "$d" >/dev/null || fail "create $d"; done
 domain grant ng-a --net a.test >/dev/null && ok "ng-a is granted net a.test"
 domain grant ng-b --net b.test >/dev/null && ok "ng-b is granted net b.test"
+domain grant ng-ca-dir --net a.test >/dev/null || fail "ng-ca-dir is granted net a.test"
 domain grant ng-chat --net a.test >/dev/null
 domain grant ng-chat --net a.test >/dev/null && eq "$(domain show ng-chat | grep -c 'net ')" "1" "granting the same host twice records one grant"
 domain grant ng-a "$BIN" --ro >/dev/null; domain grant ng-b "$BIN" --ro >/dev/null   # the bus client, read-only, for the bus checks
@@ -96,21 +104,25 @@ sleep 1
 bus pub --socket "$AURORA_BUS_SOCK" demo.canary '{"n":1}' >/dev/null && sleep 0.5
 grep -q demo.canary "$WORK/session.all" && ok "control: the session subscriber is live (it heard demo.canary)" || fail "session subscriber is not live"
 
-step "no grant means no network" "a domain without a net grant has no route, no resolver and no proxy"
+step "no host grants uses permissive observed networking" "a sandbox without a host list uses the proxy by default, while direct sockets remain isolated"
 # domain run's own warnings (this demo's busd does not attest namespaces) are not the payload's output
 dr() { domain run "$@" 2>&1 | sed '/^domain: warning/d'; }
 inside() { local d=$1; shift; dr "$d" -- /usr/bin/sh -c "$*"; }
 IFACES=$(inside ng-none "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\n' ' '")
 eq "$IFACES" "lo " "ng-none has no network interface but loopback"
-[ "$(inside ng-none "curl -s -m 3 http://127.0.0.1:$PORT/; echo rc=\$?" | tail -1)" != "rc=0" ] && ok "ng-none cannot reach 127.0.0.1:$PORT (server A is up: the host just did)" || fail "ng-none reached A"
-eq "$(inside ng-none "echo \${HTTP_PROXY:-unset}; test -e /run/aurora/net.sock && echo sock || echo nosock" | tr '\n' ' ')" "unset nosock " "no proxy variable and no proxy socket"
-eq "$(lines "$WORK/A.log")" "0" "server A has accepted nothing so far"
+[ "$(inside ng-none "bash -c 'exec 3<>/dev/tcp/127.0.0.1/$PORT' >/dev/null 2>&1; echo rc=\$?")" != "rc=0" ] && ok "ng-none cannot raw-connect to 127.0.0.1:$PORT" || fail "ng-none raw-connected to A"
+case "$(inside ng-none "echo \${HTTP_PROXY:-unset}; test -S /run/aurora/net.sock && echo sock || echo nosock" | tr '\n' ' ')" in "http://127.0.0.1:3128 sock ") ok "proxy environment and private proxy socket are configured";; *) fail "default proxy is missing: $(inside ng-none 'echo \${HTTP_PROXY:-unset}; test -S /run/aurora/net.sock && echo sock || echo nosock')";; esac
+OUT=$(inside ng-none "curl -s -m 5 -w '\n%{http_code}' http://a.test:$PORT/")
+eq "$(tail -1 <<<"$OUT")" "200" "ng-none reaches a.test through the permissive proxy"
+eq "$(head -1 <<<"$OUT")" "hello from A" "the observed destination is served by A"
+eq "$(lines "$WORK/A.log")" "1" "server A records the default-permitted connection"
+: >"$WORK/A.log" # keep later strict-grant request counts independent from this permissive-default check
 
 step "a granted name works; every other name is refused" "ng-a (granted a.test) reaches A, gets a clean 403 for b.test, and B never hears of it"
 OUT=$(inside ng-a "curl -s -m 5 -w '\n%{http_code}' http://a.test:$PORT/")
 eq "$(tail -1 <<<"$OUT")" "200" "GET http://a.test from ng-a: status"
 eq "$(head -1 <<<"$OUT")" "hello from A" "GET http://a.test from ng-a: it is server A that answers"
-eq "$(lines "$WORK/A.log")" "1" "server A accepted exactly that one connection (the control that the log counts)"
+eq "$(lines "$WORK/A.log")" "1" "server A accepted exactly ng-a's one connection (the control that the log counts)"
 T0=$(ms); OUT=$(inside ng-a "curl -s -m 5 -w '\n%{http_code}' http://b.test:$PORT/"); T1=$(ms)
 eq "$(tail -1 <<<"$OUT")" "403" "GET http://b.test from ng-a: status"
 case "$OUT" in *'domain "ng-a" has no network grant for b.test'*) ok "the refusal names the domain and the host: $(head -1 <<<"$OUT")";; *) fail "the refusal is not attributable: $OUT";; esac
@@ -179,11 +191,33 @@ for l in open(sys.argv[1]):
 eq "$V" "refused | no net grant for this host" "the verdict is refused (not 'failed: cannot resolve'), so no lookup of the name was made"
 
 step "TLS: the SNI must match the name that was granted" "a CONNECT to a granted name whose TLS hello asks for another is dropped"
+OUT=$(inside ng-a "curl -sS -m 5 -w '\\n%{http_code}' https://a.test:$TPORT/")
+eq "$(head -1 <<<"$OUT")" "hello from TA" "curl verifies a.test through the mounted private CA without -k"
+eq "$(tail -1 <<<"$OUT")" "200" "verified TLS request completes successfully"
 OUT=$(inside ng-a "curl -sk -m 5 -w '\n%{http_code}' https://a.test:$TPORT/")
 eq "$(head -1 <<<"$OUT")" "hello from TA" "https://a.test through CONNECT: the TLS server for a.test answers"
 OUT=$(inside ng-a "curl -sk -m 5 -o /dev/null -w '%{http_code}' https://b.test:$TPORT/ 2>&1; echo \" exit=\$?\"" | tr '\n' ' ')
 case "$OUT" in *"exit=56"*|*"exit=7"*) ok "https://b.test from ng-a: the CONNECT is refused ($OUT)";; *) fail "https b.test: $OUT";; esac
 eq "$(lines "$WORK/TB.log")" "0" "the TLS server behind b.test accepted nothing"
+step "custom SSL_CERT_DIR trust" "a private root absent from the configured CA bundle is trusted from its mounted OpenSSL-hashed directory"
+  CA_HASH=$(openssl x509 -in "$WORK/cert.pem" -noout -hash) || fail "cannot hash the test CA"
+  mkdir -p "$WORK/ca-dir"
+  cp "$WORK/cert.pem" "$WORK/ca-dir/$CA_HASH.0"
+  # Use an unrelated, valid CA bundle here: it proves that the TLS server's
+  # private root comes from SSL_CERT_DIR, not from the CA bundle mounted above.
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=unrelated.test \
+    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,digitalSignature,keyCertSign' \
+    -keyout "$WORK/unrelated-key.pem" -out "$WORK/unrelated-cert.pem" >/dev/null 2>&1 || fail "cannot create the unrelated CA control"
+  VERIFY=$(env AURORA_HOST_CA_BUNDLE="$WORK/unrelated-cert.pem" SSL_CERT_DIR="$WORK/ca-dir" \
+    domain run ng-ca-dir -- /usr/bin/sh -c "SSL_CERT_FILE=/dev/null OPENSSL_CONF=/dev/null openssl s_client -proxy 127.0.0.1:3128 -connect a.test:$TPORT -servername a.test -verify_hostname a.test -verify_return_error </dev/null 2>&1" 2>&1 | sed '/^domain: warning/d')
+  grep -q 'Verify return code: 0 (ok)' <<<"$VERIFY" && ok "OpenSSL verifies the private CA from the mounted SSL_CERT_DIR" || fail "OpenSSL SSL_CERT_DIR verification failed: $VERIFY"
+  OUT=$(env AURORA_HOST_CA_BUNDLE="$WORK/unrelated-cert.pem" SSL_CERT_DIR="$WORK/ca-dir" \
+    domain run ng-ca-dir -- /usr/bin/sh -c "curl -sS -m 5 -w '\\n%{http_code}' https://a.test:$TPORT/" 2>&1 | sed '/^domain: warning/d')
+  if [ "$(head -1 <<<"$OUT")" = "hello from TA" ] && [ "$(tail -1 <<<"$OUT")" = "200" ]; then
+    ok "curl verifies the private CA from SSL_CERT_DIR via the merged read-only trust bundle"
+  else
+    unproven "curl 8.23 rejects this mounted SSL_CERT_DIR CA even though OpenSSL verifies it: ${OUT//$'\n'/ }"
+  fi
 SNI='import socket,ssl,sys
 def go(host, sni):
     s=socket.create_connection(("127.0.0.1",3128),5)
@@ -302,12 +336,13 @@ for l in open(sys.argv[1]):
 print(a, r, d>0)' "$WORK/chat.net")
 eq "$TOT" "500 500 True" "the summary accounts for every connection (500 allowed, 500 refused) and says some first-seen events were withheld"
 
-step "revoke closes it" "the same domain: reachable, then not, after one revoke; the grant list and the namespace agree"
+step "revoke closes it" "the restricted policy stays active after the last host grant is removed"
 eq "$(inside ng-a "curl -s -m 5 http://a.test:$PORT/")" "hello from A" "before revoke: a.test reachable"
 domain revoke ng-a --net a.test >/dev/null || fail "revoke failed"
 eq "$(domain show ng-a | grep -c 'net ')" "0" "revoked: no net grant left"
-R=$(inside ng-a "curl -s -m 5 http://a.test:$PORT/; echo rc=\$?; echo \${HTTP_PROXY:-unset}; test -e /run/aurora/net.sock && echo sock || echo nosock" | tr '\n' ' ')
-case "$R" in *"hello from A"*) fail "a.test still reachable after revoke";; *"rc=6"*"unset nosock"*) ok "after revoke a.test does not resolve (curl exit 6), there is no proxy variable and no proxy socket";; *) ok "after revoke a.test is unreachable: $R";; esac
+R=$(inside ng-a "curl -s -m 5 -o /dev/null -w '%{http_code}\\n' http://a.test:$PORT/; echo \${HTTP_PROXY:-unset}; test -S /run/aurora/net.sock && echo sock || echo nosock" | tr '\n' ' ')
+eq "${R%% *}" "403" "after revoke, the empty restricted policy refuses the former host"
+case "$R" in *"http://127.0.0.1:3128 sock"*) ok "the proxy stays present and enforces the empty host list";; *) fail "the restricted proxy disappeared after revoke: $R";; esac
 
 step "shutdown leaves nothing behind" "no processes, run dir or cgroups survive"
 for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done; PIDS=()

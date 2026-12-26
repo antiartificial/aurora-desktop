@@ -19,20 +19,46 @@ OUT="${ATLAS_DEMO_OUT:-$ROOT/harness/atlas-demo-out}"
 LIVE=0
 [ "${1:-}" = "--live" ] && LIVE=1
 
-ATLAS="$ROOT/kits/build/ui/atlas"
+ATLAS="$ROOT/kits/build/ui/atlas-review"
 COMP="$ROOT/compositor/target/release/aurora-compositor"
 CAP="$ROOT/harness/capture/target/release/aurora-capture"
 for b in "$ATLAS" "$COMP"; do
-  [ -x "$b" ] || { echo "atlas-demo: missing $b -- build it first" >&2; exit 2; }
+  [ -x "$b" ] || {
+    echo "atlas-demo: missing $b -- build with: cmake --build kits/build --target atlas-review -j4" >&2
+    exit 2
+  }
 done
 
 # ---- a directory worth showing ----------------------------------------------------------------
 # Named content, not a scratch dir: a reel of tmpXXXX directories demonstrates the widget and
 # none of the point.
-D=$(mktemp -d); W=$(mktemp -d); R=$(mktemp -d)
-trap 'kill ${AP:-} ${CP:-} ${CD:-} ${BP:-} 2>/dev/null; rm -rf "$D" "$W" "$R"' EXIT
+DEMO_TMPDIR="${ATLAS_DEMO_TMPDIR:-${HOME:-/tmp}/.cache}"
+mkdir -p "$DEMO_TMPDIR"
+D=$(mktemp -d "$DEMO_TMPDIR/aurora-atlas-demo.XXXXXX")
+W=$(mktemp -d "$DEMO_TMPDIR/aurora-atlas-work.XXXXXX")
+R=$(mktemp -d "$DEMO_TMPDIR/aurora-atlas-runtime.XXXXXX")
+LD=
+cleanup() {
+  if [ -n "${LD:-}" ]; then
+    env XDG_RUNTIME_DIR="${R:-/tmp}/xdg" AURORA_DOMAINS_DIR="${W:-/tmp}/domains" \
+      AURORA_BUS_SOCK="${AURORA_BUS_SOCK:-}" "$ROOT/build/bin/controller" \
+      --socket "${AURORA_BUS_SOCK:-/nonexistent}" stop --domain "$LD" >/dev/null 2>&1 || true
+    sleep 0.2
+    env XDG_RUNTIME_DIR="${R:-/tmp}/xdg" AURORA_DOMAINS_DIR="${W:-/tmp}/domains" \
+      "$ROOT/build/bin/domain" destroy "$LD" >/dev/null 2>&1 || true
+  fi
+  kill ${AP:-} ${CP:-} ${CD:-} ${BP:-} 2>/dev/null || true
+  wait 2>/dev/null || true
+  if [ -n "${ATLAS_DEMO_KEEP:-}" ]; then
+    echo "atlas-demo: retained fixture=$D services=$W runtime=$R"
+  else
+    rm -rf "$D" "$W" "$R" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
 mkdir -p "$D"/{Documents,Pictures,Projects,Music}
 mkdir -p "$D"/Projects/{aurora,atlas}
+mkdir -p "$D/.local/share/Trash/files" "$D/.local/share/Trash/info"
 cat > "$D/README.md" <<'EOF'
 Atlas
 =====
@@ -49,53 +75,144 @@ The preview pane you are reading this in links no decoder. Plain text is
 rendered with the same text stack that draws the filenames; anything else is
 preview@v1, a verb that runs in a domain holding the file read-only.
 EOF
-printf 'x' > "$D/photo.png"
 printf 'notes\n' > "$D/Documents/notes.txt"
 head -c 4096 /dev/urandom > "$D/archive.zip"
-
-# ---- the bus, so the context menu shows real verbs ---------------------------------------------
-"$ROOT/kits/build/busd" --data-dir "$W/buslog" 2>"$W/busd.err" & BP=$!
-for _ in $(seq 100); do grep -q "listening on" "$W/busd.err" 2>/dev/null && break; sleep 0.05; done
-AURORA_BUS_SOCK="$(grep -oE '/[^ ]*bus\.sock' "$W/busd.err" | head -1)"
-[ -n "$AURORA_BUS_SOCK" ] || AURORA_BUS_SOCK=/run/user/$(id -u)/aurora/bus.sock
-export AURORA_BUS_SOCK
-if [ -x "$ROOT/build/bin/controllerd" ]; then
-  "$ROOT/build/bin/controllerd" --socket "$AURORA_BUS_SOCK" --apps "$ROOT/apps" \
-    --no-compositor-approval >"$W/ctl.log" 2>&1 & CD=$!
-  sleep 1.2
-else
-  echo "atlas-demo: no controllerd; the context menu will show its no-registry reason" >&2
+# A short, deterministic clip for isolated preview review. Use a visibly changing source so the
+# midpoint and a later seek are different pictures. Headless mode puts it under Atlas's fixture
+# home; live mode mounts it into the window as a read-only powerbox drop.
+if command -v ffmpeg >/dev/null 2>&1; then
+  mkdir -p "$D/Videos"
+  ffmpeg -nostdin -v error -y -f lavfi -i "testsrc=size=320x240:rate=10:duration=4" \
+    -c:v mpeg4 -pix_fmt yuv420p "$D/Videos/review.mp4" >/dev/null 2>&1 || {
+      echo "atlas-demo: could not create the isolated video review fixture" >&2
+    }
+  # The context-action walkthrough needs a real PNG signature: a text byte with a .png suffix
+  # resolves as text/plain and cannot prove that the image app's manifest actions are surfaced.
+  ffmpeg -nostdin -v error -y -f lavfi -i "color=c=0x4287f5:size=96x72" -frames:v 1 \
+    -threads 1 "$D/Pictures/photo.png" >/dev/null 2>&1 || {
+      echo "atlas-demo: could not create the valid PNG action-menu fixture" >&2
+    }
+  ffmpeg -nostdin -v error -y -f lavfi -i "color=c=0xe88735:size=96x72" -frames:v 1 \
+    -threads 1 "$D/Pictures/second.png" >/dev/null 2>&1 || {
+      echo "atlas-demo: could not create the second valid PNG Masonry fixture" >&2
+    }
+  # Keep a copy in the authorized Masonry thumbnail scope as well as the Quick Look scope.
+  # This makes the same changing clip available for both midpoint-card and seek review.
+  [ ! -s "$D/Videos/review.mp4" ] || cp "$D/Videos/review.mp4" "$D/Pictures/review.mp4"
 fi
 
+# ---- the bus, so the context menu shows real verbs ---------------------------------------------
+# Never inherit the desktop session's bus socket. This private daemon and its log live under the
+# review workspace for both headless and live runs.
+AURORA_BUS_SOCK="$W/bus.sock"
+export AURORA_BUS_SOCK
+"$ROOT/build/bin/busd" --socket "$AURORA_BUS_SOCK" --data-dir "$W/buslog" \
+  2>"$W/busd.err" & BP=$!
+for _ in $(seq 100); do grep -q "listening on" "$W/busd.err" 2>/dev/null && break; sleep 0.05; done
+[ -S "$AURORA_BUS_SOCK" ] || { cat "$W/busd.err" >&2; echo "atlas-demo: private bus did not start" >&2; exit 1; }
 # ---- live: nest on the current desktop and stop here -------------------------------------------
 if [ "$LIVE" = 1 ]; then
   [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || { echo "atlas-demo --live needs a graphical session" >&2; exit 2; }
+  mkdir -p "$R/xdg/aurora"
+  chmod 700 "$R" "$R/xdg" "$R/xdg/aurora"
+  export AURORA_DOMAINS_DIR="$W/domains"
+  if [ -x "$ROOT/build/bin/controllerd" ]; then
+    # Keep live review isolated exactly like the captured reel. This local stack remains available
+    # for the lifetime of the window and is torn down by the existing EXIT trap.
+    env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" \
+      "$ROOT/build/bin/controllerd" \
+      --socket "$AURORA_BUS_SOCK" --apps "$ROOT/apps" --domain-bin "$ROOT/build/bin/domain" \
+      --drop-socket "$R/aurora-drop.sock" --compositor-socket "$R/aurora-trusted.sock" \
+      --preflight-bin "$ROOT/build/bin/aurora-preflight" >"$W/ctl.log" 2>&1 & CD=$!
+    sleep 1.2
+  else
+    echo "atlas-demo: no controllerd; the context menu will show its no-registry reason" >&2
+  fi
   echo "atlas-demo: starting the compositor as a window on this desktop; close it to finish"
-  "$COMP" >"$R/comp.log" 2>&1 & CP=$!
+  "$COMP" --trusted-socket "$R/aurora-trusted.sock" --drop-socket "$R/aurora-drop.sock" \
+    --bus-socket "$AURORA_BUS_SOCK" --display-file "$R/xdg/aurora/display" \
+    >"$R/comp.log" 2>&1 & CP=$!
   for _ in $(seq 200); do grep -aq 'socket wayland' "$R/comp.log" && break; sleep 0.05; done
   sock=$(grep -aoE 'socket wayland-[0-9]+' "$R/comp.log" | head -1 | awk '{print $2}')
   [ -n "$sock" ] || { echo "atlas-demo: the compositor created no socket; see $R/comp.log" >&2; exit 1; }
-  # Live keeps the REAL home, so the sidebar browses the actual filesystem -- the demo directory
-  # is only where it starts, because its README explains what you are looking at. The recorded
-  # reel overrides HOME instead, so the reel shows content chosen for it.
-  env -u DISPLAY WAYLAND_DISPLAY="$sock" ATLAS_DIR="$D" "$ATLAS"
+  # The app uses the isolated fixture runtime, while the nested compositor's Wayland socket
+  # belongs to the host runtime. Wayland clients accept an absolute WAYLAND_DISPLAY path; a
+  # socket basename would be resolved under the wrong XDG_RUNTIME_DIR and fail to connect.
+  host_runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  wayland_socket="$host_runtime/$sock"
+  # Launch through controllerd so this is the actual window-domain path, then mount the synthetic
+  # clip into that exact live domain as a read-only drop. The app's host HOME is never exposed.
+  launch=$(env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" \
+    AURORA_BUS_SOCK="$AURORA_BUS_SOCK" "$ROOT/build/bin/controller" \
+    --socket "$AURORA_BUS_SOCK" launch org.example.atlas) || {
+      echo "atlas-demo: controller launch failed: $launch" >&2
+      exit 1
+    }
+  printf '%s\n' "$launch"
+  domain=$(printf '%s\n' "$launch" | sed -n 's/.*"domain"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+  [ -n "$domain" ] || { echo "atlas-demo: launch response did not include a window domain" >&2; exit 1; }
+  LD=$domain
+  if [ -s "$D/Videos/review.mp4" ]; then
+    # The window's data directory is private to this domain. Seed the synthetic media there so
+    # the live run exercises Atlas's ordinary ~/Pictures and ~/Videos authorization paths (and
+    # Masonry's local thumbnail cache), rather than conflating them with the drop-preview route.
+    # The root data directory is user-private; these modes let the subordinate-UID app traverse
+    # the seeded folders and read the fixture without making it writable.
+    local_data="$AURORA_DOMAINS_DIR/$domain/data"
+    mkdir -p "$local_data/Pictures" "$local_data/Videos"
+    chmod 755 "$local_data/Pictures" "$local_data/Videos"
+    cp "$D/Videos/review.mp4" "$local_data/Pictures/review.mp4"
+    cp "$D/Videos/review.mp4" "$local_data/Videos/review.mp4"
+    chmod 644 "$local_data/Pictures/review.mp4" "$local_data/Videos/review.mp4"
+    echo "atlas-demo: private media ready; use Ctrl+L and open /domain/data/Videos or /domain/data/Pictures"
+
+    # Keep a separate read-only powerbox drop to review the host-file path independently.
+    drop=$(env XDG_RUNTIME_DIR="$R/xdg" AURORA_DOMAINS_DIR="$AURORA_DOMAINS_DIR" \
+      AURORA_BUS_SOCK="$AURORA_BUS_SOCK" "$ROOT/build/bin/domain" drop "$domain" \
+      "$D/Videos/review.mp4" --ro) || {
+        echo "atlas-demo: could not mount isolated review video into $domain" >&2
+        exit 1
+      }
+    printf 'atlas-demo: read-only review clip mounted at %s\n' \
+      "$(printf '%s' "$drop" | sed -n 's/.*"guest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  else
+    echo "atlas-demo: ffmpeg video fixture unavailable; live video preview cannot be reviewed" >&2
+  fi
+  echo "atlas-demo: Atlas is running in $domain; close the nested compositor window to finish"
+  echo "atlas-demo: host-drop review: drag a host file onto Atlas; the compositor asks before granting temporary read-only access"
+  echo "atlas-demo: press A to allow, or D/Esc to deny; an allowed drop opens its temporary /run/aurora/drops entry in Atlas"
+  wait "$CP"
   exit 0
 fi
 
 # ---- headless: run, drive, capture -------------------------------------------------------------
 [ -x "$CAP" ] || { echo "atlas-demo: missing $CAP (cargo build --release in harness/capture)" >&2; exit 2; }
+# Headless and live modes both need the app registry for real context actions.
+if [ -x "$ROOT/build/bin/controllerd" ]; then
+  mkdir -p "$W/domains"
+  env XDG_RUNTIME_DIR="$R" AURORA_DOMAINS_DIR="$W/domains" AURORA_BUS_SOCK="$AURORA_BUS_SOCK" \
+    "$ROOT/build/bin/controllerd" --socket "$AURORA_BUS_SOCK" --apps "$ROOT/apps" \
+    --domain-bin "$ROOT/build/bin/domain" --preflight-bin "$ROOT/build/bin/aurora-preflight" \
+    --no-compositor-approval >"$W/ctl.log" 2>&1 & CD=$!
+  sleep 1.2
+else
+  echo "atlas-demo: no controllerd; the context menu will show its no-registry reason" >&2
+fi
 rm -rf "$OUT"; mkdir -p "$OUT"
 # The output is bigger than the window on purpose: Atlas opens at the design's 960x640 now,
-# and the Deskbar's overlay lives at the top right of the OUTPUT -- a window that reaches it is
-# recorded with it on top.
+# and the Deskbar's overlay lives at the top right of the OUTPUT. The complete desktop is the
+# default movie because the fixed tour app window and Deskbar are both part of the experience.
 env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$R" \
   "$COMP" --headless=1600x1000 --test-input "$R/ti" >"$R/comp.log" 2>&1 & CP=$!
 for _ in $(seq 200); do [ -S "$R/ti" ] && grep -aq 'socket wayland' "$R/comp.log" && break; sleep 0.05; done
 sock=$(grep -aoE 'socket wayland-[0-9]+' "$R/comp.log" | head -1 | awk '{print $2}')
 [ -n "$sock" ] || { echo "atlas-demo: the compositor created no socket; see $R/comp.log" >&2; exit 1; }
 
-env XDG_RUNTIME_DIR="$R" WAYLAND_DISPLAY="$sock" HOME="$D" ATLAS_DIR="$D" ATLAS_SIZE=960x640 \
-  "$ATLAS" >"$R/atlas.out" 2>&1 & AP=$!
+env XDG_RUNTIME_DIR="$R" AURORA_DOMAINS_DIR="$W/domains" AURORA_BUS_SOCK="$AURORA_BUS_SOCK" \
+  WAYLAND_DISPLAY="$sock" HOME="$D" XDG_DATA_HOME="$D/.local/share" \
+  XDG_CONFIG_HOME="$D/.config" XDG_CACHE_HOME="$D/.cache" \
+  ATLAS_DIR="$D" ATLAS_SIZE=960x640 \
+  AURORA_ATLAS_REVIEW_ACTION_DELAY_MS=500 "$ATLAS" >"$R/atlas.out" 2>&1 & AP=$!
 for _ in $(seq 200); do grep -aq 'deco: layout' "$R/comp.log" && break; sleep 0.05; done
 sleep 1.0
 
@@ -106,10 +223,46 @@ n=0
 # absolute numbers with a comment saying they had been read off a capture, and adding one
 # toolbar control silently turned its "View" click into a click on something else -- the reel
 # went on looking plausible while testing the wrong things.
-geom=$(grep -a 'deco: layout' "$R/comp.log" | tail -1 | grep -oE 'window=[0-9]+,[0-9]+,[0-9]+,[0-9]+' | cut -d= -f2)
+geom=$(TI_OFFSET=0,0 python3 -I "$ROOT/demos/kitchen-sink/ti.py" "$R/ti" state |
+  python3 -c 'import json,sys; s=sys.stdin.read().split(" -> ok ",1)[-1]; d=json.loads(s); w=next((x for x in d["windows"] if x.get("app_id")=="org.example.atlas"), d["windows"][-1]); print(",".join(str(w[k]) for k in ("x","y","w","h")))' 2>/dev/null)
+if [ -z "$geom" ]; then
+  echo "atlas-demo: no Atlas window geometry found through test-input; see $R/comp.log" >&2
+  exit 1
+fi
 IFS=, read -r WX WY WW WH <<<"$geom"
 export TI_OFFSET="$WX,$WY"
-ti() { python3 -I "$ROOT/demos/kitchen-sink/ti.py" "$R/ti" --pause 0.08 "$@" >/dev/null 2>&1; }
+ti() {
+  if [ -n "${ATLAS_DEMO_VERBOSE:-}" ]; then
+    python3 -I "$ROOT/demos/kitchen-sink/ti.py" "$R/ti" --pause "${TI_PAUSE:-0.08}" "$@"
+  else
+    python3 -I "$ROOT/demos/kitchen-sink/ti.py" "$R/ti" --pause "${TI_PAUSE:-0.08}" "$@" >/dev/null 2>&1
+  fi
+}
+assert_atlas_title() {
+  local expected=$1 actual
+  actual=$(TI_OFFSET=0,0 python3 -I "$ROOT/demos/kitchen-sink/ti.py" "$R/ti" state |
+    python3 -c 'import json,sys; s=sys.stdin.read().split(" -> ok ",1)[-1]; d=json.loads(s); print(next((w.get("title","") for w in d["windows"] if w.get("app_id")=="org.example.atlas"),""))')
+  if [ "$actual" != "$expected" ]; then
+    echo "atlas-demo: expected Atlas title '$expected', got '$actual'" >&2
+    exit 1
+  fi
+}
+assert_manual_picture_order() {
+  python3 - "$D/.config/aurora/atlas-views.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    folders = json.load(f)["folders"]
+key = next((name for name in folders if name.rstrip("/").endswith("/Pictures")), None)
+if key is None:
+    raise SystemExit(f"atlas-demo: Pictures missing from saved folder views: {list(folders)}")
+record = folders[key]
+expected = [key + "/second.png", key + "/photo.png"]
+if not record.get("manual") or record.get("view") != 2:
+    raise SystemExit("atlas-demo: Pictures view/manual state was not persisted")
+if record.get("manual_order", [])[:2] != expected:
+    raise SystemExit(f"atlas-demo: unexpected persisted manual order: {record.get('manual_order')}")
+PY
+}
 # Each beat is captured several times so it HOLDS in the reel. Capturing is the slow part, so
 # the hold is frames rather than a sleep: a reel that flashes each state for 40 ms shows nothing.
 beat() {
@@ -126,14 +279,23 @@ beat() {
 # 8 and is four 28 px buttons 4 apart (the sidebar toggle, Back, Forward, Up); the right one is
 # counted back from the right edge: the preview toggle, then the 38-wide view menu button.
 TB_Y=22
-PREVIEW_X=$((WW - 22)); VIEW_X=$((WW - 59))
+PREVIEW_X=$((WW - 22)); VIEW_X=$((WW - 100))
+# Quick Look is a full-window sheet. Place the timestamp scrubber and its action relative to the
+# measured client geometry so the seek demonstration survives a compositor scale/window-size
+# change. These fractions track the controls in the design's centered video preview layout.
+VIDEO_CONTROLS_X=$((WW * 64 / 100)); VIDEO_ACTION_X=$((WW * 87 / 100))
+VIDEO_CONTROLS_Y=$((WH * 46 / 100))
+# With the Preview pane open, its video controls sit below the reserved thumbnail card in the
+# right-hand band. Keep these independent of the fullscreen Quick Look coordinates above.
+PANE_SEEK_X=$((WW * 82 / 100)); PANE_ACTION_X=$((WW * 92 / 100))
+PANE_CONTROLS_Y=$((WH * 48 / 100))
 # The list: rows are 24 tall and start under the 44 px toolbar and the 26 px header.
 row_y() { echo $((71 + 24 * $1 + 12)); }
-# The fixture's own order: folders first, then the files case-insensitively -- Documents,
-# Music, Pictures, Projects, archive.zip, photo.png, README.md. Guessing it the other way round
-# previewed the zip and called it the README in the log, which is the sort of thing a reel
-# states confidently and nobody checks.
-PNG_Y=$(row_y 5); README_Y=$(row_y 6)
+# The fixture's own order is directories first, then files case-insensitively. Videos is an
+# optional directory when ffmpeg is available, so derive file row positions from the fixture.
+DIR_COUNT=$(find "$D" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l)
+README_INDEX=$((DIR_COUNT + 1))
+README_Y=$(row_y "$README_INDEX")
 
 echo "atlas-demo: recording"
 beat "Atlas opens: the toolbar is icons with the location in it"
@@ -142,22 +304,217 @@ ti "pointer $VIEW_X $TB_Y" click;            beat "the view menu, under the butt
 ti "key Escape";                             beat "dismissed" 3
 ti "pointer $PREVIEW_X $TB_Y" click;         beat "the preview pane reveals"
 ti "pointer 300 $README_Y" click;            beat "README.md previews in process: text needs no decoder"
-ti "pointer 300 $PNG_Y" rclick;              beat "the plumber says what can be done with a PNG"
+if [ -s "$D/Videos/review.mp4" ]; then
+  ti "pointer 300 $(row_y 4)" click "key Return"; beat "open the Videos fixture"
+  ti "sleep 1"
+  # The pane was revealed near the start of the tour. Select the clip and let its isolated midpoint
+  # preview arrive, then choose a later timestamp and explicitly decode it in the pane itself.
+  ti "pointer 300 $(row_y 0)" click "sleep 3"; beat "the Preview pane loads the isolated midpoint frame"
+  ti "pointer $PANE_SEEK_X $PANE_CONTROLS_Y" click; beat "the Preview pane selects a later frame"
+  ti "pointer $PANE_ACTION_X $PANE_CONTROLS_Y" click "sleep 3"; \
+    beat "the Preview pane decodes the selected timestamp"
+  ti "pointer 300 $(row_y 0)" click "key space" "sleep 3"; beat "Quick Look opens on the clip midpoint"
+  ti "pointer $VIDEO_CONTROLS_X $VIDEO_CONTROLS_Y" click; \
+    beat "the scrubber selects a later interior time"
+  ti "pointer $VIDEO_ACTION_X $VIDEO_CONTROLS_Y" click "sleep 3"; \
+    beat "Preview frame decodes the selected timestamp"
+  ti "key Escape";                              beat "return to the video listing" 2
+  # Exercise the publisher-scoped agent route, not just the pointer-driven preview controls.
+  # Resolve the publisher from the controller's canonical surface list and ask the exact Atlas
+  # window to decode a selected frame at 1.25 seconds through its isolated media provider.
+  surface_list_json=$(AURORA_BUS_SOCK="$AURORA_BUS_SOCK" "$ROOT/build/bin/bus" \
+    send registry surface.list@v1 '{}')
+  publisher_id=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((s.get("publisher","") for s in d.get("surfaces",[]) if s.get("app")=="org.example.atlas"),""))' \
+    <<<"$surface_list_json")
+  if [ -n "$publisher_id" ]; then
+    preview_action=$(python3 -c 'import json,sys; print(json.dumps({"app":"org.example.atlas","action":"preview-frame","publisher":sys.argv[1],"args":{"at_seconds":1.25}}))' \
+      "$publisher_id")
+    if action_reply=$(AURORA_BUS_SOCK="$AURORA_BUS_SOCK" "$ROOT/build/bin/bus" \
+         send registry ui.act@v1 "$preview_action"); then
+      printf '%s\n' "$action_reply" >"$OUT/preview-frame-action.json"
+      ti "sleep 3"
+      beat "controller action decodes the selected video at 1.25 seconds"
+    else
+      echo "atlas-demo: controller rejected the preview-frame action" >&2
+      exit 1
+    fi
+  else
+    echo "atlas-demo: Atlas surface publication was not visible to the session" >&2
+    exit 1
+  fi
+fi
+ti "key BackSpace";                           beat "navigate back to the fixture Home folder" 3
+# Exercise the real asynchronous copy path, including the staged publish and content durability
+# barrier. This is a visible walkthrough assertion as well as a screenshot: a completion message
+# alone would not prove the resulting file exists with all of its bytes.
+rm -f "$D/README copy.md"
+ti "pointer 300 $README_Y" click "down ctrl" "key c" "up ctrl"; \
+                                               beat "Ctrl+C captures the selected file for copy"
+ti "down ctrl" "key v" "up ctrl" "sleep 1";    beat "Ctrl+V publishes the staged copy"
+copied=0
+for _ in $(seq 100); do
+  if [ -f "$D/README copy.md" ] && cmp -s "$D/README.md" "$D/README copy.md"; then
+    copied=1
+    break
+  fi
+  sleep 0.05
+done
+[ "$copied" -eq 1 ] || {
+  echo "atlas-demo: copied README does not match its source" >&2
+  exit 1
+}
+echo "atlas-demo: staged copy matches source bytes"
+# Exercise the recoverable-delete and restore path on that copied file. Trash is a sibling Place
+# in this fixture home; Restore is the second actionable row after Open in its context menu.
+ti "pointer 300 $(row_y "$README_INDEX")" click "key Delete" "sleep 1"; \
+                                               beat "Delete moves the copied file into recoverable Trash"
+[ ! -e "$D/README copy.md" ] || {
+  echo "atlas-demo: Delete left the copied file in its original folder" >&2
+  exit 1
+}
+ti "pointer 60 135" click click "sleep 0.8";    beat "the Trash Place shows the recoverable item"
+ti "pointer 300 $(row_y 0)" click "pointer 300 $(row_y 0)" rclick; \
+                                               beat "the Trash context menu offers Restore"
+RESTORE_MENU_Y=$(( $(row_y 0) + 52 ))
+ti "pointer 350 $RESTORE_MENU_Y" click "sleep 1"; \
+                                               beat "Restore returns the file from Trash"
+restored_copy=0
+for _ in $(seq 100); do
+  if [ -f "$D/README copy.md" ] && cmp -s "$D/README.md" "$D/README copy.md"; then
+    restored_copy=1
+    break
+  fi
+  sleep 0.05
+done
+[ "$restored_copy" = 1 ] || {
+  echo "atlas-demo: Restore did not recover the copied file" >&2
+  exit 1
+}
+echo "atlas-demo: restored copy matches source bytes"
+if [ -s "$D/Pictures/photo.png" ]; then
+  # Restore returns to Trash/files. Go back to the fixture Home explicitly before opening Pictures;
+  # otherwise the following clicks land on an empty Trash listing and the scripted beats merely
+  # describe actions that never happened.
+  ti "pointer 60 83" click "sleep 1";           beat "return Home after restoring from Trash"
+  assert_atlas_title "Home"
+  ti "pointer 300 $(row_y 2)" click "key Return" "sleep 0.5"; beat "open Pictures for a manifest-scoped image action"
+  assert_atlas_title "Pictures"
+  # Verify the actual gallery reordering path, then inspect the durable identity order written by
+  # Atlas. Coordinates are client-surface local; the compositor's reported y origin already
+  # excludes the titlebar.
+  ti "pointer $VIEW_X $TB_Y" click;                  beat "open the presentation menu"
+  ti "pointer $((WW - 115)) 116" click "sleep 0.3"; beat "switch Pictures to Masonry"
+  ti "pointer $VIEW_X $TB_Y" click;                  beat "open Masonry presentation options"
+  ti "pointer $((WW - 115)) 199" click "sleep 0.3"; beat "enable manual arrangement"
+  ti "pointer 600 190" press "sleep 0.2" "pointer 300 190" "sleep 0.2" release "sleep 0.5"
+  beat "drag second.png ahead of photo.png"
+  if ! assert_manual_picture_order; then exit 1; fi
+  echo "atlas-demo: persisted Masonry order is second.png, photo.png"
+  ti "pointer 300 $(row_y 0)" click;              beat "select the valid PNG"
+  ti "pointer 300 $(row_y 0)" rclick;             beat "the file context menu opens promptly" 1
+  # Discovery starts only when More actions is selected. Capture the focused menu immediately,
+  # then again after its async registry response has had time to arrive.
+# The first menu is anchored over the selected row; its More actions row is
+# 170 px below that row. The compact secondary popup is then anchored at the
+# same point, with App actions 106 px below the selected row.
+MORE_ACTIONS_Y=$(( $(row_y 0) + 170 ))
+APP_ACTIONS_Y=$(( $(row_y 0) + 106 ))
+APP_ACTION_FIRST_ROW_Y=$(( $(row_y 0) + 24 ))
+  TI_PAUSE=0.01 ti "pointer 350 $MORE_ACTIONS_Y" click
+                                               beat "More actions opens and starts app-action discovery" 1
+  # registry.plumb may take up to the client's two-second timeout after the review-only delay;
+  # leave the submenu open long enough to capture the actual row refresh before selecting it.
+  ti "sleep 3";                                 beat "the app-action row is ready in the same menu" 2
+  # The provider list is grouped behind App actions so it cannot sprawl across the common menu.
+  # Open the provider list with the pointer; then exercise its keyboard focus and navigation.
+  ti "pointer 350 $APP_ACTIONS_Y" click "sleep 0.2"; \
+                                               beat "App actions opens the registry verbs"
+  # The registry orders ImageMagick's histogram action first and identify second.
+  # Put the pointer on the first row, then prove Down selects identify and Return runs it.
+  ti "pointer 350 $APP_ACTION_FIRST_ROW_Y" "key Down"; \
+                                               beat "keyboard moves the selection to identify@v1"
+  ti "key Return" "sleep 3"; \
+                                               beat "ImageMagick identifies the selected image through the controller"
 ti "key Escape";                             beat "dismissed" 3
+fi
 ti "pointer 60 57" click;                    beat "clicking a place in the sidebar navigates"
 ti "pointer 202 300" press "pointer 320 300" "sleep 0.2" "pointer 320 300" release
                                              beat "and the divider is yours to drag"
 
 kill $AP 2>/dev/null
+wait "$AP" 2>/dev/null || true
+AP=
+# Reopen the persisted Pictures folder in a fresh Atlas process. The JSON assertion above proves
+# the write; this second surface proves Atlas restores the Masonry view and visual item order.
+env XDG_RUNTIME_DIR="$R" AURORA_DOMAINS_DIR="$W/domains" AURORA_BUS_SOCK="$AURORA_BUS_SOCK" \
+  WAYLAND_DISPLAY="$sock" HOME="$D" XDG_DATA_HOME="$D/.local/share" \
+  XDG_CONFIG_HOME="$D/.config" XDG_CACHE_HOME="$D/.cache" \
+  ATLAS_DIR="$D/Pictures" ATLAS_SIZE=960x640 "$ATLAS" >"$R/atlas-reopened.out" 2>&1 & AP=$!
+for _ in $(seq 100); do
+  grep -aq 'ui: first frame' "$R/atlas-reopened.out" && break
+  if ! kill -0 "$AP" 2>/dev/null; then
+    echo "atlas-demo: Atlas exited before reopening the persisted Pictures folder" >&2
+    cat "$R/atlas-reopened.out" >&2
+    exit 1
+  fi
+  sleep 0.05
+done
+sleep 0.5
+assert_atlas_title "Pictures"
+beat "fresh Atlas launch restores the saved Masonry folder" 3
+env XDG_RUNTIME_DIR="$R" WAYLAND_DISPLAY="$sock" \
+  "$CAP" -o "$OUT/masonry-reopened.png" >/dev/null 2>&1 || {
+    echo "atlas-demo: could not capture the reopened Masonry view" >&2
+    exit 1
+  }
+echo "atlas-demo: reopened Masonry capture: $OUT/masonry-reopened.png"
+kill "$AP" 2>/dev/null || true
+python3 - "$W/buslog" "$D/Pictures/photo.png" "$D/Pictures/second.png" <<'PY'
+import glob, json, os, sys
+
+root, *expected = sys.argv[1:]
+requested = set()
+for filename in glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True):
+    with open(filename, encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            payload = event.get("payload", {})
+            if (event.get("kind") == "request" and
+                event.get("verb") == "registry.invoke@v1" and
+                payload.get("app") == "org.aurora.magick" and
+                payload.get("verb") == "thumbnail@v1"):
+                requested.add(payload.get("input"))
+missing = [path for path in expected if path not in requested]
+if missing:
+    raise SystemExit("atlas-demo: Masonry did not request isolated thumbnails for: " +
+                     ", ".join(missing))
+print("atlas-demo: isolated Masonry image thumbnails requested for photo.png and second.png")
+PY
 
 # ---- assemble -----------------------------------------------------------------------------------
 if command -v ffmpeg >/dev/null 2>&1; then
-  ffmpeg -y -framerate 6 -i "$OUT/f%04d.png" -vf "crop=$WW:$WH:$WX:$WY,scale=1050:-2:flags=lanczos" \
-    -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$OUT/atlas.mp4" >/dev/null 2>&1 \
-    && echo "atlas-demo: $OUT/atlas.mp4"
-  ffmpeg -y -framerate 6 -i "$OUT/f%04d.png" \
-    -vf "crop=$WW:$WH:$WX:$WY,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse" \
-    "$OUT/atlas.gif" >/dev/null 2>&1 && echo "atlas-demo: $OUT/atlas.gif"
+  # The window may have odd dimensions after compositor scaling; yuv420p requires even
+  # output dimensions, so round the scaled height down to an even number explicitly. Use
+  # ffmpeg's built-in MPEG-4 encoder rather than optional libx264, which is absent on some
+  # supported distributions.
+  if ffmpeg -y -framerate 6 -i "$OUT/f%04d.png" -vf "scale=1050:trunc(ow/a/2)*2:flags=lanczos" \
+    -c:v mpeg4 -q:v 5 -pix_fmt yuv420p -movflags +faststart "$OUT/atlas.mp4" >/dev/null 2>&1; then
+    echo "atlas-demo: $OUT/atlas.mp4"
+  else
+    rm -f "$OUT/atlas.mp4"
+    echo "atlas-demo: MP4 encoding failed; PNG frames remain in $OUT" >&2
+  fi
+  if ffmpeg -y -framerate 6 -i "$OUT/f%04d.png" \
+    -vf "scale=960:-2:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse" \
+    "$OUT/atlas.gif" >/dev/null 2>&1; then
+    echo "atlas-demo: $OUT/atlas.gif"
+  else
+    rm -f "$OUT/atlas.gif"
+    echo "atlas-demo: GIF encoding failed; PNG frames remain in $OUT" >&2
+  fi
 else
   echo "atlas-demo: no ffmpeg; the frames are in $OUT"
 fi

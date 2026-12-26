@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="aurora_atlas_panel_v1">
+  <copyright>
+    Copyright 2026 Aurora contributors
+    SPDX-License-Identifier: MIT
+  </copyright>
+  <interface name="aurora_atlas_panel_manager_v1" version="1">
+    <description summary="bounded compositor effect declarations for application panels">
+      This protocol carries presentation-only data. It must never be used to send file names,
+      paths, contents, or an unbounded list of items to the compositor. Aurora advertises the
+      manager only to controller-launched Atlas window domains.
+    </description>
+    <request name="get_effect">
+      <arg name="id" type="new_id" interface="aurora_atlas_panel_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+  <interface name="aurora_atlas_panel_v1" version="1">
+    <description summary="bounded aggregate state for one toplevel surface">
+      The region is in surface-local logical coordinates. Selection centers are normalized to
+      0..10000. The compositor clamps every field and applies the configured region and frame
+      budgets. A client should submit only when visible state changes.
+    </description>
+    <enum name="error">
+      <entry name="invalid_surface" value="0" summary="surface is not owned by this client or not a mapped toplevel"/>
+      <entry name="invalid_region" value="1" summary="region dimensions are empty or invalid"/>
+    </enum>
+    <event name="policy">
+      <description summary="compositor policy for this surface's optional panel effect">
+        A disabled policy means the client must retain its flat opaque panel. motion is 0 for Off,
+        1 for Reduced, and 2 for Full.
+      </description>
+      <arg name="enabled" type="uint"/>
+      <arg name="max_region_fraction_milli" type="uint"/>
+      <arg name="max_fps" type="uint"/>
+      <arg name="strength_milli" type="uint"/>
+      <arg name="motion" type="uint"/>
+    </event>
+    <request name="set_state">
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="palette_seed" type="uint"/>
+      <arg name="image_count" type="uint"/>
+      <arg name="video_count" type="uint"/>
+      <arg name="document_count" type="uint"/>
+      <arg name="selected_x" type="uint" summary="normalized 0..10000; ignored if selected_count is zero"/>
+      <arg name="selected_y" type="uint" summary="normalized 0..10000; ignored if selected_count is zero"/>
+      <arg name="selected_count" type="uint" summary="clamped to 1"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>

@@ -1,0 +1,16 @@
+# Nano is a launchable editing session in Aurora's first-party terminal. The
+# fixed arguments come from this manifest; launch requests cannot provide
+# arbitrary commands to the terminal.
+
+[app]
+id = "org.aurora.nano"
+name = "Nano"
+version = "0.1.0"
+image_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+category = "development"
+windowed = true
+exec = "../../kits/build/terminal/aurora-terminal"
+exec_args = ["--app-id", "org.aurora.nano", "--title", "Nano", "--", "/usr/bin/nano", "notes.txt"]
+
+[capabilities]
+devices = ["wayland"]

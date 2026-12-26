@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Exercise Atlas's file-pane Tab behavior and ordinary component focus traversal
+# through the real Window::HandleKey path on a headless compositor.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ATLAS="$ROOT/kits/build/ui/atlas"
+COMP="$ROOT/compositor/target/release/aurora-compositor"
+TI="$ROOT/demos/kitchen-sink/ti.py"
+for b in "$ATLAS" "$COMP" "$TI"; do
+  [ -x "$b" ] || { echo "atlas-focus: missing executable $b" >&2; exit 2; }
+done
+
+WORK=$(mktemp -d /tmp/atlasfocus.XXXXXX)
+FIX="$WORK/home"
+mkdir -p "$FIX"
+printf 'one\n' > "$FIX/one.txt"
+printf 'two\n' > "$FIX/two.txt"
+RUN= CP= AP=
+
+cleanup() {
+  [ -n "$AP" ] && kill "$AP" 2>/dev/null || true
+  [ -n "$CP" ] && kill "$CP" 2>/dev/null || true
+  [ -n "$AP" ] && wait "$AP" 2>/dev/null || true
+  [ -n "$CP" ] && wait "$CP" 2>/dev/null || true
+  [ -n "$RUN" ] && rm -rf "$RUN"
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+start_atlas() {
+  local start_in_filter=${1:-0}
+  RUN=$(mktemp -d /tmp/atlasfocus-run.XXXXXX)
+  env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$RUN" \
+    "$COMP" --headless=1280x800 --test-input "$RUN/ti" >"$RUN/compositor.log" 2>&1 &
+  CP=$!
+  for _ in $(seq 300); do
+    [ -S "$RUN/ti" ] && grep -aq 'socket wayland' "$RUN/compositor.log" && break
+    sleep 0.05
+  done
+  local wayland
+  wayland=$(grep -aoE 'socket wayland-[0-9]+' "$RUN/compositor.log" | head -1 | awk '{print $2}')
+  [ -n "$wayland" ] || { cat "$RUN/compositor.log" >&2; return 1; }
+
+  if [ "$start_in_filter" = 1 ]; then
+    env XDG_RUNTIME_DIR="$RUN" WAYLAND_DISPLAY="$wayland" HOME="$FIX" ATLAS_DIR="$FIX" \
+      ATLAS_SIZE=960x640 ATLAS_OPEN_FILTER=1 AURORA_UI_TRACE=1 \
+      "$ATLAS" >"$RUN/atlas.log" 2>&1 &
+  else
+    env XDG_RUNTIME_DIR="$RUN" WAYLAND_DISPLAY="$wayland" HOME="$FIX" ATLAS_DIR="$FIX" \
+      ATLAS_SIZE=960x640 AURORA_UI_TRACE=1 "$ATLAS" >"$RUN/atlas.log" 2>&1 &
+  fi
+  AP=$!
+  for _ in $(seq 100); do
+    grep -aq 'ui: focus' "$RUN/atlas.log" && break
+    if ! kill -0 "$AP" 2>/dev/null; then
+      echo "atlas-focus: Atlas exited before publishing its focus trace" >&2
+      cat "$RUN/atlas.log" "$RUN/compositor.log" >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+  grep -aq 'ui: focus' "$RUN/atlas.log" || {
+    echo "atlas-focus: timed out waiting for Atlas focus trace" >&2
+    cat "$RUN/atlas.log" "$RUN/compositor.log" >&2
+    return 1
+  }
+  sleep 0.25
+}
+
+stop_atlas() {
+  [ -n "$AP" ] && kill "$AP" 2>/dev/null || true
+  [ -n "$CP" ] && kill "$CP" 2>/dev/null || true
+  [ -n "$AP" ] && wait "$AP" 2>/dev/null || true
+  [ -n "$CP" ] && wait "$CP" 2>/dev/null || true
+  AP= CP=
+  rm -rf "$RUN"
+  RUN=
+}
+
+send_keys() {
+  python3 -I "$TI" "$RUN/ti" --pause 0.12 "$@" >/dev/null
+}
+
+start_atlas
+grep -q 'ui: focus NONE -> files' "$RUN/atlas.log" || {
+  echo "atlas-focus: Atlas did not start with the files pane focused" >&2
+  cat "$RUN/atlas.log" >&2
+  exit 1
+}
+send_keys "key Tab" "key Tab"
+sleep 0.2
+focus_count=$(grep -c 'ui: focus ' "$RUN/atlas.log")
+[ "$focus_count" -eq 1 ] || {
+  echo "atlas-focus: Tab moved component focus instead of staying in the file pane" >&2
+  grep 'ui: focus ' "$RUN/atlas.log" >&2
+  exit 1
+}
+echo "PASS: Tab advances in the focused files pane without moving the focus ring"
+stop_atlas
+
+start_atlas 1
+grep -q 'ui: focus .* -> filter' "$RUN/atlas.log" || {
+  echo "atlas-focus: filter did not acquire focus for the traversal check" >&2
+  cat "$RUN/atlas.log" >&2
+  exit 1
+}
+send_keys "key Tab" "key Tab" "down shift" "key Tab" "up shift"
+sleep 0.2
+mapfile -t focus_steps < <(sed -n 's/^.*ui: focus //p' "$RUN/atlas.log" | tail -n 3)
+[ "${#focus_steps[@]}" -eq 3 ] || {
+  echo "atlas-focus: expected three focus transitions after the filter owned focus" >&2
+  cat "$RUN/atlas.log" >&2
+  exit 1
+}
+first=${focus_steps[0]#filter -> }
+second=${focus_steps[1]#"$first -> "}
+if [[ "${focus_steps[0]}" != filter\ -* || -z "$first" || -z "$second" || \
+      "${focus_steps[1]}" != "$first -> $second" || \
+      "${focus_steps[2]}" != "$second -> $first" ]]; then
+  echo "atlas-focus: component traversal did not continue from its current focus ring" >&2
+  printf '  %s\n' "${focus_steps[@]}" >&2
+  exit 1
+fi
+echo "PASS: component Tab traversal advances from its current focus ring and reverses cleanly"

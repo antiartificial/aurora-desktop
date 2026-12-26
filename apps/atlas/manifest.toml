@@ -1,0 +1,25 @@
+# Atlas is Aurora's file explorer, built by kits/ui. It requests no filesystem
+# capability by default and opens in its own domain's private Home. To browse a
+# host file or folder, the user can drop it onto Atlas; the controller mounts
+# that selection read-only for this window. The launch path supplies only the
+# display device needed to create a compositor window.
+
+[app]
+id = "org.example.atlas"
+name = "Atlas"
+version = "0.1.0"
+image_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+category = "files"
+windowed = true
+exec = "../../kits/build/ui/atlas"
+
+[capabilities]
+devices = ["wayland"]
+persistent_config = true
+
+[[extends.atlas.column]]
+id = "indexed-provenance"
+title = "Indexed provenance"
+type = "string"
+width = 220
+verb = "registry.provenance.describe@v1"

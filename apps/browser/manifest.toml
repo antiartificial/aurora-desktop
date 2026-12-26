@@ -6,7 +6,7 @@
 # instead of listing it as launchable.
 #
 # SANDBOXED (decision 0012, amended; 0022). A dock click launches this app in its own
-# domain: bubblewrap, its own uid, the aurora-domains cgroup, no network, and a
+# domain: bubblewrap, its own uid, the aurora-domains cgroup, restricted network, and a
 # device:wayland grant, which a windowed app always gets because the window is the
 # point. It sees none of the host filesystem. [capabilities] below is what it gets
 # on top of that, and an empty section means exactly nothing more.
@@ -19,7 +19,12 @@ version = "0.1.0"
 image_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 category = "haiku"
 windowed = true
-exec = "../../kits/build/interface/iface_browser"
+exec = "../../kits/build/compat/iface_browser"
+
+[capabilities]
+# The Network demo button makes one request to this host. It also tries
+# example.org, which the domain proxy refuses and reports in the Deskbar.
+network = ["example.com"]
 
 # What it does, and what the domain now means for it: it lists directories (readdir +
 # lstat, starting at $HOME or BROWSER_DIR) and runs `aurora query show FILE --json`

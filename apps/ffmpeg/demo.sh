@@ -79,6 +79,17 @@ ffmpeg -nostdin -v error -y -f lavfi -i "sine=frequency=440:duration=2:sample_ra
 # 2 s clip: 160x120 testsrc at 5 fps (10 frames) + the same 440 Hz sine as AAC
 ffmpeg -nostdin -v error -y -f lavfi -i "sine=frequency=440:duration=2:sample_rate=44100" -f lavfi -i "testsrc=size=160x120:rate=5:duration=2" -c:a aac -c:v mpeg4 -pix_fmt yuv420p "$VID/clip.mp4" || fail "clip"
 ffmpeg -nostdin -v error -y -f lavfi -i "testsrc=size=160x120:rate=5:duration=2" -c:v libvpx -f webm "$VID/clip.webm" || fail "webm"
+# Longer seek fixtures let the Quick Look tests cover clearly post-midpoint timestamps.
+ffmpeg -nostdin -v error -y -f lavfi -i "sine=frequency=440:duration=6:sample_rate=44100" -f lavfi -i "testsrc=size=160x120:rate=5:duration=6" -c:a aac -c:v mpeg4 -pix_fmt yuv420p "$VID/seek.mp4" || fail "seek mp4"
+ffmpeg -nostdin -v error -y -f lavfi -i "testsrc=size=160x120:rate=5:duration=6" -c:v libvpx -f webm "$VID/seek.webm" || fail "seek webm"
+REVIEW_VIDEO="${AURORA_FFMPEG_REVIEW_VIDEO:-}"
+if [ -n "$REVIEW_VIDEO" ]; then
+  [ -f "$REVIEW_VIDEO" ] || fail "AURORA_FFMPEG_REVIEW_VIDEO is not a regular file"
+  REVIEW_BYTES=$(stat -c %s "$REVIEW_VIDEO")
+  [ "$REVIEW_BYTES" -gt 0 ] && [ "$REVIEW_BYTES" -le 67108864 ] || fail "review video must be between 1 byte and 64 MiB (got $REVIEW_BYTES)"
+  cp -- "$REVIEW_VIDEO" "$VID/review.mp4" || fail "copy review video"
+  ok "optional real video copied into the isolated fixture home ($REVIEW_BYTES bytes)"
+fi
 ffmpeg -nostdin -v error -y -f lavfi -i "anullsrc=r=44100:cl=mono" -t 1 -c:a pcm_s16le "$MUS/silence.wav" || fail "silence"
 echo "   sizes: tone.wav $(stat -c %s "$MUS/tone.wav"), clip.mp4 $(stat -c %s "$VID/clip.mp4"), clip.webm $(stat -c %s "$VID/clip.webm") bytes"
 IN=$($MC wav "$MUS/tone.wav"); echo "   mediacheck: $IN"
@@ -153,6 +164,47 @@ BAD=$($C invoke org.aurora.ffmpeg transcode_audio@v1 --input "$MUS/tone.wav" --o
 BAD=$($C invoke org.aurora.ffmpeg transcode_audio@v1 --input "$MUS/tone.wav" --output "$MUS/x.mp3" --arg format=mp3 --arg bitrate=9999 2>&1); has "$BAD" "bitrate must be" "an absurd bitrate is refused by the wrapper"
 
 step "verb poster@v1: frames from video, decoded with Go's png/jpeg"
+$C invoke org.aurora.ffmpeg frame.thumbnail@v1 --input "$VID/clip.mp4" >"$W/frame.json" 2>"$W/frame.err" || { cat "$W/frame.err"; cat "$W/frame.json"; fail "isolated frame thumbnail failed"; }
+FRAME=$(jq -c '{ok,isolated,format:.result.format,width:.result.width,height:.result.height,rgba_chars:(.result.rgba|length)}' "$W/frame.json")
+echo "   isolated Quick Look: $FRAME"
+[ "$(jq -r '.ok and .isolated and .result.format == "rgba8" and .result.width == 256 and .result.height == 256 and (.result.rgba|length) == 349528' "$W/frame.json")" = true ] && ok "read-only video Quick Look returns one bounded 256x256 RGBA frame" || fail "frame.thumbnail@v1 response is not the bounded isolated RGBA contract"
+FRAME_DURATION=$(jq -r '.result.duration' "$W/frame.json")
+FRAME_AT=$(jq -r '.result.frame_seconds' "$W/frame.json")
+within "$FRAME_DURATION" 1.95 2.1 "video frame reply reports the measured clip duration"
+MIDPOINT=$(awk -v d="$FRAME_DURATION" 'BEGIN{printf "%.6f", d/2}')
+within "$FRAME_AT" "$(awk -v d="$MIDPOINT" 'BEGIN{printf "%.3f", d-0.01}')" "$(awk -v d="$MIDPOINT" 'BEGIN{printf "%.3f", d+0.01}')" "omitted timestamp selects the clip midpoint ($MIDPOINT s)"
+$C invoke org.aurora.ffmpeg frame.thumbnail@v1 --input "$VID/clip.mp4" --arg at=1.2 >"$W/frame-selected.json" 2>"$W/frame-selected.err" || { cat "$W/frame-selected.err"; cat "$W/frame-selected.json"; fail "selected frame at 1.2 s failed"; }
+SELECTED_AT=$(jq -r '.result.frame_seconds' "$W/frame-selected.json")
+within "$SELECTED_AT" 1.199 1.201 "selected timestamp is returned for the requested 1.2 s frame"
+[ "$(jq -r '.result.rgba' "$W/frame.json")" != "$(jq -r '.result.rgba' "$W/frame-selected.json")" ] && ok "selected timestamp decodes different pixels from the midpoint frame" || fail "selected timestamp returned the midpoint pixels"
+# Selected time must work after the midpoint for both Quick Look input containers.
+$C invoke org.aurora.ffmpeg frame.thumbnail@v1 --input "$VID/seek.mp4" --arg at=4.8 >"$W/frame-late.json" 2>"$W/frame-late.err" || { cat "$W/frame-late.err" "$W/frame-late.json"; fail "late MP4 Quick Look frame failed"; }
+LATE_AT=$(jq -r '.result.frame_seconds' "$W/frame-late.json")
+within "$LATE_AT" 4.799 4.801 "MP4 accepts a selected timestamp after the midpoint"
+[ "$(jq -r '.result.rgba' "$W/frame-selected.json")" != "$(jq -r '.result.rgba' "$W/frame-late.json")" ] && ok "later MP4 timestamp returns a distinct frame" || fail "later MP4 timestamp returned identical pixels"
+$C invoke org.aurora.ffmpeg frame.thumbnail@v1 --input "$VID/seek.webm" >"$W/frame-webm.json" 2>"$W/frame-webm.err" || { cat "$W/frame-webm.err" "$W/frame-webm.json"; fail "WebM midpoint Quick Look failed"; }
+WEBM_DURATION=$(jq -r '.result.duration' "$W/frame-webm.json")
+WEBM_AT=$(jq -r '.result.frame_seconds' "$W/frame-webm.json")
+within "$WEBM_DURATION" 5.95 6.1 "WebM reports its measured duration"
+within "$WEBM_AT" 2.99 3.01 "WebM defaults to its midpoint"
+$C invoke org.aurora.ffmpeg frame.thumbnail@v1 --input "$VID/seek.webm" --arg at=4.8 >"$W/frame-webm-selected.json" 2>"$W/frame-webm-selected.err" || { cat "$W/frame-webm-selected.err" "$W/frame-webm-selected.json"; fail "selected WebM Quick Look frame failed"; }
+WEBM_SELECTED_AT=$(jq -r '.result.frame_seconds' "$W/frame-webm-selected.json")
+within "$WEBM_SELECTED_AT" 4.799 4.801 "WebM accepts a selected timestamp after the midpoint"
+[ "$(jq -r '.result.rgba' "$W/frame-webm.json")" != "$(jq -r '.result.rgba' "$W/frame-webm-selected.json")" ] && ok "selected WebM timestamp returns a distinct frame" || fail "selected WebM timestamp returned identical pixels"
+if [ -n "$REVIEW_VIDEO" ]; then
+  step "real video Quick Look: midpoint default and an explicitly selected later frame"
+  $C invoke org.aurora.ffmpeg frame.thumbnail@v1 --input "$VID/review.mp4" >"$W/frame-review.json" 2>"$W/frame-review.err" || { cat "$W/frame-review.err" "$W/frame-review.json"; fail "real-video midpoint frame failed"; }
+  REVIEW_DURATION=$(jq -r '.result.duration' "$W/frame-review.json")
+  REVIEW_MID=$(awk -v d="$REVIEW_DURATION" 'BEGIN{printf "%.6f", d/2}')
+  REVIEW_AT=$(jq -r '.result.frame_seconds' "$W/frame-review.json")
+  within "$REVIEW_AT" "$(awk -v d="$REVIEW_MID" 'BEGIN{printf "%.3f", d-0.01}')" "$(awk -v d="$REVIEW_MID" 'BEGIN{printf "%.3f", d+0.01}')" "real clip defaults to its midpoint ($REVIEW_MID s)"
+  REVIEW_SELECTED=$(awk -v d="$REVIEW_DURATION" 'BEGIN{printf "%.6f", d*0.75}')
+  $C invoke org.aurora.ffmpeg frame.thumbnail@v1 --input "$VID/review.mp4" --arg at="$REVIEW_SELECTED" >"$W/frame-review-selected.json" 2>"$W/frame-review-selected.err" || { cat "$W/frame-review-selected.err" "$W/frame-review-selected.json"; fail "real-video selected frame failed"; }
+  REVIEW_SELECTED_AT=$(jq -r '.result.frame_seconds' "$W/frame-review-selected.json")
+  within "$REVIEW_SELECTED_AT" "$(awk -v d="$REVIEW_SELECTED" 'BEGIN{printf "%.3f", d-0.01}')" "$(awk -v d="$REVIEW_SELECTED" 'BEGIN{printf "%.3f", d+0.01}')" "real clip returns the requested later timestamp ($REVIEW_SELECTED s)"
+  [ "$(jq -r '.ok and .isolated and .result.format == "rgba8" and .result.width == 256 and .result.height == 256' "$W/frame-review-selected.json")" = true ] && ok "real clip selected frame satisfies the isolated bounded RGBA response" || fail "real clip selected frame violated the response contract"
+fi
+BAD=$($C invoke org.aurora.ffmpeg frame.thumbnail@v1 --input "$VID/clip.mp4" --arg at=-0.1 2>&1); has "$BAD" "at must be a number" "negative Quick Look timestamp is refused"
 $C invoke org.aurora.ffmpeg poster@v1 --input "$VID/clip.mp4" --output "$PIC/p0.png" >"$W/p0.out" 2>&1 || { cat "$W/p0.out"; fail "poster failed"; }
 P0=$($MC container "$PIC/p0.png"); echo "   mediacheck: $P0"
 eq "$(field width "$P0")x$(field height "$P0")" 160x120 "p0.png decodes as a 160x120 PNG"

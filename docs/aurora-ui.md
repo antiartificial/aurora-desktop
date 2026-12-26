@@ -370,7 +370,9 @@ type-ahead, inline rename on F2, and a context menu · `IconView` over the same
 selection, overflow scrolling, clipboard) · `TextView` (read-only multiline,
 wrapped and virtualised) · `Reveal` / `RevealX` / `Either` and the `Transition`
 vocabulary · `Menu` on its own surface, with the plumber's ordering · `HSplit` /
-`VSplit` with a draggable divider and double-click collapse · `TreeView` over a
+`VSplit` with a named focusable separator between panes, draggable and keyboard-adjustable with
+orientation-aware arrows and fine/coarse steps when its ratio is writable, plus double-click
+collapse · `TreeView` over a
 demand-driven `TreeSource`, flattened to what is visible · one `Scroller` shared
 by the list, the grid, the text view and the tree.
 

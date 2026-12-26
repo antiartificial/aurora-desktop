@@ -76,7 +76,7 @@ elif command -v loginctl >/dev/null 2>&1; then
   say "seatd" "not running (logind should serve instead)"
 else
   say "seatd" "not running, and no loginctl"
-  note "Start one:  sudo systemctl enable --now seatd && sudo usermod -aG seat \$USER  (then log in again)"
+  note "Start seatd with your distribution's service manager, add your user to the seat group if required, then log in again."
 fi
 
 # ---- the hardware -------------------------------------------------------------------------------

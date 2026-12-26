@@ -19,7 +19,7 @@ QUIET=0
 [ "${1:-}" = "--quiet" ] && QUIET=1
 
 COMP="$ROOT/compositor/target/release/aurora-compositor"
-BUSD="$ROOT/kits/build/busd"
+BUSD="$ROOT/build/bin/busd"
 CTL="$ROOT/build/bin/controllerd"
 [ -x "$COMP" ] || { echo "aurora-up: no compositor at $COMP (cargo build --release in compositor/)" >&2; exit 2; }
 

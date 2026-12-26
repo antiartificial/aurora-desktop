@@ -8,7 +8,7 @@ This project builds a toy desktop operating system to explore what a desktop cou
 
 The thesis is that most of what makes a desktop good lives in userspace, as with macOS (Quartz, Cocoa, Spotlight, launchd on top of XNU) and the PS5 (Sony's userland on a FreeBSD-derived kernel). So the work focuses on the layer people actually touch: a message bus that every app, the shell and agents share; apps described by manifests of typed verbs; domains that isolate each app by construction; capability-based security driven by user gestures; a compositor that owns animation, glass effects and trusted UI; and a filesystem layer with attributes, live queries and history.
 
-Everything is built and run first on openSUSE Tumbleweed, using the 4090 natively, behind a small kernel-adapter interface. In parallel, and never blocking the UX work, the same userland is brought up on Ginux, an independent Rust kernel with a Linux personality and domains as a kernel primitive, first in QEMU with virtio-gpu and Venus for GPU acceleration. Linux supplies the drivers and the app catalog; this project supplies the experience.
+openSUSE Tumbleweed is the current Linux validation host, using the 4090 natively; it is not a runtime dependency. Distribution-specific host services and trust-store discovery belong behind the Linux adapter so the same userland can run on other Linux distributions. In parallel, and never blocking the UX work, the same userland is brought up on Ginux, an independent Rust kernel with a Linux personality and domains as a kernel primitive, first in QEMU with virtio-gpu and Venus for GPU acceleration. Linux supplies the drivers and the app catalog; this project supplies the experience.
 
 ## Goals and non-goals
 
@@ -29,7 +29,7 @@ The goal is a working, delightful prototype of new desktop ideas, not a producti
 - A server OS, or a daily driver.
 - Writing drivers from scratch. Linux's drivers are used, directly on Tumbleweed and through a LinuxKPI shim on Ginux later.
 - A new filesystem. Btrfs on Linux, ZFS on Ginux, with the new ideas layered on top.
-- A new terminal emulator. libghostty-vt provides emulation.
+- A Ghostty-class terminal stack is deferred. The current MVP is a first-party Aurora terminal built on bundled libvterm and a PTY, launched inside its own domain; command blocks, richer shell integration, and a future libghostty backend remain later work.
 - Bare-metal Ginux, or ARM64, before the VM path works end to end.
 - Supporting other people's hardware.
 
@@ -61,7 +61,7 @@ Apps, the shell and agents talk only through the bus; services sit beside them, 
 
 &#91;embedded content: system architecture · apps, bus, services, kernel adapter, backends\]
 
-**Languages:** Rust for the compositor, Interface Kit and anything on the frame path; Go for the bus, controller, indexer and agent gateway; Zig only through libghostty. **Contracts** live in `contracts/` and generate code for both languages.
+**Languages:** Rust for the compositor, Interface Kit and anything on the frame path; Go for the bus, controller, indexer and agent gateway; Zig only for a possible future libghostty backend. **Contracts** live in `contracts/` and generate code for both languages.
 
 ## The four contracts
 
@@ -382,7 +382,7 @@ These follow Phase 10 in roughly this order; each gets its own goal and exit dem
 | Area | What it adds | Exit demo idea |
 | --- | --- | --- |
 | Interface Kit and layer protocol | A native toolkit on Vello-style GPU vector rendering; apps send layer trees, the compositor animates them; declarative UI with hot reload; accessibility tree from the start | A native app whose animations stay smooth while its main thread is blocked |
-| Terminal | libghostty-vt plus command blocks (OSC 133), typed output, `bus` from the shell, per-command snapshots and undo | Undo an accidental `rm -rf` with one key |
+| Terminal | MVP present: first-party window, bundled libvterm parser, PTY session, resize, Hack font lookup, and isolated manifest launch. Later work: command blocks (OSC 133), typed output, `bus` from the shell, per-command snapshots and undo; a libghostty backend is optional. | Run commands inside the terminal app's domain and inspect each command's declared capability boundary |
 | Capability shell | Commands run in sub-domains with only their arguments (Shill/Capsicum ideas), effect preview before run, transactions | "This will delete 340 files" shown before Enter |
 | Media Kit | PipeWire graph exposed on the bus, the desktop patch bay, Vulkan Video with zero-copy dma-buf | Route a camera through a filter app into a recorder by dragging wires |
 | Scheduling | QoS-driven sched\_ext scheduler fed by the compositor's focus signal | A build at full load while the foreground window keeps 120 Hz |

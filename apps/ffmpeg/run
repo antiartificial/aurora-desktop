@@ -18,7 +18,7 @@
 set -eu
 [ "${1:-}" = "--verb" ] || { echo "usage: run --verb NAME < request.json" >&2; exit 2; }
 verb=$2
-for t in ffmpeg ffprobe jq timeout; do
+for t in ffmpeg ffprobe jq timeout awk; do
   command -v $t >/dev/null || { echo "$t: not found in the domain's /usr" >&2; exit 127; }
 done
 
@@ -42,7 +42,9 @@ case $in in /*) ;; *) die "input must be an absolute path";; esac
 case $out in ''|/*) ;; *) die "output must be an absolute path";; esac
 
 isint() { case $1 in ''|*[!0-9]*) return 1;; esac; [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
-isnum() { case $1 in ''|*[!0-9.]*|*.*.*|.) return 1;; esac; }
+isnum() {
+  awk -v n="$1" 'BEGIN { if (n ~ /^[0-9]+([.][0-9]*)?([eE][+-]?[0-9]+)?$/ && n+0 >= 0) exit 0; exit 1 }'
+}
 
 # "file:" stops ffmpeg treating the path as a URL; the whitelist stops a crafted
 # playlist (hls, concat, ...) from reaching any other protocol. -nostdin keeps
@@ -116,6 +118,48 @@ case $verb in
     ;;
   probe@v1)
     probe_json "$in" || die "not recognised media"
+    ;;
+  frame.thumbnail@v1)
+    # This read-only verb returns exactly one padded RGBA frame. An omitted timestamp chooses the
+    # clip midpoint; an explicit `at` lets the preview UI select another frame. It does not write
+    # into the source tree, and protocol_whitelist=file prevents playlists from opening network URLs.
+    [ -z "$out" ] || die "frame.thumbnail@v1 does not write an output file"
+    size=$(stat -c '%s' -- "$in" 2>/dev/null) || die "cannot inspect video size"
+    isint "$size" 1 67108864 || die "video must be between 1 byte and 64 MiB"
+    tmp=$(mktemp --suffix=.rgba /tmp/aurora-video-frame.XXXXXX) || die "cannot create frame buffer"
+    tmp_b64=$(mktemp --suffix=.b64 /tmp/aurora-video-frame-b64.XXXXXX) || die "cannot create frame response"
+    trap 'rm -f "$tmp" "$tmp_b64"' EXIT HUP INT TERM
+    # The domain has no cgroup CPU/memory cap on this host, so tighten inherited rlimits for this
+    # decoder run and allow only two FFmpeg threads.
+    VMEM_KB=524288
+    CPU_S=8
+    FSIZE_BLK=2048
+    WALL_S=8
+    THREADS=2
+    thr="-threads $THREADS"
+    ulimit -v "$VMEM_KB"; ulimit -t "$CPU_S"; ulimit -f "$FSIZE_BLK"
+    duration=$(probe_json "$in" | jq -er '.duration') || die "cannot read video duration"
+    isnum "$duration" || die "video duration is invalid"
+    at=$(arg at)
+    if [ -z "$at" ]; then
+      at=$(jq -nr --arg d "$duration" '($d|tonumber) / 2')
+    else
+      isnum "$at" || die "at must be a number of seconds >= 0"
+      # A slider can reach 100%; move that request just inside the final frame interval.
+      at=$(jq -nr --arg a "$at" --arg d "$duration" '
+        ($a|tonumber) as $a | ($d|tonumber) as $d |
+        if $a >= $d then [0, $d - ([0.05, $d/2] | min)] | max else $a end')
+    fi
+    # shellcheck disable=SC2086
+    ff -ss "$at" -threads:v 1 -i "file:$in" -map 0:v:0 -an -map_metadata -1 \
+      -filter_threads 1 \
+      -vf "scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2" \
+      -frames:v 1 -pix_fmt rgba -f rawvideo -threads 1 "file:$tmp" || die "could not decode a video frame"
+    actual=$(wc -c < "$tmp" | tr -d '[:space:]')
+    [ "$actual" = 262144 ] || die "no complete frame at ${at}s (timestamp may be past the end of the video)"
+    base64 < "$tmp" | tr -d '\n' > "$tmp_b64"
+    jq -nc --rawfile rgba "$tmp_b64" --argjson duration "$duration" --argjson at "$at" \
+      '{ok:true,format:"rgba8",width:256,height:256,duration:$duration,frame_seconds:$at,rgba:$rgba}'
     ;;
   *) echo "unknown verb $verb" >&2; exit 2;;
 esac

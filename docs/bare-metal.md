@@ -105,7 +105,9 @@ Not verified:
 
 - Any pixel on a connector; the modeset; buffer format and orientation
   (`Transform::Normal` into a dmabuf is assumed to scan out upright).
-- The hardware cursor (legacy cursor ioctl, 64x64 ARGB dumb buffer).
+- Hardware cursor shape switching (legacy cursor ioctl, 64x64 ARGB dumb buffers for the arrow,
+  click hand, move cross, and edge/corner resize arrows). The raster paths compile, but cursor
+  plane behavior has not been exercised on a real connector.
 - Real keyboard and mouse input, relative-motion handling, tap-to-click.
 - VT switching away and back (pause/resume), including that libinput comes back.
 - Hotplug of a monitor or the GPU (udev add/change/remove).
@@ -159,8 +161,9 @@ Test 1, free VT, with a timeout:
 3. `LIBSEAT_BACKEND=seatd ./target/release/aurora-compositor --drm --quit-after 60 2>aurora.log`
    (drop `LIBSEAT_BACKEND` if logind works for you).
 4. Expect: the screen goes black for a moment, then the Aurora desktop (dock,
-   background) at the display's native mode, and an arrow cursor that follows
-   the mouse. It quits by itself after 60 s and the text console comes back.
+   background) at the display's native mode, and a hardware cursor that follows
+   the mouse and changes over window close/resize affordances. It quits by itself
+   after 60 s and the text console comes back.
 5. Ctrl-Alt-F2 should return to your desktop at any time (or F1, whichever VT
    it lives on: `echo $XDG_VTNR` there tells you).
 

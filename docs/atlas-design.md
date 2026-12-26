@@ -1,10 +1,33 @@
 # Atlas: design specification
 
-Status: design, 2026-11-07, revised the same day after the user's review (focus rings are in;
-icons may come from vector and bitmap files; motion is a first-class foundation; the work is
-staged for periodic review). This is the contract the next build of Atlas is implemented from
-and reviewed against. Every number in it is a number to check, not a suggestion; where the toolkit
-cannot yet express something the document says so (section 11) rather than assuming it.
+Status: design contract authored 2026-11-07; implementation and acceptance status reconciled 2026-11-12.
+The numbered stage ledger in section 10 is the current status source. Atlas implementation milestones
+0–11 are implemented in the checkout; acceptance is a separate gate. Stages 0–1 are accepted, stages
+8–10 have partial scripted visual evidence, and live interaction/visual/security review remains for
+stages 2–11. Video frame selection is implemented and service-validated in Quick Look and the Preview pane: the scrubber
+can select any timestamp, including the temporal midpoint, and **Preview frame** decodes it on demand.
+Masonry uses an automatic midpoint thumbnail. Stage 12 is deferred product scope. “Phase 1/2/3” labels in the
+older specification describe the original sequencing and are historical; they do not mean an item
+is still pending. Known implementation gaps and acceptance work are called out in the stage ledger.
+Filesystem sidebar expansions retain the alphabetically first 2,000 folders with bounded memory
+and show a disabled explanation row when a directory has more; the full listing remains available
+in the main pane. Places-tree invalidation is generation-safe: mount changes invalidate all cached
+and queued reads with a cache epoch, while a folder-specific invalidation cancels queued work and
+uses a per-request ticket to prevent an older in-flight read from restoring stale children after a
+move, rename, or bookmark change. An inaccessible directory shows its `opendir` error in a disabled row,
+and a mid-enumeration error is shown alongside the partial folder list instead of masquerading as
+an empty directory.
+Atlas directory monitoring defaults to bounded inotify (512 child watches) and also supports a
+polling policy for filesystems with unreliable event notifications; the focused frame check verifies
+that an in-place edit is found through the worker-side metadata fingerprint. Live review on large
+or remote filesystems remains open.
+
+The design was revised after the user's review (focus rings are in; icons may come from vector and
+bitmap files; motion is a first-class foundation; the work is staged for periodic review). This is
+the contract Atlas is implemented from and reviewed against. Every number in it is a number to
+check, not a suggestion; where the toolkit cannot yet express something the document says so
+(section 11) rather than assuming it. The stage table below distinguishes implementation from
+acceptance: build or geometry checks do not count as a visual or interaction review.
 
 What it is written against: the frame of Atlas as it runs today (a text-labelled toolbar, a
 second "Atlas" heading under the window's own title, a three-entry sidebar, a details list whose
@@ -66,7 +89,7 @@ ratios are `State<float>` the app persists.
 +------------+-------------------------------------------------+-----------------+
 | SIDEBAR    | CONTENT                                         | PREVIEW         |
 | 200 default| header 26 + rows 24  (details)                  | 280 default     |
-| 160 min    | or tiles 112 x 104   (icons)                    | 220 min         |
+| 160 min    | or tiles 96 x 92     (icons)                    | 220 min         |
 | 360 max    | 320 min, takes the remainder                    | 480 max         |
 +------------+-------------------------------------------------+-----------------+
 | STATUS  26                                                                     |
@@ -132,7 +155,7 @@ overwrite their preference.
 
 Details rows are 24 tall at the base size and scale with it: `row = round(text_h + 6)`, which is
 24 at 13 px with the Noto Sans metrics the kits load (ascent + descent = 17.7 px at 13). The
-sidebar's rows are 26. Column headers are 26. Tiles in icons view are 112x104 at the 48 px icon.
+sidebar's rows are 26. Column headers are 26. Tiles in icons view are 96x92 at the 40 px icon.
 All of these are fixed from the first
 frame of a directory and do not change when values arrive (decision 0023, rule 3). There is no
 "compact" or "comfortable" setting: one density, chosen to put 24 rows in a 640-tall window with
@@ -211,15 +234,18 @@ never by shadows or by boxes with borders. The only things above the plane are t
 level 2 of `docs/visual-system.md` section 4) and the drag ghost (drawn last into the window
 surface, no shadow, 85% opacity, section 6.6).
 
-Glass: the window is **opaque in Phase 1**. The client presents XRGB8888, so no compositor glass
-can show through it, and decision 0023's promotion rule (open opaque, promote when there is
-budget) is met trivially. Phase 2 makes the **sidebar** a glass region (section 11 lists what
-that needs): the sidebar's own fill is composited at alpha 0.90 over the compositor's blur. That
+Glass: the window is **opaque by default**. Atlas can opt into a translucent sidebar from its
+Presentation menu; the client presents ARGB8888 and composites the sidebar fill at alpha 0.91 over
+the compositor scene. Stage 11 adds an optional, clipped compositor bloom behind the active Atlas
+panel; this remains separate from the sidebar's bounded-alpha fill. Decision 0023's promotion rule
+(open opaque, promote when there is budget) is met because the user explicitly enables the glass
+mode. The sidebar's own
+fill is composited at alpha 0.91 over the scene. That
 alpha is a floor, not taste: with the sidebar fill at Oklab L 0.228 (relative luminance Y 0.012)
-and a white backdrop, the worst-case composite luminance is `0.10 * 1.0 + 0.90 * 0.012 = 0.111`,
-and primary ink (Y 0.86) gives `(0.86 + 0.05) / (0.111 + 0.05) = 5.7:1`, over the 4.5:1 floor.
-Secondary ink (Y 0.40) gives 2.8:1 over that same backdrop and fails (it would need alpha 0.97
-to pass, which is no longer glass), so **on the glass sidebar every piece of text is in primary
+and a white backdrop, the worst-case composite luminance is `0.09 * 1.0 + 0.91 * 0.012 = 0.101`,
+and primary ink (Y 0.86) gives `(0.86 + 0.05) / (0.101 + 0.05) = 6.0:1`, over the 4.5:1 floor.
+Secondary ink (Y 0.40) gives 3.0:1 over that same backdrop and fails (it would need opacity near
+0.962 to pass, which is no longer glass), so **on the glass sidebar every piece of text is in primary
 ink**: section headers are told from items by size (`caption`) and position, not by a dimmer
 colour. The arithmetic is in linear light, which is the conservative case; the compositor
 blends client alpha in encoded space, where the result is darker still. The toolbar, content
@@ -414,7 +440,7 @@ Marks, drawn in the 0.6-luminance hue inside the page's lower 55%:
 - **Details**: 16 px, at x = 12, vertically centred in the 24 px row; the name follows 8 px
   later. The icon is drawn from the cache (one blit per row). A hidden entry's icon is at 55%
   opacity, which is a second cache variant, not a per-frame blend.
-- **Icons**: 48 px, centred horizontally in the 112-wide tile, top at y = 10. Selected tile:
+- **Icons**: 40 px, centred horizontally in the 96-wide tile, top at y = 8. Selected tile:
   the on-accent variant. Large tiles (Phase 2): 80 px, tile 144x136.
 - **Sidebar**: 16 px before the label, Places use the special-folder marks; the Filesystem
   tree uses the plain folder; mounted devices (Phase 2) a drive glyph.
@@ -427,8 +453,9 @@ Every icon is rasterised once per `(kind, mark, variant, size, scale)` and blitt
 which the toolkit already does (`IconCache`) and which measured 8.4 ms to 3.2 ms for a hundred
 tiles. The family above adds marks and badges but no per-frame geometry: the badge is part of
 the cached image (variant = link / broken / none) and opacity is a variant, not a blend. The
-cache is bounded by kinds x variants x sizes (about 9 x 12 x 4 at one scale) and is allowed to
-grow with the window's scale; it is never evicted per frame.
+cache is a 16 MiB least-recently-used cache across kinds, variants, sizes, and scale factors. A
+variant is evicted only when inserting a new one would exceed that budget; an oversized one-off
+surface is drawn from a temporary raster and does not displace the useful cache.
 
 ### 4.6 Icon sources: procedural, vector, bitmap, per-file
 
@@ -512,13 +539,17 @@ exactly), and otherwise the bitmap is *not* used and the next source down draws.
 is too small is a blur, and a blur is worse than the procedural icon.
 
 **Rasterisation, scale, and the no-decoder rule.** Atlas never decodes an SVG or a PNG in its
-own process: `docs/aurora-ui.md` section 2's rule for previews applies to icons for the same
-reason (a parser with a CVE history over bytes the user did not write). Icon files are
-rasterised by a verb, `icon.rasterise@v1`, `effect = "read"`, run in a domain that holds the one
-icon file read-only, taking `{file, device_px}` and returning raw ARGB (`w, h` then `w * h * 4`
-bytes, premultiplied, at most 4 MiB, dimensions checked against the request before a byte is
-trusted). The verb renders the SVG profile above (any library it likes, because it is
-sandboxed), decodes PNG, and applies the resampling rule. Atlas asks for **device pixels**:
+own process. The current media provider supports PNG themes through `icon.rasterise@v1`, an
+isolated read-only verb, with a 2 MiB source cap, a 128 px edge cap, and at most 64 KiB of RGBA8
+output. It reads `index.toml` only from the user or system
+Aurora icon-theme roots, asks for visible rows off the draw call, caps icon work at eight concurrent
+requests, cancels requests that leave the visible range, and uses bounded memory and disk caches.
+Cache identity includes canonical source identity, source metadata, and output pixel size. Atlas
+requests scale-aware theme assets; supported SVG theme entries use the toolkit's restricted parser,
+and unsupported features fall back to procedural icons. The app policy denies external delegates
+and all other decoders. Theme icons use a separate cache namespace from gallery media. The detailed
+target contract below describes device-pixel sizing and remaining visual/security acceptance; it is
+not a claim that every target check has been accepted. It asks for **device pixels**:
 `round(logical * scale)`, so 16 px at 1.45 is 23 px and 48 px is 70 px, and the result is
 blitted 1:1 by `au_draw_image`; a rasterised icon is never scaled by the widget (visual system
 section 6, the same rule as glyphs). Results are cached in memory by `(source id, size, scale)`
@@ -607,9 +638,9 @@ else indicates loading per cell (a shimmer per row is per-item animation, refuse
 
 ### 5.2 Icons
 
-Tiles 112x104, flowed left to right then top to bottom, 8 px gutter, left-aligned in the pane
+Tiles 96x92, flowed left to right then top to bottom, 8 px gutter, left-aligned in the pane
 (not centred: a centred grid shifts every tile when the pane width changes by a few pixels).
-Icon 48 at y 10; label `body` `text`, one line in Phase 1, middle-elided to the tile width minus
+Icon 40 at y 8; label `body` `text`, one line in Phase 1, middle-elided to the tile width minus
 12 (the existing binary-search elision); two lines with word wrap and the second line
 middle-elided in Phase 2. Selection: `accent` fill radius 8 inset 3, label in `accent-ink`.
 Hover: `hover` fill, same inset. Rubber band: 1 px `accent` stroke with `accent` at 15% alpha
@@ -711,6 +742,13 @@ apart under `Ctrl`. The toolkit holds both. Three things are drawn and they are 
 the **selection fill** (which rows are chosen), the **pane's focus colour** (whether the
 keyboard is talking to this pane: the fill is `accent` when it is and `selection-unfocused`
 when it is not), and the **focus halo** (which element the keyboard is on).
+
+**Tab context.** When focus is on the Files, Icons, or Masonry pane, Tab and Shift+Tab advance
+the pane's cursor. At either end, focus continues through the normal component order from that
+pane; Ctrl+Tab and Ctrl+Shift+Tab leave the pane immediately. An empty pane yields immediately because
+it has no item to select. When focus is on another component, Tab continues from that component.
+This lets the visible focus ring determine the starting point while keeping file navigation inside
+its pane.
 
 **The halo.** A 2 px stroke in `focus`, separated from the element it surrounds by a 1 px gap
 in the surface colour under it (`content`, `content-alt`, `sidebar` or `chrome`), with a radius
@@ -816,10 +854,16 @@ three `accent` rows, the last with a halo; a click in the sidebar turns them
 pointer press) while its clicked item is `accent`; `Tab` back to the content puts the halo on
 the cursor row again.
 
-Focus moves with `Tab` in reading order (sidebar toggle, back, forward, up, location, filter,
-view, preview, sidebar, content, preview pane) and with the arrows between panes when the
-focused widget declines the key (the toolkit's spatial focus). The window opens with focus on
-the content. After navigation focus stays on the content and the cursor is the first row with
+Tab follows the focus order from the component that currently owns the focus ring (sidebar
+toggle, back, forward, up, location, filter, view, preview, sidebar, content, preview pane).
+When the files pane owns focus, Tab and Shift+Tab move the single file cursor in list, icon, and
+Masonry views, revealing each item as needed without extending a multi-selection. At either end,
+Tab continues through the component order from the files pane; Shift+Tab continues in reverse.
+When another component owns the focus ring, Tab follows the component order from that component. If no
+component owns focus yet, Tab starts at the first component and Shift+Tab at
+the last. The arrows also move between panes when the focused widget declines the key (the
+toolkit's spatial focus). The window opens with focus on the content. After navigation focus
+stays on the content and the cursor is the first row with
 nothing selected (opening a folder does not select anything in it); the halo shows on it only
 if the navigation was by keyboard. After a rename commits, the renamed row is selected and the
 cursor is on it. After a delete, the cursor moves to the row that took the deleted row's place,
@@ -914,12 +958,17 @@ A drag is a press that moved 6 px. What the person sees, in order:
    drop; the status bar says "Moved 3 items to Pictures". A refused drop says "Refused: ..." in
    `destructive` and leaves everything where it was.
 7. **Escape** during a drag cancels it: ghost gone, outline gone, nothing moved.
-8. **Modifiers**: none = move; `Ctrl` = copy (files only in Phase 1; a folder is refused with
-   "Refused: copying a folder is copy@v1"); `Alt` = link (Phase 3). Cross-filesystem moves are
-   refused in `warning` with "that is another filesystem; move@v1 is Phase 3", until the verb
-   exists (section 10).
-9. **Out of the window** (Phase 3, decision 0020's guest-to-host): until then a drag that
-   leaves the window simply ends.
+8. **Modifiers**: none = move; `Ctrl` = copy (files and directory trees); `Alt` = link (Phase 3).
+   Cross-filesystem moves remain refused in this drag/drop path with `warning`; clipboard cut/paste
+   already stages copies on a worker and removes the source only after the destination is complete.
+9. **Host file drops** (Phase 3, decision 0020): a host file dropped onto a sandboxed Atlas
+   window is a read-only, window-scoped grant after controller approval. Atlas browses the grant's
+   parent directory, selects the granted item, and says that access is temporary and read-only;
+   the item's context menu offers **Release access to this drop**. Releasing it revokes the whole
+   drop and returns Atlas to Home if it was browsing inside the revoked mount. A denied or
+   unavailable grant never exposes the host path to Atlas.
+10. **Out of the window** (Phase 3, decision 0020's guest-to-host): until then a drag that
+    leaves the window simply ends.
 
 There is no cursor change because the presenter cannot set one (section 11); the ghost is the
 feedback, which is why it carries the icon and the count.
@@ -993,11 +1042,19 @@ Refresh                               F5
 window (Phase 3), Remove from Places (Places only, Phase 2), and for the Filesystem tree the
 same Copy path and Move to trash as a row.
 
-The plumber call (`registry.plumb@v1`, 2 s budget) runs on the event thread today. From Phase 2
-it runs on a worker: the menu opens at once with the local items and a dimmed "Finding
-actions…" row where the verbs will go, and the row is replaced when the answer lands; past the
-budget it reads "No actions from the registry (timed out)". A menu that opens late because a
-daemon is slow is the thing people notice first.
+The `registry.plumb@v1` lookup starts only when the person selects **More actions…** and runs on a
+joined `Task` worker with a dedicated bus connection, so building the context menu does not wait on
+the registry and local-only actions do not trigger an unused request. Concurrent lookups are deduplicated,
+at most two run at once, and up to 128 path results are cached briefly. The primary menu opens immediately.
+When **More actions…** is selected, the focused submenu includes an **App actions…** row. If discovery
+is still running, that row shows a disabled loading hint; the popup polls the result and updates the
+same row in place when ready. Selecting it opens the provider verb list, and each action revalidates
+the clicked path before invocation. The 2026-11-11 headless walkthrough creates a valid PNG under
+`~/Pictures`, captures the ready row showing **10 actions**, opens the registry results, then invokes
+ImageMagick `identify@v1`; the captured Atlas status reports successful completion. The 105-frame delayed-lookup reel at `/tmp/atlas-menu-transition-final` records the disabled
+**Finding actions…** row at frame 76 and the same row enabled with **10 actions** at frame 77, while
+the menu remains open. It then shows the populated verb list and successful invocation. The in-place
+transition is visually verified; live review of registry actions remains part of stage 8 acceptance.
 
 ### 6.9 Toolbar controls
 
@@ -1058,7 +1115,9 @@ The current folder is always marked in the sidebar: a Place if it is one, else t
 tree expanded to it (`RevealInTree`). A single click navigates (the sidebar's click means "go",
 the content's means "select"). Hover `hover`; selection as section 6.3; keyboard as the tree
 widget already does, plus type-ahead. The split divider is draggable with a 3 px slop and
-double-click collapses the sidebar (the widget's existing gesture), remembering its width.
+double-click collapses the sidebar (the widget's existing gesture), remembering its width. The
+divider is a named, focusable `separator` between the panes; Left/Right (or Up/Down for a vertical
+split) adjusts it, Shift uses a larger step and Ctrl a finer step, and its focus ring stays visible.
 
 ### 6.12 Preview pane
 
@@ -1068,16 +1127,20 @@ then middle-elided, then one `caption` `text-2` line: "PNG image · 1.2 MB · 20
 then; a link says "Link to /the/target"). Below, after 12 px, the body:
 
 - Text (the existing heuristic, 256 KiB and 2,000 lines): the `TextView`, wrapped, in `body`.
-- Image, PDF, video (Phase 2): the bitmap from `preview@v1`, fitted inside the pane's width
-  minus 32 with radius 6, and "preview@v1 · <app>" in `caption` under it, because a preview
-  that came from a domain says so.
+- Image, PDF, video: the bitmap from `preview@v1`, fitted inside the pane's width minus 32
+  with radius 6, and "preview@v1 · <app>" in `caption` under it, because a preview that came
+  from a domain says so. For video, the scrubber starts at 50% of the clip (the temporal
+  midpoint); moving it selects any other timestamp, including a frame in the middle portion
+  of the clip. **Preview frame** requests that selected timestamp on demand. Masonry uses an
+  automatic midpoint representative; to choose a different frame, open this pane or Quick Look.
 - Anything else: the heading "No preview" in `body` `text-2` and one `caption` line naming the
   verb that would supply it. Never blank.
 - Nothing selected: "Select a file to preview it" in `caption` `text-2`, centred.
 
-The pane follows the cursor row and updates on the frame after selection; a text file's read
-runs on the worker from Phase 2 (today it is synchronous and a large file on a slow disk stalls
-the arrow key).
+The pane follows the cursor row and updates on the frame after selection. Text preview reads run
+on a worker, open a no-follow regular-file descriptor, verify the opened file identity, and stop at
+256 KiB / 2,000 lines. A slow or replaced file therefore cannot stall the window loop or update the
+preview for a newer selection.
 
 **Checks.** C6.1 Press (not release) on a row selects it: a scripted press-hold-screenshot shows
 the row selected before release. C6.2 Moving the pointer down 20 rows reports damage
@@ -1436,37 +1499,65 @@ appears in Atlas's context menu and as the double-click action, ranked by
 an action by installing an app; Atlas reads nothing from it. Phase 2 moves the call off the
 event thread (section 6.8).
 
-### 9.2 Previews and thumbnails (Phase 2 and 3): `preview@v1`
+### 9.2 Previews and thumbnails (Phase 2): isolated `thumbnail@v1`
 
-A verb named `preview@v1` with `effect = "read"` and an `accepts` list. Input: the file as a
-read-only grant (a tier-1 lease, decision 0019, for one request), a target size in logical px,
-and the output scale. Output: a bitmap (ARGB, at most the target size, at most 4 MiB) or text (at
-most 256 KiB), plus a one-line description. Atlas calls it for the preview pane (target 248 wide)
-and, in Phase 3, for grid thumbnails (target 48 or 80), batched per visible range and cached by
-`(path, mtime, size, target)` in memory and on disk under the app's own data directory. The
-provider never sees the window, the selection or any file but the one handed to it, and its
-answer is drawn by Atlas inside a frame it controls. The caps live in the verb, not the pane.
+The raster provider is `org.aurora.magick`'s `thumbnail@v1`, with `effect = "read"`, a raster
+MIME allowlist, and `require_isolation = true`. PDFs use its separate `pdf.thumbnail@v1` verb,
+which renders page one with Poppler in the same read-only domain. The controller refuses execution if domain
+isolation is unavailable; it never falls back to host execution. The domain receives only the
+selected file as a read-only grant. The initial reply is tightly packed RGBA8, at most 256×256
+pixels and 256 KiB, with a 64 MiB input cap and ImageMagick area, memory, disk, and time limits.
 
-### 9.3 Columns and kinds (Phase 3): batched metadata
+Atlas uses the optional bus-backed provider for Quick Look and visible Masonry cards. Ordinary
+Quick Look is scoped to canonical regular files under `~/Pictures` or `~/Videos`; an explicitly
+delegated file drop uses the controller's live-drop approval and one-file read-ticket route. The
+controller does not widen the decoder's path grant. Visible-card requests are deduplicated, capped
+at two in flight, cancelled when they leave the visible range, and served through bounded memory
+and version-keyed disk caches. Theme-icon caching is a separate namespace from gallery media
+caching. Preview request generations are unique across selection coordinators, so windows that
+share one provider cannot cancel one another's work; the preview-provider contract check covers
+this case. A card keeps its placeholder geometry until a result arrives, then identity-aware reflow
+moves it into its final position. Arbitrary host paths without a matching manifest capability or
+live drop approval remain unavailable. Atlas draws returned bitmaps inside its own frame and never
+maps an image, PDF, or video decoder.
+
+Video frames in Masonry are automatic representative thumbnails sampled near the clip midpoint;
+there is no per-card seek control. To choose a different frame, open the video in Quick Look or the
+Preview pane, move the scrubber to the desired timestamp, and activate **Preview frame**. Both
+previews start at 50% of the clip, so the midpoint can be selected directly; other scrubber
+positions request interior or later frames on demand.
+
+### 9.3 Columns and kinds (Phase 3): first-party batched metadata
 
 A manifest section:
 
 ```toml
 [[extends.atlas.column]]
-id = "created-by"             # stable; what the column menu and the per-folder view state key on
-title = "Created by"
+id = "indexed-provenance"     # stable; what the column menu and the per-folder view state key on
+title = "Indexed provenance"
 type = "string"               # string | bytes | time | number; decides alignment and sorting
-width = 160
-verb = "describe@v1"          # effect read; input: paths[] (up to 256); output: { path: value }
+width = 220
+verb = "registry.provenance.describe@v1"
 ```
 
-Atlas asks once per visible range (never per row, rule 6 of the performance contract), with
-the paths as read-only grants, and fills the cells; a path the provider does not answer reads
-"unknown". The first such provider is indexd's provenance (`index/query.go` already has the
-predicates), which is the column no other file manager can offer. The kind table of section
-4.1 is the same mechanism pointed inward: a `[[extends.atlas.kind]]` entry can add extensions
-to a kind with a label, and only to the existing nine kinds; it cannot add an icon, because an
-icon is drawing and drawing is Atlas's.
+Atlas reads this declaration from `registry.apps@v1` and requests visible paths in batches of at
+most 256. The controller accepts only paths under the caller window's live read-only drops and
+rewrites host mount paths back to guest paths before replying. Indexd's latest visible provenance
+is the first provider. “Unknown” means no visible index entry was returned; it does not prove no
+record exists outside the indexer's view. “Unavailable” means the controller could not answer the
+request, including paths outside a live read-only drop. The current Atlas build only executes this
+first-party provider verb; arbitrary third-party provider execution is deferred until the contract
+can pass path authority without silently granting a provider access to another app's files.
+
+The kind table of section 4.1 is a separate extension point: a `[[extends.atlas.kind]]` entry can
+add extensions to an existing kind with a label, and only to the existing nine kinds; it cannot
+add an icon, because an icon is drawing and drawing is Atlas's.
+
+The existing **Copy provenance JSON** action is deliberately not this column. It reads the stored
+`user.aurora.provenance` xattr only when the operator explicitly requests it and labels the record
+as not verified against the event log. Since a user-writable xattr is not an authoritative event
+source, the “Indexed provenance” column uses indexd, exposes unknown results, and states the
+provider's verification boundary. Never treat the xattr alone as verified attribution.
 
 ### 9.4 Places and queries (Phase 2 and 3)
 
@@ -1509,19 +1600,90 @@ elsewhere in this document are ambition tiers and map onto these as: Phase 1 = s
 Phase 2 = stages 7 to 9, Phase 3 = stage 10. Costs are relative and honest: S is a day or two
 for one implementer, M a week, L more; "needs" names work outside Atlas.
 
-| stage | visible outcome, in one sentence | checks | cost |
-|---|---|---|---|
-| **0. Foundations** (no visible result) | Nothing changes on screen; `tk_layout` passes new cases for `ColumnSpec`, `IconSpec`, `TreeItem` sections, `IconButton`, `MenuButton`, the halo drawing routine, the motion token table, `Animated<T>` / `AnimatedSize`, `Fade`, `Tint`, `Offset`, the curve and spring evaluators, and the window's drag ghost. | C7.5, C7.6 | M to L; the toolkit team is on it in parallel |
-| **1. The frame** | Open Atlas: the toolbar is icons with the location in it, there is no second "Atlas" heading, the columns fit with nothing cut, sizes are right-aligned with `—` for folders, dates read "Today 12:56", rows are striped, and selection and focus look as section 6.3 (including the halo after an arrow key). Text is 13 px. | C1.1, C1.3, C2.1, C2.3, C2.4, C3.1 to C3.5, C5.1 to C5.3, C6.2, C6.3 | M |
-| **2. Every row has a face** | The procedural family: nine kinds with marks, special folders, link and broken badges, hidden at 55%, the Kind column at >= 900, the same icons at 48 px in the grid. | C1.2, C4.1 to C4.5, C5.6 | M |
-| **3. The sidebar is a map** | Places flat with their icons, Filesystem as a tree, `/tmp` gone as a root, `Ctrl+B` and the toggle reveal it, and the three width bands collapse the right things in the right order. | C2.2, C6.9 | S to M |
-| **4. The keyboard and the pointer** | Press selects; every key in 6.4 works; type-ahead shows the pill; the filter shows its accent border and clears with `×`; `F2` selects the stem and a collision is answered in the row; natural sort; one reorder on Size; the menus read as 6.8; `Ctrl+L` swaps in place. | C5.4, C5.5, C6.1, C6.4, C6.6, C6.7, C6.8 | M |
-| **5. Drag, drop and the edges** | Dragging shows the ghost and the drop outline with the status text; an empty folder, an `EACCES` folder, a 220-character name, CJK and Arabic names, a U+202E name, a broken link and an external delete all look as section 8. | C6.5, C8.1 to C8.6 | M |
-| **6. Motion spent, and the first exploration** | The preview and sidebar reveal on the `reveal` / `conceal` tokens, the pill fades, the hairline sweeps on a slow folder, degraded motion snaps correctly, and the user can turn `hover` on from the table and judge it in a session with the designer. | C7.1 to C7.4, C7.7 | S |
-| **7. Icon files** | A theme with SVG and PNG icons replaces the procedural icons where it has them, at 16 and 48 and at scale 1.45, with a hostile folder changing nothing and a hostile icon refused. **Needs** `icon.rasterise@v1` and its provider app (the verb's cost is most of this). | C4.6 to C4.8 | L (M in Atlas, M outside) |
-| **8. Looks like the system** | The light scheme from `[theme.ui]`, `AURORA_UI_SCHEME`; the window title is the folder name; tooltips on the toolbar; cursor shapes at the divider. **Needs** `au_wl_win_set_title` and a cursor-shape call in `present_wl`. | C3.1 to C3.5 repeated in light; C1.1 with the folder name | M (S each for the two presenter calls) |
-| **9. Daily driver** | In any order, each its own review: (a) `preview@v1` images in the pane, **needs** the verb and the lease path, L; (b) per-folder view memory and Back/Forward restoring scroll and selection, M; (c) pixel scrolling and the `scroll` token, two-line and large tiles, M; (d) the glass sidebar and the promotion, **needs** ARGB in `present_wl` and a blur region, M each side; (e) Trash, Devices, Places editing, M; (f) `readdir`, preview reads and the plumber off the window thread with the dimmed listing and the pending menu row, M; (g) spring-loaded folders, edge auto-scroll, slow-click rename, item counts, S each. | C9.2, C9.4, C3.6, C7.3 under load | see each |
-| **10. What can wait** | Columns view (L), thumbnails (M), the provenance column (M + indexd), query windows (L), `move@v1` / `copy@v1` with progress and Undo (L, the controller's), tabs and windows (M), bidi (M, the text stack), drag out of the window (L, the compositor), HVIF through the icon seam (S once the decoder exists). | C9.3 and the Columns checks to be written with it | see each |
+**2026-11-12 drop-flow refresh:** Atlas clears an active filter and temporarily reveals dotfiles
+when needed to select an item from a controller-mounted host drop. The grant/revoke guidance stays
+visible, and the asynchronous navigation callback reports both a vanished item and directory-scan
+errors. The same scan-error callback now keeps folder rename and new-folder flows from remaining in
+an incomplete state. The Atlas target and full repository build pass after these changes; live drop
+approval, browse, selection, and revoke still need hands-on review.
+
+**2026-11-12 resize-cursor refresh:** the list-column resize cursor now checks the current pointer
+against the laid-out header edges instead of relying on a cached hover grip. This avoids a stale
+cursor if the header geometry changes beneath a stationary pointer. The Atlas target builds; live
+pointer review remains open.
+
+**2026-11-12 scripted copy check:** `harness/atlas-demo` now drives Ctrl+C/Ctrl+V in the headless
+compositor, checks the staged `README copy.md` byte-for-byte against its source, and captures the
+completed result at frame 98; the latest successful walkthrough is 171 frames and also exercises Delete-to-Trash and Restore with byte-for-byte checks. Correcting the README row index
+also fixed an earlier walkthrough step that had clicked blank space instead of the file. The 171-frame run verifies same-filesystem copy and publish, then Delete-to-Trash and Restore; cross-filesystem move and live pointer review remain open.
+
+**Current ledger (2026-11-12):** the core code paths for stages 0–11 are in the tree; implementation is not acceptance. Atlas now registers its per-window `surface.<publisher>` service and handles `ui.action@v1` on the window loop. Actions operate on the current selection. For publisher-routed actions, the controller wraps a successful window response in the standard `ui.act@v1` envelope with a controller receipt and the app result; the compositor header uses that receipt to show action success. Gateway calls require an input path confined to the operator profile roots, and Atlas verifies that it is the selected item (or the current directory for New folder); host-drop writes are refused and Trash stays recoverable. Atlas and gateway builds pass; the controller service suite verifies the launched-window receipt envelope, and the gateway suite verifies routed publisher actions with the receipt and app result preserved. Live compositor action clicks and gateway profile filtering remain open. A separate **Copy provenance JSON** action is now available from a file's **More actions** menu: it reads the `user.aurora.provenance` xattr through an identity-checked, no-follow descriptor, limits records to 64 KiB, and copies the raw record only after the user chooses the action. Its status summary identifies the data as stored provenance that has not been checked against the event log, distinguishes explicit false fields from missing fields, and bounds app, verb, and timestamp labels. This is a first inspection affordance, not the deferred provenance columns or query-window work in Stage 12. Stages 0–1 are
+accepted, stages 8–10 have partial scripted visual evidence, and stages 2–11 still need
+their listed live review. Stage 8 app-action
+discovery runs asynchronously; the latest 135-frame capture verifies the pending row refreshing
+in place to **10 actions**, then opens the verb list and invokes `identify@v1` with Down and Return.
+Frame 114 visibly reports `completed identify@v1 (org.aurora.magick)`. The popup grab now uses the
+initiating pointer-press serial; keyboard selection is verified in this isolated walkthrough. After a host file drop,
+Atlas preserves its temporary read-only status message through the directory refresh, browses the grant
+parent and selects the item; its context menu can release the whole drop. The compositor's real host
+Wayland DnD integration checks cover approval, denial, and path redaction, but the complete Atlas
+pointer-drop and revoke flow still needs live interaction review. Live review of registry actions and
+the remaining stage 8 checklist is still open. The latest Atlas
+build succeeds, and Masonry's thumbnail request deduplication now permits disk-cache reload after
+the bounded in-memory row cache evicts pixels. Stages 0–1
+are accepted; stages 2–11 still need the visual, interaction, or security acceptance
+listed in their rows. This distinction is deliberate: code and service checks show the features
+are present, while live hands-on acceptance has not been recorded for every checklist item. The
+nested compositor serves Wayland clients through a periodic winit pump, and the launched Atlas
+client is accepted under its window identity. A live 1856×1160 compositor capture now succeeds and
+visually confirms Atlas, its isolated-window badge, and Deskbar; this closes the render/capture
+blocker but not the remaining interaction checklist. Video extraction is implemented and
+service-checked: Quick Look starts at the clip midpoint, and the video scrubber plus **Preview
+frame** decodes a selected time anywhere in the clip. To choose a frame in the middle, move the
+scrubber to that point (for example, 60%) and activate **Preview frame**; 50% selects the exact
+temporal midpoint. Scrubbing alone does not launch repeated decoder
+requests. The controller-routed Atlas `preview-frame` action also accepts a bounded `at_seconds`
+value for the currently selected video, verifies the optional input matches that selection, and
+returns only after the isolated decoder has completed; the headless walkthrough covers a 1.25 s
+request and the ready/error status. Live
+review of scrubbing with user media and dropped-file preview remains open. Drop revocation keeps
+the grant tracked when unmount fails so the operator can retry; preview, manual release, and
+window teardown serialize per drop, with teardown making a final unmount attempt.
+
+Recent Atlas copy reliability work now attempts to remove a partially copied directory tree after
+failure or Escape cancellation. Cleanup ignores the copy cancellation token and targets the
+destination tree created by that operation. The Atlas target and full `make build` pass; filesystem
+race behavior still needs live acceptance.
+
+Focused validation also covers the polling directory-watch fallback detecting an in-place edit and
+process-wide preview request generations: cancelling a selection in one Atlas window leaves a
+second window's shared-provider request intact. These targeted checks pass; large or remote
+filesystem behavior and live multi-window preview interaction remain acceptance work.
+
+**Keyboard focus refinement (2026-11-12).** Tab and Shift+Tab advance the selected file within
+the focused Atlas list, icon, or Masonry pane and reveal it as needed. This is explicitly enabled
+for Atlas, leaving chooser and general-purpose lists on ordinary focus-only Tab behavior. At
+either end, the pane yields to component traversal from its current focus ring; when another
+component owns the focus ring, traversal continues from that component. With no focus
+owner, Tab starts at the first component and Shift+Tab at the last. `test_atlas_frame` passes 10,431
+checks, including forward/backward list selection, edge handoff, and empty-view handoff; live keyboard
+acceptance remains open.
+
+| stage | status | visible outcome, in one sentence | checks | cost |
+|---|---|---|---|---|
+| **0. Foundations** (no visible result) | **Accepted** | Nothing changes on screen; `tk_layout` passes new cases for `ColumnSpec`, `IconSpec`, `TreeItem` sections, `IconButton`, `MenuButton`, the halo drawing routine, the motion token table, `Animated<T>` / `AnimatedSize`, `Fade`, `Tint`, `Offset`, the curve and spring evaluators, and the window's drag ghost. | C7.5, C7.6 | M to L; the toolkit team is on it in parallel |
+| **1. The frame** | **Accepted** | Open Atlas: the toolbar is icons with the location in it, there is no second "Atlas" heading, the columns fit with nothing cut, sizes are right-aligned with `—` for folders, dates read "Today 12:56", rows are striped, and selection and focus look as section 6.3 (including the halo after an arrow key). Text is 13 px. | C1.1, C1.3, C2.1, C2.3, C2.4, C3.1 to C3.5, C5.1 to C5.3, C6.2, C6.3 | M |
+| **2. Every row has a face** | **Implemented; visual review pending** | The procedural family: nine kinds with marks, special folders, link and broken badges, hidden at 55%, the Kind column at >= 900, the same icons at 48 px in the grid. | C1.2, C4.1 to C4.5, C5.6 | M |
+| **3. The sidebar is a map** | **Implemented; visual review pending** | Places flat with their icons, Filesystem as a tree, `/tmp` gone as a root, `Ctrl+B` and the toggle reveal it, and the three width bands collapse the right things in the right order. The sidebar divider is a named focusable separator placed between its panes; keyboard arrows resize it with fine and coarse steps. | C2.2, C6.9, separator role/name/focus/keyboard adjustment | S to M |
+| **4. The keyboard and the pointer** | **Implemented; interaction review pending** | Press selects; a softly tinted band from blank space selects intersecting list rows while preserving row-originated file drags; every key in 6.4 works; type-ahead shows the pill; the filter shows its accent border and clears with `×`; `F2` selects the stem and a collision is answered in the row; natural sort; one reorder on Size; the menus read as 6.8; `Ctrl+L` swaps in place. Global shortcuts yield to the focused filter, location fields, and inline rename, preserving normal text editing for Backspace, Delete, and copy/paste shortcuts. | C5.4, C5.5, C6.1, C6.4, C6.6, C6.7, C6.8 | M |
+| **5. Drag, drop and the edges** | **Implemented; remaining edge-case review pending** | Dragging shows the ghost and the drop outline with the status text; an empty folder, an `EACCES` folder, a 220-character name, CJK and Arabic names, a U+202E name, a broken link and an external delete all look as section 8. The Linux inotify delete latency and atomic-save coalescing check passed ten consecutive runs. Places bookmark drops and the context-menu shortcut resolve and validate paths on a joined worker, then commit on the window loop so a slow mount does not stall pointer handling. Other filesystem paths and the remaining edge cases still need review. | C6.5, C8.1 to C8.6 | M |
+| **6. Motion spent, and the first exploration** | **Implemented; tuning review pending** | The preview and sidebar reveal on the `reveal` / `conceal` tokens, the pill fades, the hairline sweeps on a slow folder, and the Filesystem tree staggers new rows while its disclosure chevrons rotate. Tree motion follows the Directory Full/Reduced/Off policy; degraded or disabled motion settles immediately. The user can turn `hover` on from the table and judge it in a session with the designer. | C7.1 to C7.4, C7.7 | S |
+| **7. Icon files** | **Implemented; visual and security acceptance pending** | PNG theme entries in `index.toml` replace procedural icons for demanded rows through isolated `icon.rasterise@v1`; supported SVG entries are read and parsed on bounded workers with the restricted parser, and the render path uses immutable parsed data. Scale-aware requests share bounded RAM/disk caches; unsupported or out-of-root inputs are refused. | C4.6 to C4.8 | M |
+| **8. Looks like the system** | **Implemented; partial visual review complete** | The light list, sort menu, presentation menu, and PNG app-action menu were checked in the headless walkthrough. Delayed tooltips are assigned to the toolbar navigation, sidebar, filter, view/sort, and preview controls; their timing/placement, resize cursors on split and list-column grips, and remaining light-scheme checks still need review. The compositor title follows the committed directory, using “Home” and “Filesystem” for those roots; live behavior remains to be reviewed. App-action discovery runs on a joined worker with a dedicated bus connection, deduplicates in-flight requests, and caches up to 128 path results briefly. A pending lookup refreshes its disabled **App actions…** row in place, then opens the focused verb list. The latest 135-frame run records the pending-to-ready row refresh and successful `identify@v1` invocation using Down and Return; frame 114 visibly reports `completed identify@v1 (org.aurora.magick)`. Popup keyboard selection is verified in the isolated walkthrough; live use remains open. Atlas also exposes a publisher-scoped `preview-frame` action for its selected video, with an optional bounded `at_seconds` argument routed through the isolated decoder. The 135-frame walkthrough calls this action through `surface.list@v1` and `ui.act@v1` at 1.25 seconds; Atlas reports **Video frame ready** after the isolated decode. Compositor popup menus now clamp to output width and elide long headers and item columns; the release build passes, with live narrow-edge review pending. | C3.1 to C3.5 repeated in light; C1.1 with the folder name | M |
+| **9. Daily driver** | **Implementation present; automated media/drop checks recorded; live interaction/security acceptance pending** | Per-folder view/selection/scroll, pixel scrolling, identity-based cursor reveal after directory refresh and sort changes in list, icon, and Masonry views, preview invalidation by selected file identity and version to prevent stale images across sort/refresh or in-place edits, Trash/Devices including mount-local Trash discovery and restore, async directory reads, file and directory clipboard copy/paste with staged transfers, synced file and directory data before publish, durable destination publication before cross-filesystem source cleanup, byte progress and Escape cancellation, edge auto-scroll, spring-open folders, isolated raster/PDF/video previews in Quick Look, a video midpoint default plus selectable timestamp scrubber, async image and representative video-frame thumbnails for visible authorized Masonry media, and an opt-in translucent sidebar. Host drops browse through their read-only mount and can be revoked from the Atlas context menu through a controller route bound to the calling Atlas window; live UI acceptance remains open. The preview starts at the clip midpoint. Drag the timeline scrubber to any timestamp, including a point in the middle (for example 60%), then activate **Preview frame**; at 50% it selects the temporal midpoint. Scrubbing does not launch repeated decoder requests. Synthetic MP4 and WebM checks cover midpoint and seeking; the 2-second MP4 fixture also verifies a distinct frame at 1.2 seconds. Real MP4 service checks cover the midpoint and a distinct selected frame at 75%. Masonry cards use an automatic representative midpoint thumbnail. Select a video card to use the shared Preview pane scrubber and **Preview frame** action for another timestamp; per-card thumbnail override/persistence is not exposed. Live seeking with user media remains acceptance work. Atlas opts into an app-scoped persistent config tree so view state, column widths, and Places survive window teardown. The 78-frame controller-launched compositor walkthrough has been visually checked for the sort/filter and presentation menus, Masonry cards, preview toggle, text preview, file context menu, navigation, divider drag, and text preview after sidebar resizing. The latest 135-frame dual-preview reel verifies both the Preview pane and Quick Look at the midpoint and a selected 0:03 / 0:04 frame, including returned isolated decodes; it records the app-action row changing from **Finding actions…** to **10 actions**, then opens the populated verb list and invokes ImageMagick `identify@v1` with keyboard navigation; frame 114 shows Atlas reporting completion. The headless UI client uses fixture HOME while media decoding goes through the isolated runner. | C9.2, C9.4, C3.6, C7.3 under load; video midpoint, seek, cancellation and stale-frame checks | M to L |
+| **10. Masonry browsing** | **Implemented; geometry, local reorder, external-drop routing, settings merge, and cache-helper checks pass; partial visual review complete** | Responsive shortest-column cards, per-folder density, Name/Type/Size/Modified sorting, whitespace rubber-band selection with a softly tinted live selection plate, card drag/drop, edge auto-scroll, 600 ms spring-open folder targets, motion-aware identity reflow, bounded raster image and representative video-frame thumbnails, and persistent per-folder Manual ordering. Same-gallery drag of a multi-selection moves the selected cards as one ordered block while retaining the URI payload for file drops; dropping on open canvas appends the block. Accepted drops onto open gallery space show a full-panel destination outline, and drops onto folder cards invoke file moving instead of reordering. A spring-open folder changes the current directory while the drag remains active, and the eventual drop routes to that destination. Authorized `~/Pictures` and `~/Videos` thumbnails now use separate version-keyed disk-cache namespaces from theme icons; asynchronous cache reads/writes stay off the window loop. Failed decode requests clear their in-flight marker and can retry after a bounded three-second cooldown, avoiding both permanently blank cards and per-frame retry loops. The `media_cache` check covers restart-style reuse, metadata changes, output-size and namespace separation, hash-collision rejection, corrupt files, symlink refusal, and bounded eviction. When the bounded in-memory row cache evicts pixels, Atlas now clears the successful request marker so a later visible pass can rehydrate that thumbnail from disk. Atlas's explicit `persistent_config` capability mounts its app config across ephemeral window domains; same-app windows share these preferences while their home/data/cache remain private. Saves lock the shared config directory; folder records merge by recency and bookmark changes merge independent additions/removals. Icon-only cards use smaller responsive icons and shorter kind-based card proportions; thumbnail cards retain their media aspect ratio. The 2026-11-11 walkthrough was visually checked after the sizing change. Density, live rubber-band selection and pointer drag/drop, visible image/video thumbnail/cache reuse, and manual-order persistence in a live second-launch review still need acceptance. | Sort/resize stability, density restore, rubber-band hit/selection behavior, visible-range request caps, image/video cache reuse/eviction, reduced/off motion, manual reorder persistence | M |
+| **11. Compositor panel effects** | **Implemented; live visual and performance review pending** | The `aurora_atlas_panel_v1` protocol is visible only to controller-launched Atlas window domains and binds one effect object to that client's own mapped toplevel. Atlas submits active view bounds, aggregate image/video/document counts, a per-process palette seed, and the selected cursor's normalized on-screen center and selection count; no paths or names cross the protocol. The compositor clamps the region and draws a clipped, selection-centered bloom using the current glass scene or a separate scene snapshot when ordinary glass is disabled. Hidden desktop, fullscreen coverage, fully opaque window occlusion, disabled policy, and Motion Off suppress the effect. The Effects settings page exposes enable, strength, and panel-region size; the global Motion page controls Full/Reduced/Off behavior. | Region clamp, owner validation, no path/name leakage, fullscreen/occlusion suppression, idle GPU budget, readable fallback, live appearance with glass on/off and all motion modes | L |
+| **12. What can wait** | **Deferred; outbound DnD transport foundation exists; provenance-copy affordance implemented** | Provenance columns, query windows, bus `move@v1` / `copy@v1` verbs and Undo, tabs, broader bidi work, Atlas file drag-out, and HVIF through the icon seam. Individual files with a controller provenance xattr can now expose **Copy provenance JSON** from **More actions**; richer provenance presentation and query windows remain deferred. The compositor can hand a guest Wayland client's data source to the host, but Atlas's toolkit currently exposes only internal drag-path callbacks and clipboard selection; it has no `wl_data_device.start_drag` API. Atlas runs in a sandbox, so a usable host `text/uri-list` also needs a controller-mediated mapping/transfer of the selected guest file rather than leaking an unusable guest path. | C9.3 and the Columns checks to be written with it; outbound DnD needs an explicit file-authority flow | see each |
 
 The review cadence this implies: stage 1 is the first thing the user sees and the shortest path
 to a visible change after stage 0; stages 2 to 5 are each a sitting; stage 6 is a working
@@ -1529,11 +1691,13 @@ session rather than a review, because it is where the motion tokens get tuned by
 is done when its checks pass on the reference screenshots and the run, and a check that cannot
 be run yet is recorded as "not yet".
 
-## 11. What the toolkit and the platform must gain
+## 11. Original toolkit and platform dependency checklist
 
-Things this design needs that `kits/ui/ui.h`, `present_wl` or the compositor cannot
-express today. Each is small on its own; the list is here so none of them is discovered during
-the build.
+This is the dependency checklist from the original staged plan, retained as design history. The
+items below supported Atlas stages 0–10 and are now represented in the implementation and stage
+status above; this is not the current backlog. Stage 11's protocol, owner validation, bounded
+compositor bloom, and visibility/fullscreen suppression are implemented. Its remaining gate is
+live visual and performance review. Stage 12 remains deferred product scope.
 
 | need | where | phase | notes |
 |---|---|---|---|
@@ -1550,7 +1714,7 @@ the build.
 | The window draws a drag ghost: `Window::SetDragGhost(Desc)` positioned at the pointer and damaged per move | `Window` | 1 | the ghost is a tree of `Label` + icon, built once at drag start |
 | `Either` with N children (`Pick(State<int>*, {a, b, c})`) | `ui.h` | 3 | two views need the two-way one that exists |
 | `au_wl_win_set_title` | `present.h` | 2 | the compositor redraws its bar on `xdg_toplevel.set_title` already |
-| ARGB8888 buffers and a blur-region request | `present_wl.c`, compositor | 2 | the glass sidebar; the compositor's window glass is under every window now and only needs a translucent client |
+| ARGB8888 buffers and a blur-region request | `present_wl.c`, compositor | 2 | ARGB8888 and client alpha enable the translucent sidebar; Stage 11's compositor bloom uses the active glass scene or a separate snapshot |
 | Cursor shapes (`au_wl_win_set_cursor(kind)`) | `present_wl.c` | 2 | divider, column resize, drag refuse |
 | A tooltip surface (a one-row `Menu` without input grab) | `ui.h` | 2 | |
 | `Theme` reader for `[theme.ui]` into `Env` and the roles of 3.6 | `ui.cpp` | 2 | the Interface Kit's reader is the model: once, at start |

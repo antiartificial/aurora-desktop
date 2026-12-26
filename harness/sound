@@ -37,9 +37,7 @@ if [ -n "$spa" ]; then
         *) echo
            echo "  ->  That is a 32-bit plugin, and a 64-bit PipeWire cannot load it. It exits 254 with"
            echo "      \"can't make support.system handle\" and the whole machine has no sound."
-           echo "      The 64-bit build is a separate package:"
-           echo
-           echo "          sudo zypper install pipewire-spa-plugins-0_2"
+           echo "      Install the matching 64-bit PipeWire SPA support plugin with your distribution's package manager."
            echo
            ;;
     esac
@@ -64,7 +62,7 @@ fi
 # ---- Aurora's path, over the real bus ---------------------------------------------------------
 echo
 echo "exercising system.audio@v1 over the bus:"
-BUSD="$ROOT/kits/build/busd"; CTL="$ROOT/build/bin/controllerd"; BUS="$ROOT/kits/build/bus"
+BUSD="$ROOT/build/bin/busd"; CTL="$ROOT/build/bin/controllerd"; BUS="$ROOT/build/bin/bus"
 for b in "$BUSD" "$CTL" "$BUS"; do
     [ -x "$b" ] || { echo "  missing $b; run: make build"; exit 2; }
 done

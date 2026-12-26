@@ -16,8 +16,11 @@
   <policy domain="delegate" rights="none" pattern="*"/>
   <policy domain="coder" rights="none" pattern="*"/>
   <policy domain="coder" rights="read|write" pattern="{PNG,JPEG,JPG,GIF,WEBP,BMP}"/>
+  <!-- RGBA is output-only plumbing for bounded pixel replies; raw data may not be opened. -->
+  <policy domain="coder" rights="write" pattern="RGBA"/>
   <policy domain="module" rights="none" pattern="*"/>
   <policy domain="module" rights="read|write" pattern="{PNG,JPEG,GIF,WEBP,BMP}"/>
+  <policy domain="module" rights="read|write" pattern="{RGBA,RGB}"/>
   <policy domain="filter" rights="none" pattern="*"/>
   <policy domain="path" rights="none" pattern="@*"/>
   <policy domain="path" rights="none" pattern="|*"/>

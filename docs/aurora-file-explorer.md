@@ -47,8 +47,12 @@ Eight decisions, in order of weight.
    selection (1.7 ms floor, and the binary is not in the domain). The explorer
    speaks to the bus in-process through the same `BusClient` the a11y service
    already uses from a Haiku app (`kits/compat/a11y_bus.cpp`, verified).
-   Provenance for a screenful is one batched call; that call does not exist
-   yet (`index.show@v1` is per file) and is the first Go addition.
+   Provenance for a screenful is one batched call. `index.describe@v1 {paths}` now accepts 1–256
+   unique clean absolute paths and returns caller-visible latest provenance descriptions, keeping
+   unknown results explicit and preserving the newest-writer visibility rule. Its app/verb and
+   attestation fields remain controller-published claims, not independently verified facts. Atlas's
+   manifest-driven column client and current grant-aware cross-domain visibility are still open;
+   the existing index policy only permits the session or the producing domain to see a result.
 
 3. **Three views, one data model.** List (the default), column browser (the
    keyboard view), gallery (the icon view, which ships *after* the preview

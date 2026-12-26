@@ -60,6 +60,15 @@ input = { format = "string", bitrate = "int?" }
 output = { audio = "audio/*" }
 
 [[verb]]
+name = "frame.thumbnail@v1"
+summary = "Decode one bounded video frame at a selected time inside an isolated, read-only domain"
+effect = "read"
+require_isolation = true
+accepts = ["video/mp4", "video/webm"]
+capabilities = ["path:~/Videos", "path:~/Pictures"]
+input = { at = "float?" }
+
+[[verb]]
 name = "poster@v1"
 summary = "Grab one frame of a video as a PNG or JPEG (format follows the output extension)"
 effect = "write"

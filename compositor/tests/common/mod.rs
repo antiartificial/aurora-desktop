@@ -28,6 +28,35 @@ pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// Where the compositor says its Wayland socket is: the display file, waited for and
+/// read. This is the only place in the Rust tests that answers that question.
+///
+/// The file holds the ABSOLUTE socket path (see compositor/src/main.rs). The tests want
+/// the bare NAME, because every client they start shares the compositor's
+/// XDG_RUNTIME_DIR, and some of them join it to that dir themselves. The path is the
+/// canonical form; the name is derived from it here, in one place.
+fn read_display_file(display_file: &Path, dir: &Path) -> String {
+    let mut path = PathBuf::new();
+    wait_for("the compositor's display file", || {
+        match fs::read_to_string(display_file) {
+            Ok(s) if !s.trim().is_empty() => {
+                path = PathBuf::from(s.trim());
+                path.exists()
+            }
+            _ => {
+                // A compositor that died never wrote it; say so instead of timing out mute.
+                let log = fs::read_to_string(dir.join("comp.log")).unwrap_or_default();
+                assert!(!log.contains("panicked"), "compositor exited early: {log}");
+                false
+            }
+        }
+    });
+    path.file_name()
+        .expect("the display file names a socket")
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn example(name: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap(); // target/<profile>/deps/<test>
     let p = exe
@@ -168,6 +197,10 @@ impl Comp {
             dir.path().join("input.sock"),
             dir.path().join("overlay.png"),
         );
+        // No --display-file: the compositor defaults it to $XDG_RUNTIME_DIR/aurora/display,
+        // which is this test's own runtime dir. Not passing it is deliberate -- it is what
+        // proves a compositor nobody told where to publish still publishes.
+        let display_file = dir.path().join("aurora").join("display");
         let mut child = Command::new(env!("CARGO_BIN_EXE_aurora-compositor"))
             .args(["--headless=1280x800", "--trusted-socket"])
             .arg(&trusted)
@@ -189,24 +222,14 @@ impl Comp {
             .stderr(fs::File::create(dir.path().join("comp.log")).unwrap())
             .spawn()
             .expect("spawn compositor");
+        // Drain stdout so the compositor never blocks on a full pipe. Nothing here reads
+        // it: the socket comes from the display file, not from a log line.
         let mut out = BufReader::new(child.stdout.take().unwrap());
-        let display;
-        loop {
-            let mut l = String::new();
-            assert!(
-                out.read_line(&mut l).unwrap() > 0,
-                "compositor exited early: {}",
-                fs::read_to_string(dir.path().join("comp.log")).unwrap_or_default()
-            );
-            if let Some(d) = l.trim().strip_prefix("aurora-compositor: socket ") {
-                display = d.to_string();
-                break;
-            }
-        }
         std::thread::spawn(move || {
             let mut s = String::new();
             let _ = out.read_to_string(&mut s);
         });
+        let display = read_display_file(&display_file, dir.path());
         wait_for("trusted socket", || trusted.exists() && input.exists());
         Comp {
             child,
