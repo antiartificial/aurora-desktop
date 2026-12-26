@@ -43,12 +43,16 @@ go.work.sum
 
 # Built app binaries (rebuilt via go build; see each app README)
 apps/*/bin/
+/adapter/linux/domain
+/apps/ffmpeg/mediacheck
+/apps/magick/imgcheck
 
 # agent worktrees: real git repos, never part of this one
 .claude/worktrees/
 
 # atlas-demo writes its frames and reel here; the script regenerates them.
 harness/atlas-demo-out/
+harness/atlas-drop-review-out/
 
 # aurora-up writes its logs here.
 harness/aurora-up-out/
