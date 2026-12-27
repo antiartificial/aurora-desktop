@@ -18,6 +18,8 @@
 // no manifest. The file write stays: it is the fallback the compositor tests read.
 
 #include "../ui.h"
+#include "../selection.h"
+#include "../commands.h"
 #include "../filebrowse.h"
 #include "../surface.h"
 #include "../folder_state.h"
@@ -5918,6 +5920,436 @@ int main() {
         }).name("rename-confirmation");
     Desc explorer_with_dialog = Either(rename_confirm_open, rename_dialog, explorer);
 
+    // ---- Toolkit Selection snapshot + Unified Command Registry + Keyboard Palette ---------------
+    auto row_selection_item = [&](int row) -> SelectionItem {
+        SelectionItem item;
+        if (row < 0 || row >= rows.Count()) return item;
+        std::string raw = rows.Cell(row, 0).text;
+        if (raw.empty()) return item;
+        item.is_dir = raw.back() == '/';
+        item.name = item.is_dir ? raw.substr(0, raw.size() - 1) : raw;
+        const std::string base = path.get() == "/" ? "" : path.get();
+        item.path = base + "/" + item.name;
+        if (item.is_dir) {
+            item.mime = "inode/directory";
+        } else if (const char* im = image_mime(item.path)) {
+            item.mime = im;
+        } else if (const char* vm = video_mime(item.path)) {
+            item.mime = vm;
+        } else if (is_pdf_file(item.path)) {
+            item.mime = "application/pdf";
+        }
+        return item;
+    };
+
+    auto current_selection = [&]() -> Selection {
+        Selection sel;
+        if (query_mode.get()) return sel;
+        const std::vector<int> rowsel = view_mode.get() == 0 ? ListSelection(list)
+                                      : view_mode.get() == 1 ? IconsSelection(icons)
+                                                             : GallerySelection(gallery);
+        for (int r : rowsel) {
+            SelectionItem item = row_selection_item(r);
+            if (!item.path.empty()) sel.items.push_back(std::move(item));
+        }
+        sel.cursor = selected.get();
+        sel.anchor = rowsel.empty() ? -1 : rowsel.front();
+        return sel;
+    };
+
+    auto toggle_focused_selection = [&] {
+        if (query_mode.get() || rows.Count() <= 0) return;
+        int cursor = selected.get();
+        if (cursor < 0 || cursor >= rows.Count()) cursor = 0;
+        Selection sel = current_selection();
+        const bool added = sel.Toggle(cursor, row_selection_item(cursor));
+        std::vector<int> next_rows;
+        next_rows.reserve(sel.Count());
+        for (const std::string& p : sel.Paths()) {
+            const int r = rows.RowForIdentity(p);
+            if (r >= 0) next_rows.push_back(r);
+        }
+        std::sort(next_rows.begin(), next_rows.end());
+        next_rows.erase(std::unique(next_rows.begin(), next_rows.end()), next_rows.end());
+        ListSetSelection(list, next_rows, cursor);
+        IconsSetSelection(icons, next_rows, cursor);
+        GallerySetSelection(gallery, next_rows, cursor);
+        remember_selection(next_rows);
+        report_selection(next_rows);
+        if (sel.Empty()) {
+            last_action.set("Cleared selection");
+        } else {
+            last_action.set(std::string(added ? "Selected: " : "Deselected · ") + sel.Summary());
+        }
+        w.Invalidate();
+    };
+
+    auto focus_active_view = [&] {
+        w.FocusNamed(query_mode.get() ? "query-files"
+                                      : view_mode.get() == 0 ? "files"
+                                                             : view_mode.get() == 1 ? "icons"
+                                                                                    : "masonry");
+    };
+
+    State<bool> palette_open(false);
+    palette_open.bind(&w);
+    std::shared_ptr<atlas::CommandPaletteOverlayNode> palette_overlay;
+
+    CommandRegistry commands;
+    commands.Register(Command{
+        "navigate.up", "Go Up", "Navigation", CommandEffect::Read,
+        Shortcut{AU_MOD_ALT, 0x1e, "Alt+Up"},
+        [&](const Selection&) {
+            return path.get() == "/" ? EnableState::Disabled("Already at filesystem root")
+                                     : EnableState::Enabled();
+        },
+        [&](const Selection&) { go(parent_of(path.get())); },
+    });
+    commands.Register(Command{
+        "navigate.home", "Go Home", "Navigation", CommandEffect::Read,
+        Shortcut{0, 0, ""},
+        [&](const Selection&) {
+            return path.get() == home_path && !query_mode.get()
+                       ? EnableState::Disabled("Already in Home")
+                       : EnableState::Enabled();
+        },
+        [&](const Selection&) {
+            query_mode.set(false);
+            tabs.Active().kind = atlas::TabKind::Folder;
+            go(home_path);
+        },
+    });
+    commands.Register(Command{
+        "navigate.back", "Go Back", "Navigation", CommandEffect::Read,
+        Shortcut{AU_MOD_ALT, 0x1c, "Alt+Left"},
+        [&](const Selection&) {
+            return history.empty() ? EnableState::Disabled("No back history")
+                                   : EnableState::Enabled();
+        },
+        [&](const Selection&) { go_back(); },
+    });
+    commands.Register(Command{
+        "navigate.forward", "Go Forward", "Navigation", CommandEffect::Read,
+        Shortcut{AU_MOD_ALT, 0x1d, "Alt+Right"},
+        [&](const Selection&) {
+            return forward.empty() ? EnableState::Disabled("No forward history")
+                                   : EnableState::Enabled();
+        },
+        [&](const Selection&) { go_forward(); },
+    });
+    commands.Register(Command{
+        "navigate.refresh", "Refresh Folder", "Navigation", CommandEffect::Read,
+        Shortcut{0, 0, "F5"},
+        nullptr,
+        [&](const Selection&) {
+            refresh();
+            last_action.set("refreshed");
+        },
+    });
+    commands.Register(Command{
+        "tab.new", "New Tab", "Tabs", CommandEffect::Read,
+        Shortcut{AU_MOD_CTRL, 't', "Ctrl+T"},
+        nullptr,
+        [&](const Selection&) { open_new_folder_tab(); },
+    });
+    commands.Register(Command{
+        "tab.close", "Close Tab", "Tabs", CommandEffect::Read,
+        Shortcut{AU_MOD_CTRL, 'w', "Ctrl+W"},
+        [&](const Selection&) {
+            return tabs.Count() <= 1 ? EnableState::Disabled("Cannot close the last tab")
+                                     : EnableState::Enabled();
+        },
+        [&](const Selection&) { close_tab_at(tabs.ActiveIndex()); },
+    });
+    commands.Register(Command{
+        "view.list", "View as List", "View", CommandEffect::Read,
+        Shortcut{0, 0, ""},
+        [&](const Selection&) {
+            return (!query_mode.get() && view_mode.get() == 0)
+                       ? EnableState::Disabled("Already in List view")
+                       : EnableState::Enabled();
+        },
+        [&](const Selection&) {
+            query_mode.set(false);
+            tabs.Active().kind = atlas::TabKind::Folder;
+            view_mode.set(0);
+            save_folder_view(path.get());
+            w.Invalidate();
+            w.FocusNamed("files");
+        },
+    });
+    commands.Register(Command{
+        "view.icon", "View as Icons", "View", CommandEffect::Read,
+        Shortcut{0, 0, ""},
+        [&](const Selection&) {
+            return (!query_mode.get() && view_mode.get() == 1)
+                       ? EnableState::Disabled("Already in Icons view")
+                       : EnableState::Enabled();
+        },
+        [&](const Selection&) {
+            query_mode.set(false);
+            tabs.Active().kind = atlas::TabKind::Folder;
+            view_mode.set(1);
+            save_folder_view(path.get());
+            w.Invalidate();
+            w.FocusNamed("icons");
+        },
+    });
+    commands.Register(Command{
+        "view.masonry", "View as Masonry", "View", CommandEffect::Read,
+        Shortcut{0, 0, ""},
+        [&](const Selection&) {
+            return (!query_mode.get() && view_mode.get() == 2)
+                       ? EnableState::Disabled("Already in Masonry view")
+                       : EnableState::Enabled();
+        },
+        [&](const Selection&) {
+            query_mode.set(false);
+            tabs.Active().kind = atlas::TabKind::Folder;
+            view_mode.set(2);
+            save_folder_view(path.get());
+            w.Invalidate();
+            w.FocusNamed("masonry");
+        },
+    });
+    commands.Register(Command{
+        "view.hidden", "Toggle Hidden Files", "View", CommandEffect::Read,
+        Shortcut{AU_MOD_CTRL, 'h', "Ctrl+H"},
+        nullptr,
+        [&](const Selection&) {
+            show_hidden.set(!show_hidden.get());
+            apply_hidden();
+        },
+    });
+    commands.Register(Command{
+        "file.open", "Open", "File", CommandEffect::External,
+        Shortcut{0, 0, "Enter"},
+        [](const Selection& sel) {
+            if (sel.Empty()) return EnableState::Disabled("Select an item first");
+            if (!sel.Single()) return EnableState::Disabled("Select a single item to open");
+            return EnableState::Enabled();
+        },
+        [&](const Selection& sel) {
+            const SelectionItem* item = sel.Single();
+            if (!item) return;
+            if (item->is_dir) go(item->path);
+            else open_default(item->path);
+        },
+    });
+    commands.Register(Command{
+        "file.copy", "Copy", "File", CommandEffect::Read,
+        Shortcut{AU_MOD_CTRL, 'c', "Ctrl+C"},
+        [](const Selection& sel) {
+            return sel.Empty() ? EnableState::Disabled("Select one or more items first")
+                               : EnableState::Enabled();
+        },
+        [&](const Selection& sel) {
+            const std::vector<std::string> paths = sel.Paths();
+            if (paths.empty()) return;
+            clip->paths = paths;
+            clip->versions = capture_versions(paths);
+            clip->cut = false;
+            w.RequestCopy(DragData::uri_list(paths).bytes);
+            last_action.set("copied " + std::to_string(paths.size()) +
+                            (paths.size() == 1 ? " item" : " items"));
+        },
+    });
+    commands.Register(Command{
+        "file.cut", "Cut", "File", CommandEffect::Write,
+        Shortcut{AU_MOD_CTRL, 'x', "Ctrl+X"},
+        [](const Selection& sel) {
+            if (sel.Empty()) return EnableState::Disabled("Select one or more items first");
+            const std::vector<std::string> paths = sel.Paths();
+            if (std::any_of(paths.begin(), paths.end(), is_drop_grant_path)) {
+                return EnableState::Disabled("Host-drop items cannot be cut");
+            }
+            return EnableState::Enabled();
+        },
+        [&](const Selection& sel) {
+            const std::vector<std::string> paths = sel.Paths();
+            if (paths.empty()) return;
+            clip->paths = paths;
+            clip->versions = capture_versions(paths);
+            clip->cut = true;
+            w.RequestCopy(DragData::uri_list(paths).bytes);
+            last_action.set("cut " + std::to_string(paths.size()) +
+                            (paths.size() == 1 ? " item" : " items"));
+        },
+    });
+    commands.Register(Command{
+        "file.paste", "Paste", "File", CommandEffect::Write,
+        Shortcut{AU_MOD_CTRL, 'v', "Ctrl+V"},
+        [&](const Selection&) {
+            if (clip->paths.empty()) return EnableState::Disabled("Clipboard is empty");
+            if (active_file_op) return EnableState::Disabled("Another file operation is running");
+            return EnableState::Enabled();
+        },
+        [&](const Selection&) { paste_into(path.get()); },
+    });
+    commands.Register(Command{
+        "file.new_folder", "New Folder", "File", CommandEffect::Write,
+        Shortcut{AU_MOD_CTRL | AU_MOD_SHIFT, 'n', "Ctrl+Shift+N"},
+        [&](const Selection&) {
+            if (query_mode.get()) return EnableState::Disabled("Switch to a folder tab first");
+            if (is_drop_grant_path(path.get())) {
+                return EnableState::Disabled("New folders cannot be created inside a host drop");
+            }
+            return EnableState::Enabled();
+        },
+        [&](const Selection&) { new_folder(); },
+    });
+    commands.Register(Command{
+        "file.trash", "Move to Trash", "File", CommandEffect::Destructive,
+        Shortcut{0, 0, "Delete"},
+        [&](const Selection& sel) {
+            if (sel.Empty()) return EnableState::Disabled("Select one or more items first");
+            if (active_file_op) return EnableState::Disabled("Another file operation is running");
+            const std::vector<std::string> paths = sel.Paths();
+            if (is_trash_files_path(path.get()) ||
+                std::any_of(paths.begin(), paths.end(), is_drop_grant_path)) {
+                return EnableState::Disabled("These selected items cannot be moved to Trash");
+            }
+            return EnableState::Enabled();
+        },
+        [&](const Selection& sel) {
+            const std::vector<std::string> paths = sel.Paths();
+            if (!paths.empty()) to_trash(paths);
+        },
+    });
+    commands.Register(Command{
+        "file.preview", "Quick Look Preview", "File", CommandEffect::Read,
+        Shortcut{0, 0, "Space"},
+        [&](const Selection& sel) {
+            if (sel.Empty() && selected.get() < 0) {
+                return EnableState::Disabled("Select an item to preview");
+            }
+            return EnableState::Enabled();
+        },
+        [&](const Selection& sel) {
+            int row = sel.cursor;
+            if (row < 0 && !sel.Empty()) row = rows.RowForIdentity(sel.items.front().path);
+            if (row < 0) row = selected.get();
+            if (row >= 0) {
+                quicklook_open.set(true);
+                load_preview(row);
+            }
+        },
+    });
+    commands.Register(Command{
+        "file.toggle_select", "Toggle Item Selection", "Selection", CommandEffect::Read,
+        Shortcut{0, 0, "Ctrl+Space"},
+        [&](const Selection&) {
+            if (query_mode.get() || rows.Count() <= 0) {
+                return EnableState::Disabled("No folder items available");
+            }
+            return EnableState::Enabled();
+        },
+        [&](const Selection&) { toggle_focused_selection(); },
+    });
+    commands.Register(Command{
+        "palette.open", "Command Palette", "Palette", CommandEffect::Read,
+        Shortcut{AU_MOD_CTRL, 'k', "Ctrl+K"},
+        nullptr,
+        [&](const Selection&) {
+            if (palette_overlay) {
+                palette_overlay->Open();
+                w.Invalidate();
+            }
+        },
+    });
+
+    auto palette_extra_entries = [&]() -> std::vector<PaletteItem> {
+        std::vector<PaletteItem> out;
+        std::set<std::string> seen_places;
+        auto add_place = [&](const std::string& p, const std::string& label, const char* cat) {
+            if (p.empty() || !seen_places.insert(p).second) return;
+            out.push_back(PaletteItem{
+                std::string(cat) + ":" + p,
+                label,
+                cat,
+                "",
+                CommandEffect::Read,
+                true,
+                "",
+                0,
+                [&, p] {
+                    query_mode.set(false);
+                    tabs.Active().kind = atlas::TabKind::Folder;
+                    go(p);
+                },
+            });
+        };
+
+        // Places (Home, Temporary, Trash, Bookmarks).
+        add_place(home_path, "Home", "Place");
+        add_place("/tmp", "Temporary", "Place");
+        add_place(trash_path, "Trash", "Place");
+        for (const std::string& bm : places.Bookmarks()) {
+            const size_t slash = bm.find_last_of('/');
+            const std::string label =
+                (slash == std::string::npos || slash + 1 >= bm.size()) ? bm : bm.substr(slash + 1);
+            add_place(bm, label, "Place");
+        }
+
+        // Recent locations from back/forward navigation stacks.
+        for (auto it = history.rbegin(); it != history.rend(); ++it) {
+            add_place(*it, *it, "Recent");
+        }
+        for (auto it = forward.rbegin(); it != forward.rend(); ++it) {
+            add_place(*it, *it, "Recent");
+        }
+
+        // Open tabs.
+        for (size_t i = 0; i < tabs.Count(); ++i) {
+            const std::string title = tabs.TitleAt(i, home_path);
+            out.push_back(PaletteItem{
+                "tab:" + std::to_string(tabs.At(i).id),
+                title,
+                "Tab",
+                i == tabs.ActiveIndex() ? "active" : "",
+                CommandEffect::Read,
+                true,
+                "",
+                0,
+                [&, i] { activate_tab_at(i); },
+            });
+        }
+
+        // Saved queries.
+        for (const atlas::SavedQueryInfo& sq : query_rows.Model().Queries()) {
+            PaletteItem qi;
+            qi.id = "query:" + sq.name;
+            qi.title = visible_text_controls(sq.display_title());
+            qi.category = "Query";
+            qi.effect = CommandEffect::Read;
+            qi.enabled = !sq.broken();
+            qi.disabled_reason = sq.broken() ? visible_text_controls(sq.error) : std::string();
+            if (!sq.broken()) {
+                qi.invoke = [&, sq] { open_saved_query_tab(sq); };
+            }
+            out.push_back(std::move(qi));
+        }
+
+        return out;
+    };
+
+    palette_overlay = atlas::CommandPaletteOverlay(
+        explorer_with_dialog, &palette_open,
+        [&](const std::string& q) {
+            return commands.SearchPalette(q, current_selection(), palette_extra_entries());
+        },
+        [&] {
+            w.Invalidate();
+            focus_active_view();
+        },
+        [&](const PaletteItem& refused) {
+            last_action.set("Refused: " +
+                            (refused.disabled_reason.empty() ? "command unavailable"
+                                                             : refused.disabled_reason));
+            w.Invalidate();
+        });
+    Desc explorer_with_palette = Desc(palette_overlay).name("palette-overlay");
+
     // Quick Look replaces the browsing surface temporarily. The row cursor and its scroll
     // container remain owned by explorer, so closing the preview returns to the same place.
     Desc quicklook = atlas::Band(
@@ -5948,7 +6380,7 @@ int main() {
         -1, atlas::BandFill::Chrome, atlas::BandEdge::Bottom, Insets(24, 20));
     Desc quicklook_page = Reveal(quicklook_open, quicklook,
                                  Transition{Motion::Fade, 130, Curve::EaseOut});
-    w.SetRoot(Either(quicklook_open, quicklook_page, explorer_with_dialog));
+    w.SetRoot(Either(quicklook_open, quicklook_page, explorer_with_palette));
 
     // Focus the LIST on open, by name. FocusFirst would focus the toolbar's button, because
     // tree order is reading order and the toolbar comes first -- correct for Tab, wrong for
@@ -5981,6 +6413,11 @@ int main() {
     // "go up" would be one people stop using without being able to say why.
     w.SetKeyHook([&](const au_key& k) -> bool {
         if (!k.pressed) return false;
+        if (palette_open.get()) {
+            const bool handled = palette_overlay && palette_overlay->HandleKey(k);
+            w.Invalidate();
+            return handled;
+        }
         if (quicklook_open.get()) {
             if (k.evdev == 57 || k.evdev == 1) { // Space or Escape
                 quicklook_open.set(false);
@@ -5999,22 +6436,33 @@ int main() {
         }
         const bool alt = (k.mods & AU_MOD_ALT) != 0;
         const bool ctrl = (k.mods & AU_MOD_CTRL) != 0;
+        const uint32_t folded = (k.raw_char >= 'A' && k.raw_char <= 'Z')
+                                    ? (k.raw_char | 0x20u)
+                                    : k.raw_char;
+        // Ctrl+K / Ctrl+P opens the Command Palette.
+        if (ctrl && !alt && (folded == 'k' || folded == 'p')) {
+            if (palette_overlay) {
+                palette_overlay->Open();
+                w.Invalidate();
+            }
+            return true;
+        }
+        // Ctrl+Space toggles selection on the focused item (disjoint keyboard multi-select).
+        if (ctrl && !alt && (k.evdev == 57 || k.raw_char == ' ')) {
+            commands.InvokeById("file.toggle_select", current_selection());
+            return true;
+        }
         if (k.evdev == 57 && !ctrl && !alt && !filter_open.get() && !path_edit.get()) {
             if (selected.get() >= 0) {
-                quicklook_open.set(true);
-                load_preview(selected.get());
+                commands.InvokeById("file.preview", current_selection());
                 return true;
             }
         }
-        if (alt && k.raw_char == 0x1c) { go_back(); return true; }        // Alt+Left
-        if (alt && k.raw_char == 0x1d) { go_forward(); return true; }     // Alt+Right
-        if (alt && k.raw_char == 0x1e) { go(parent_of(path.get())); return true; }  // Alt+Up
         // Backspace, and only when Ctrl is NOT held: Ctrl+H types 0x08 on every layout, and a
         // "go up" that fired on the hidden-files shortcut would be baffling.
         if (!ctrl && k.raw_char == 0x08) { go(parent_of(path.get())); return true; }
         if (k.evdev == 63) {                                             // F5
-            refresh();
-            last_action.set("refreshed");
+            commands.InvokeById("navigate.refresh", current_selection());
             return true;
         }
         // A Ctrl shortcut is matched on raw_char, NOT on utf8. utf8 is what the key TYPES with
@@ -6030,58 +6478,28 @@ int main() {
             }
             return true;
         }
-        const uint32_t rc = k.raw_char | 0x20;                           // fold case
-        if (ctrl && rc == 't') {                                         // Ctrl+T: new tab
-            open_new_folder_tab();
-            return true;
-        }
-        if (ctrl && rc == 'w') {                                         // Ctrl+W: close tab
-            if (tabs.Count() > 1) {
-                close_tab_at(tabs.ActiveIndex());
-                return true;
-            }
-            return false;
-        }
-        if (ctrl && rc == 'l') {                                         // Ctrl+L: the location
+        if (ctrl && folded == 'l') {                                      // Ctrl+L: the location
             open_path_bar();
             return true;
         }
-        if (ctrl && rc == 'f') {                                         // Ctrl+F: the filter
+        if (ctrl && folded == 'f') {                                      // Ctrl+F: the filter
             open_filter();
-            return true;
-        }
-        if (ctrl && rc == 'h') {                                         // Ctrl+H: dotfiles
-            show_hidden.set(!show_hidden.get());
-            apply_hidden();
-            return true;
-        }
-        if (ctrl && (k.mods & AU_MOD_SHIFT) && rc == 'n') {               // Ctrl+Shift+N
-            new_folder();
-            return true;
-        }
-        if (ctrl && (rc == 'c' || rc == 'x')) {                           // Ctrl+C, Ctrl+X
-            const std::vector<std::string> sel = selected_paths();
-            if (sel.empty()) return true;
-            clip->paths = sel;
-            clip->versions = capture_versions(sel);
-            clip->cut = rc == 'x';
-            // Also on the system clipboard, so the selection can be pasted into another app.
-            w.RequestCopy(DragData::uri_list(sel).bytes);
-            last_action.set((clip->cut ? "cut " : "copied ") + std::to_string(sel.size()) +
-                            (sel.size() == 1 ? " item" : " items"));
-            return true;
-        }
-        if (ctrl && rc == 'v') {                                          // Ctrl+V
-            paste_into(path.get());
             return true;
         }
         // Delete, and Shift+Delete is NOT a shortcut for destroying things here. Everything
         // goes to the trash; a modifier that silently made it permanent would be a trap.
         if (k.evdev == 111) {                                             // KEY_DELETE
-            const std::vector<std::string> sel = selected_paths();
+            const Selection sel = current_selection();
             if (getenv("AURORA_UI_TRACE"))
-                fprintf(stderr, "atlas: Delete, %zu selected\n", sel.size());
-            if (!sel.empty()) to_trash(sel);
+                fprintf(stderr, "atlas: Delete, %zu selected\n", sel.Count());
+            if (!sel.Empty()) commands.InvokeById("file.trash", sel);
+            return true;
+        }
+        // Dispatch all registered shortcuts (Alt+Left/Right/Up, Ctrl+T/W/H/Shift+N/C/X/V)
+        // through the unified CommandRegistry.
+        const DispatchResult disp = commands.DispatchShortcut(k.mods, folded, current_selection());
+        if (disp.matched) {
+            if (disp.command_id == "tab.close" && !disp.state.enabled) return false;
             return true;
         }
         return false;

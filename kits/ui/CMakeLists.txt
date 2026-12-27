@@ -17,7 +17,7 @@ target_link_libraries(aurora_ui_spike PRIVATE aurora_ui)
 # one-file change, which is what lets the twelve be written in parallel.
 add_subdirectory(components)
 
-add_library(aurora_ui_tk STATIC ui.cpp surface.cpp ${AURORA_UI_COMPONENT_SOURCES})
+add_library(aurora_ui_tk STATIC ui.cpp surface.cpp selection.cpp commands.cpp ${AURORA_UI_COMPONENT_SOURCES})
 target_include_directories(aurora_ui_tk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(aurora_ui_tk PUBLIC aurora_ui)
 
@@ -35,6 +35,16 @@ add_test(NAME uitree COMMAND aurora-uitree --check)
 add_executable(test_surface tests/test_surface.cpp)
 target_link_libraries(test_surface PRIVATE aurora_ui_tk)
 add_test(NAME surface COMMAND test_surface)
+
+# Future Directions 2b: Toolkit Selection value (single, Ctrl+Space toggle, Shift range extend).
+add_executable(test_selection tests/test_selection.cpp)
+target_link_libraries(test_selection PRIVATE aurora_ui_tk)
+add_test(NAME selection COMMAND test_selection)
+
+# Future Directions 3: Unified Command Registry + Keyboard Palette.
+add_executable(test_commands tests/test_commands.cpp)
+target_link_libraries(test_commands PRIVATE aurora_ui_tk)
+add_test(NAME commands COMMAND test_commands)
 
 # P6 #5: Atlas names its commands as act: nodes and publishes the descriptor the shell reads.
 add_executable(test_atlas_surface tests/test_atlas_surface.cpp)

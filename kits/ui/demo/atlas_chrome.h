@@ -15,6 +15,7 @@
 #pragma once
 
 #include "../ui.h"
+#include "../commands.h"
 #include "../text_util.h"
 #include "atlas_tabs.h"
 
@@ -333,6 +334,358 @@ inline Desc TabStrip(const TabModel* model, State<int>* revision, std::string ho
     return std::make_shared<TabStripNode>(model, revision, std::move(home_path),
                                           std::move(on_activate), std::move(on_close),
                                           std::move(on_new));
+}
+
+// Floating keyboard Command Palette overlay (docs/aurora-ui.md §7).
+// When closed (`open == false`), this node is a transparent pass-through to `base` in Measure,
+// Place, Draw, HitTest, and Children so existing layouts and goldens remain bit-identical.
+class CommandPaletteOverlayNode : public Node {
+public:
+    static constexpr float kHeaderHeight = 42.0f;
+    static constexpr float kRowHeight = 30.0f;
+    static constexpr float kFooterHeight = 24.0f;
+    static constexpr int kMaxVisibleRows = 10;
+
+    CommandPaletteOverlayNode(
+        Desc base, State<bool>* open,
+        std::function<std::vector<PaletteItem>(const std::string&)> search,
+        std::function<void()> on_close,
+        std::function<void(const PaletteItem&)> on_refused = nullptr)
+        : base_(std::move(base)),
+          open_(open),
+          search_(std::move(search)),
+          on_close_(std::move(on_close)),
+          on_refused_(std::move(on_refused)) {
+        if (open_) open_->attach(this);
+    }
+
+    const char* Role() const override {
+        return is_open() ? "dialog" : (base_ ? base_->Role() : "control");
+    }
+
+    void Open() {
+        query_.clear();
+        selected_ = 0;
+        scroll_ = 0;
+        hover_ = -1;
+        Refresh();
+        if (open_) open_->set(true);
+    }
+
+    void Close() {
+        if (open_) open_->set(false);
+        if (on_close_) on_close_();
+    }
+
+    void Refresh() {
+        items_ = search_ ? search_(query_) : std::vector<PaletteItem>{};
+        if (items_.empty()) {
+            selected_ = -1;
+            scroll_ = 0;
+        } else {
+            selected_ = std::clamp(selected_, 0, static_cast<int>(items_.size()) - 1);
+            ensure_visible();
+        }
+        hover_ = -1;
+    }
+
+    bool HandleKey(const au_key& k) {
+        if (!is_open() || !k.pressed) return false;
+        const bool ctrl = (k.mods & AU_MOD_CTRL) != 0;
+        const bool alt = (k.mods & AU_MOD_ALT) != 0;
+        const uint32_t folded = (k.raw_char >= 'A' && k.raw_char <= 'Z')
+                                    ? (k.raw_char | 0x20u)
+                                    : k.raw_char;
+        if (k.evdev == 1 || (ctrl && (folded == 'k' || folded == 'p'))) {
+            Close();
+            return true;
+        }
+        if (k.evdev == 103 || k.raw_char == 0x1e) {  // Up
+            if (!items_.empty()) {
+                selected_ = selected_ <= 0 ? static_cast<int>(items_.size()) - 1 : selected_ - 1;
+                ensure_visible();
+            }
+            return true;
+        }
+        if (k.evdev == 108 || k.raw_char == 0x1f) {  // Down
+            if (!items_.empty()) {
+                selected_ = (selected_ + 1) % static_cast<int>(items_.size());
+                ensure_visible();
+            }
+            return true;
+        }
+        if (k.evdev == 28 || k.raw_char == '\r' || k.raw_char == '\n') {  // Enter
+            activate(selected_);
+            return true;
+        }
+        if (k.evdev == 14 || k.raw_char == 0x08) {  // Backspace
+            if (!query_.empty()) {
+                while (!query_.empty() &&
+                       (static_cast<unsigned char>(query_.back()) & 0xc0u) == 0x80u) {
+                    query_.pop_back();
+                }
+                if (!query_.empty()) query_.pop_back();
+                selected_ = 0;
+                scroll_ = 0;
+                Refresh();
+            }
+            return true;
+        }
+        if (!ctrl && !alt && k.utf8[0] != '\0' && static_cast<unsigned char>(k.utf8[0]) >= 0x20u) {
+            query_.append(k.utf8);
+            selected_ = 0;
+            scroll_ = 0;
+            Refresh();
+            return true;
+        }
+        return true;
+    }
+
+    Size Measure(const Env& e, Constraints c) override {
+        return base_ ? base_->Measure(e, c) : Size{};
+    }
+
+    void Place(Rect r) override {
+        frame = r;
+        if (base_) {
+            base_->parent = this;
+            base_->Place(r);
+        }
+    }
+
+    void Draw(au_surface* s, const Env& e) override {
+        if (base_) base_->Draw(s, e);
+        if (!is_open() || frame.w <= 0 || frame.h <= 0) return;
+
+        // Subtle backdrop scrim over the window.
+        au_fill_rect(s, frame.box(), au_color{12, 14, 20, 140});
+
+        const Rect panel = panel_rect();
+        au_fill_round_rect(s, panel.box(), 8.0f, 8.0f, e.surface);
+        au_stroke_round_rect(s, panel.box(), 8.0f, 8.0f, e.hairline, 1.0f);
+
+        // Search input field.
+        const Rect input{panel.x + 10.0f, panel.y + 8.0f, std::max(0.0f, panel.w - 20.0f),
+                         kHeaderHeight - 14.0f};
+        au_fill_round_rect(s, input.box(), 5.0f, 5.0f, e.field);
+        au_stroke_round_rect(s, input.box(), 5.0f, 5.0f, e.focus_ring, 1.0f);
+
+        const float input_base = input.y + input.h * 0.68f;
+        const float text_x = input.x + 10.0f;
+        const float text_room = std::max(0.0f, input.w - 20.0f);
+        if (query_.empty()) {
+            const std::string ph =
+                elide_end(e.font, e.size, "Type a command, place, tab, or query\xe2\x80\xa6",
+                          text_room);
+            au_text_draw(s, e.font, e.size, ph.c_str(), -1, text_x, input_base, e.dim3);
+        } else {
+            const std::string shown = elide_middle(e.font, e.size, query_, text_room);
+            const float adv =
+                au_text_draw(s, e.font, e.size, shown.c_str(), -1, text_x, input_base, e.fg);
+            au_stroke_line(s, text_x + adv + 1.0f, input.y + 5.0f, text_x + adv + 1.0f,
+                           input.y + input.h - 5.0f, e.accent, 1.5f);
+        }
+
+        const float sep_y = panel.y + kHeaderHeight;
+        au_stroke_line(s, panel.x + 1.0f, sep_y, panel.x + panel.w - 2.0f, sep_y, e.hairline, 1.0f);
+
+        const int vis = visible_row_count(panel);
+        const float cap = e.size * 0.85f;
+        const au_font em = (e.italic.family || e.italic.style) ? e.italic : e.font;
+
+        for (int i = 0; i < vis; ++i) {
+            const int idx = scroll_ + i;
+            if (idx < 0 || idx >= static_cast<int>(items_.size())) break;
+            const PaletteItem& item = items_[static_cast<size_t>(idx)];
+            const Rect row{panel.x + 6.0f, sep_y + 2.0f + static_cast<float>(i) * kRowHeight,
+                           std::max(0.0f, panel.w - 12.0f), kRowHeight - 2.0f};
+            const bool is_sel = idx == selected_;
+            const bool is_hov = idx == hover_;
+
+            if (is_sel) {
+                au_fill_round_rect(s, row.box(), 4.0f, 4.0f,
+                                   item.enabled ? e.accent : e.sel_unfocused);
+            } else if (is_hov) {
+                au_fill_round_rect(s, row.box(), 4.0f, 4.0f, e.hover);
+            }
+
+            const float base_y = row.y + row.h * 0.68f;
+            const au_color primary_ink =
+                !item.enabled ? e.dim3 : (is_sel ? e.accent_ink : e.fg);
+            const au_color secondary_ink =
+                !item.enabled ? e.dim3 : (is_sel ? e.accent_ink : e.dim);
+
+            // Right-side hint: disabled reason when disabled, otherwise shortcut / destructive tag.
+            std::string right_text;
+            au_color right_ink = secondary_ink;
+            au_font right_font = e.font;
+            if (!item.enabled) {
+                right_text = item.disabled_reason;
+                right_font = em;
+            } else if (!item.shortcut.empty()) {
+                right_text = item.shortcut;
+            } else if (item.effect == CommandEffect::Destructive) {
+                right_text = "destructive";
+                right_ink = is_sel ? e.accent_ink : e.destructive;
+            }
+
+            const float max_right = row.w * 0.45f;
+            const std::string right_elided =
+                right_text.empty() ? std::string() : elide_end(right_font, cap, right_text, max_right);
+            const float right_w =
+                right_elided.empty()
+                    ? 0.0f
+                    : au_text_width(right_font, cap, right_elided.c_str(), -1);
+
+            float lx = row.x + 8.0f;
+            const float left_limit =
+                std::max(0.0f, row.w - 16.0f - (right_w > 0 ? right_w + 12.0f : 0.0f));
+            if (!item.category.empty()) {
+                const std::string cat = item.category + " \xc2\xb7 ";
+                const float cw = au_text_width(e.font, cap, cat.c_str(), -1);
+                if (cw < left_limit * 0.45f) {
+                    au_text_draw(s, e.font, cap, cat.c_str(), -1, lx, base_y, secondary_ink);
+                    lx += cw;
+                }
+            }
+            const float title_room = std::max(0.0f, (row.x + 8.0f + left_limit) - lx);
+            const std::string title_shown = elide_end(e.font, e.size, item.title, title_room);
+            au_text_draw(s, e.font, e.size, title_shown.c_str(), -1, lx, base_y, primary_ink);
+
+            if (!right_elided.empty()) {
+                au_text_draw(s, right_font, cap, right_elided.c_str(), -1,
+                             row.x + row.w - 8.0f - right_w, base_y, right_ink);
+            }
+        }
+
+        const float foot_y = panel.y + panel.h - kFooterHeight;
+        au_stroke_line(s, panel.x + 1.0f, foot_y, panel.x + panel.w - 2.0f, foot_y, e.hairline,
+                       1.0f);
+        const std::string hint =
+            items_.empty()
+                ? "No matching commands \xc2\xb7 Esc Close"
+                : "\xe2\x86\x91\xe2\x86\x93 Navigate \xc2\xb7 Enter Run \xc2\xb7 Esc Close";
+        au_text_draw(s, e.font, cap, hint.c_str(), -1, panel.x + 10.0f,
+                     foot_y + kFooterHeight * 0.68f, e.dim);
+    }
+
+    Node* HitTest(float x, float y) override {
+        if (!is_open()) return base_ ? base_->HitTest(x, y) : nullptr;
+        return frame.has(x, y) ? this : nullptr;
+    }
+
+    bool OnHoverAt(float x, float y) override {
+        if (!is_open()) return false;
+        const int next = row_at(x, y);
+        if (next == hover_) return false;
+        hover_ = next;
+        return true;
+    }
+
+    void OnPressAt(float x, float y, int) override {
+        if (!is_open()) return;
+        const Rect panel = panel_rect();
+        if (!panel.has(x, y)) {
+            Close();
+            return;
+        }
+        const int idx = row_at(x, y);
+        if (idx >= 0) {
+            selected_ = idx;
+            activate(idx);
+        }
+    }
+
+    bool OnWheel(float dy) override {
+        if (!is_open() || items_.empty()) return false;
+        const int vis = visible_row_count(panel_rect());
+        const int max_scroll = std::max(0, static_cast<int>(items_.size()) - vis);
+        const int next = std::clamp(scroll_ + (dy > 0 ? 1 : -1), 0, max_scroll);
+        if (next == scroll_) return true;
+        scroll_ = next;
+        return true;
+    }
+
+    void Children(std::vector<Node*>* out) override {
+        if (base_) out->push_back(base_.get());
+    }
+
+    const std::vector<PaletteItem>& Items() const { return items_; }
+
+private:
+    bool is_open() const { return open_ && open_->get(); }
+
+    int visible_row_count(const Rect& panel) const {
+        const float body_h = std::max(0.0f, panel.h - kHeaderHeight - kFooterHeight - 4.0f);
+        const int fit = std::max(0, static_cast<int>(body_h / kRowHeight));
+        return std::min({fit, kMaxVisibleRows, static_cast<int>(items_.size())});
+    }
+
+    Rect panel_rect() const {
+        const float w = std::min(560.0f, std::max(260.0f, frame.w - 48.0f));
+        const int rows_wanted =
+            std::max(1, std::min(kMaxVisibleRows, static_cast<int>(items_.size())));
+        const float ideal_h =
+            kHeaderHeight + 4.0f + static_cast<float>(rows_wanted) * kRowHeight + kFooterHeight;
+        const float h = std::min(std::max(120.0f, frame.h - 48.0f), ideal_h);
+        const float x = frame.x + (frame.w - w) * 0.5f;
+        const float y = frame.y + std::min(56.0f, std::max(16.0f, (frame.h - h) * 0.2f));
+        return Rect{x, y, w, h};
+    }
+
+    int row_at(float x, float y) const {
+        const Rect panel = panel_rect();
+        const float top = panel.y + kHeaderHeight + 2.0f;
+        const int vis = visible_row_count(panel);
+        if (x < panel.x + 6.0f || x >= panel.x + panel.w - 6.0f) return -1;
+        if (y < top || y >= top + static_cast<float>(vis) * kRowHeight) return -1;
+        const int idx = scroll_ + static_cast<int>((y - top) / kRowHeight);
+        return (idx >= 0 && idx < static_cast<int>(items_.size())) ? idx : -1;
+    }
+
+    void ensure_visible() {
+        if (selected_ < 0) {
+            scroll_ = 0;
+            return;
+        }
+        const int vis = std::max(1, visible_row_count(panel_rect()));
+        if (selected_ < scroll_) scroll_ = selected_;
+        else if (selected_ >= scroll_ + vis) scroll_ = selected_ - vis + 1;
+        const int max_scroll = std::max(0, static_cast<int>(items_.size()) - vis);
+        scroll_ = std::clamp(scroll_, 0, max_scroll);
+    }
+
+    void activate(int idx) {
+        if (idx < 0 || idx >= static_cast<int>(items_.size())) return;
+        const PaletteItem item = items_[static_cast<size_t>(idx)];
+        if (!item.enabled) {
+            if (on_refused_) on_refused_(item);
+            return;
+        }
+        auto fn = item.invoke;
+        Close();
+        if (fn) fn();
+    }
+
+    Desc base_;
+    State<bool>* open_ = nullptr;
+    std::function<std::vector<PaletteItem>(const std::string&)> search_;
+    std::function<void()> on_close_;
+    std::function<void(const PaletteItem&)> on_refused_;
+    std::string query_;
+    std::vector<PaletteItem> items_;
+    int selected_ = -1;
+    int scroll_ = 0;
+    int hover_ = -1;
+};
+
+inline std::shared_ptr<CommandPaletteOverlayNode> CommandPaletteOverlay(
+    Desc base, State<bool>* open,
+    std::function<std::vector<PaletteItem>(const std::string&)> search,
+    std::function<void()> on_close,
+    std::function<void(const PaletteItem&)> on_refused = nullptr) {
+    return std::make_shared<CommandPaletteOverlayNode>(
+        std::move(base), open, std::move(search), std::move(on_close), std::move(on_refused));
 }
 
 }  // namespace atlas
