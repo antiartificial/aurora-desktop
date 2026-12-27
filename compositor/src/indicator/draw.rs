@@ -14,7 +14,7 @@ use smithay::{
     utils::{Buffer as BufferCoords, Physical, Point, Rectangle, Size, Transform},
 };
 
-use super::{Indicator, model::Held};
+use super::{Indicator, model::{GrantSource, Held}};
 use crate::{
     fx::theme::{self, oklab_to_u8},
     shell::{layout::Rect, motion::Appear},
@@ -24,6 +24,8 @@ use crate::{
 
 /// Text colour of a domain busd does not vouch for. Contrast over the panel is asserted on pixels.
 pub const WARN: [u8; 4] = [255, 120, 100, 255];
+/// Text colour highlighting a `source: gesture` grant (no powerbox ticket, docs/future-directions.md §3.8).
+pub const GESTURE: [u8; 4] = [255, 198, 92, 255];
 
 const PILL_H: f32 = 24.0;
 const PAD: f32 = 10.0;
@@ -61,7 +63,7 @@ fn now_ns() -> i128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128)
 }
 
-/// What the panel says about one held capability, as three lines.
+/// What the panel says about one held capability, as four or five lines.
 #[derive(Debug)]
 struct Row {
     head: String,
@@ -69,6 +71,7 @@ struct Row {
     attested: bool,
     held_for: String,
     cap: String,
+    source: GrantSource,
 }
 
 fn rows(vis: &[&Held], now: i128) -> Vec<Row> {
@@ -80,6 +83,7 @@ fn rows(vis: &[&Held], now: i128) -> Vec<Row> {
             attested: h.verdict == Verdict::Verified,
             held_for: since_text(now, h.since_ns),
             cap: clean(&h.id).chars().take(20).collect(),
+            source: h.source,
         })
         .collect()
 }
@@ -120,7 +124,14 @@ fn panel(t: &mut TextSystem, rows: &[Row], extra: usize, up: bool, w: f32, scale
     let d = |v: f32| (v as f64 * scale).round() as i32;
     let (bold, body, small) = (FontSpec::new(13.0).bold(), FontSpec::new(13.0), FontSpec::new(12.0));
     let line = 17.0f32;
-    let h = 12.0 + line + 6.0 + rows.len() as f32 * (4.0 * line + 8.0) + if extra > 0 { line } else { 0.0 } + if up { 0.0 } else { line } + line + 12.0;
+    let rows_h: f32 = rows
+        .iter()
+        .map(|row| {
+            let n = if row.source.panel_label().is_some() { 5.0 } else { 4.0 };
+            n * line + 8.0
+        })
+        .sum();
+    let h = 12.0 + line + 6.0 + rows_h + if extra > 0 { line } else { 0.0 } + if up { 0.0 } else { line } + line + 12.0;
     let (cw, ch) = (d(w), d(h));
     let mut c = Canvas::new(cw as usize, ch as usize, [0, 0, 0, 0]);
     let r = d(10.0) as f32;
@@ -147,6 +158,14 @@ fn panel(t: &mut TextSystem, rows: &[Row], extra: usize, up: bool, w: f32, scale
         };
         t.draw(&mut c, x, y, &format!("   held for {}", row.held_for), &small, k.dim, scale);
         y += line;
+        if let Some(src_text) = row.source.panel_label() {
+            if row.source.is_gesture() {
+                t.draw(&mut c, PAD, y, src_text, &FontSpec::new(12.0).bold(), GESTURE, scale);
+            } else {
+                t.draw(&mut c, PAD, y, src_text, &small, k.dim, scale);
+            }
+            y += line;
+        }
         t.draw(&mut c, PAD, y, &row.cap, &small, k.dim, scale);
         y += line + 8.0;
     }
@@ -202,7 +221,8 @@ pub fn draw_indicator(
     let extra = vis.len().saturating_sub(MAX_ROWS);
     let (first, more) = (&vis[0], vis.len() - 1);
     let name = fit(t, &first.name, &FontSpec::new(13.0).bold(), scale, d(240.0) as f32 / scale as f32, Elide::Head);
-    let label = format!("{}: {}{}", labels(&first.resource).0, name, if more > 0 { format!(" +{more}") } else { String::new() });
+    let src_badge = if first.source.is_gesture() { " [gesture]" } else { "" };
+    let label = format!("{}: {}{}{}", labels(&first.resource).0, name, src_badge, if more > 0 { format!(" +{more}") } else { String::new() });
     let out_w = size.w as f64 / scale;
     let pw = PANEL_W.min((out_w as f32 - 2.0 * cfg.margin).max(120.0));
     let key = format!("{cfg:?}|{scale}|{}x{}|{label}|{open}|{shown:?}|{extra}|{}", size.w, size.h, ind.up);
@@ -225,7 +245,18 @@ pub fn draw_indicator(
     let line = format!(
         "indicator: layout scale={scale} pill={},{},{},{} dot={},{},{},{} held={} since={} text={label:?} rows=[{}] panel={} dot_rgb={},{},{} text_rgb={},{},{} dim_rgb={},{},{} panel_rgb={},{},{}",
         pill_r.x, pill_r.y, pill_r.w, pill_r.h, dot_x, pill_r.y + (pill_r.h - dot_d) / 2, dot_d, dot_d, vis.len(), first.since_ns,
-        shown.iter().map(|r| format!("{}|{}|{}", r.head, r.who, if r.attested { "attested" } else { "unattested" })).collect::<Vec<_>>().join(";"),
+        shown
+            .iter()
+            .map(|r| {
+                let att = if r.attested { "attested" } else { "unattested" };
+                if r.source == GrantSource::Unspecified {
+                    format!("{}|{}|{att}", r.head, r.who)
+                } else {
+                    format!("{}|{}|{att}|source:{}", r.head, r.who, r.source.tag())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(";"),
         panel_r.map_or("none".to_string(), |r| format!("{},{},{},{}", r.x, r.y, r.w, r.h)),
         k.dot[0], k.dot[1], k.dot[2], k.text[0], k.text[1], k.text[2], k.dim[0], k.dim[1], k.dim[2], k.panel[0], k.panel[1], k.panel[2],
     );
@@ -277,5 +308,33 @@ mod tests {
     fn unknown_classes_are_named_by_their_cleaned_resource() {
         assert_eq!(labels("device:wayland").1, "Display access");
         assert_eq!(labels("device:x\u{1b}[2J").0, "device:x<U+001B>[2J");
+    }
+
+    #[test]
+    fn gesture_source_renders_distinct_highlight_pixels_while_ambient_and_powerbox_use_dim() {
+        let cfg = theme::Indicator::default();
+        let k = colours(&cfg);
+        let mut t = TextSystem::new("", "");
+        let mk_row = |source: GrantSource| Row {
+            head: "Display access".into(),
+            who: "alpha".into(),
+            attested: true,
+            held_for: "4s".into(),
+            cap: "cap:1234".into(),
+            source,
+        };
+        let count_color = |c: &Canvas, rgb: [u8; 4]| {
+            c.rgba.chunks_exact(4).filter(|px| px[0] == rgb[0] && px[1] == rgb[1] && px[2] == rgb[2]).count()
+        };
+        let gesture_c = panel(&mut t, &[mk_row(GrantSource::Gesture)], 0, true, PANEL_W, 1.0, &k);
+        let powerbox_c = panel(&mut t, &[mk_row(GrantSource::Powerbox)], 0, true, PANEL_W, 1.0, &k);
+        let ambient_c = panel(&mut t, &[mk_row(GrantSource::Ambient)], 0, true, PANEL_W, 1.0, &k);
+        let unspec_c = panel(&mut t, &[mk_row(GrantSource::Unspecified)], 0, true, PANEL_W, 1.0, &k);
+
+        assert!(count_color(&gesture_c, GESTURE) > 10, "gesture row must render highlight pixels");
+        assert_eq!(count_color(&powerbox_c, GESTURE), 0, "powerbox must not use gesture highlight");
+        assert_eq!(count_color(&ambient_c, GESTURE), 0, "ambient must not use gesture highlight");
+        assert!(gesture_c.h > unspec_c.h, "explicit source adds a dedicated source line");
+        assert_eq!(gesture_c.h, powerbox_c.h);
     }
 }

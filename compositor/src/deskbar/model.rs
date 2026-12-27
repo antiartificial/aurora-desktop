@@ -125,9 +125,178 @@ pub struct Net {
 
 pub const NET_CONN: &str = "net.conn";
 pub const NET_SUMMARY: &str = "net.summary";
+pub const INVOKE_STARTED: &str = "invoke.started";
+pub const INVOKE_CANCELLED: &str = "invoke.cancelled";
+pub const INVOKE_COMPLETED: &str = "invoke.completed";
+pub const INVOKE_FAILED: &str = "invoke.failed";
+pub const PROVENANCE_CREATED: &str = "provenance.created";
 const MAX_HOSTS: usize = 64;
 const MAX_DOMAINS: usize = 64;
+const MAX_ACTIVE_INVOKES: usize = 32;
 const SEEN_IDS: usize = 4096;
+
+/// One currently running verb invocation announced by the controller on `invoke.started`
+/// (docs/future-directions.md §3.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveInvoke {
+    pub request_id: String,
+    pub app: String,
+    pub verb: String,
+    pub domain: String,
+    pub effect: String,
+    pub started_at: String,
+}
+
+/// Tracks active running verb invocations across `invoke.started`, `invoke.cancelled`,
+/// and completion events (`invoke.completed`, `invoke.failed`, `provenance.created`).
+#[derive(Default)]
+pub struct InvokeModel {
+    active: Vec<ActiveInvoke>,
+    finished: std::collections::VecDeque<String>,
+}
+
+impl InvokeModel {
+    pub fn active(&self) -> Vec<ActiveInvoke> {
+        self.active.clone()
+    }
+
+    fn mark_finished(&mut self, request_id: &str) {
+        if request_id.is_empty() || self.finished.iter().any(|s| s == request_id) {
+            return;
+        }
+        self.finished.push_back(request_id.to_string());
+        if self.finished.len() > SEEN_IDS {
+            self.finished.pop_front();
+        }
+    }
+
+    fn normalize_domain(raw: &str) -> &str {
+        if let Some(rest) = raw.strip_prefix("domain:") {
+            if let Some((name, _)) = rest.split_once(':') {
+                return name;
+            }
+        }
+        raw
+    }
+
+    /// Apply one bus envelope. Returns true when the list of active invokes changed.
+    pub fn apply(&mut self, env: &Value) -> bool {
+        let topic = env["topic"].as_str().unwrap_or("");
+        let p = &env["payload"];
+        match topic {
+            INVOKE_STARTED => {
+                let (Some(request_id), Some(app), Some(verb)) = (
+                    p["request_id"].as_str().filter(|s| !s.is_empty()),
+                    p["app"].as_str().filter(|s| !s.is_empty()),
+                    p["verb"].as_str().filter(|s| !s.is_empty()),
+                ) else {
+                    return false;
+                };
+                if self.finished.iter().any(|id| id == request_id) {
+                    return false;
+                }
+                if self.active.iter().any(|a| a.request_id == request_id) {
+                    return false;
+                }
+                if self.active.len() >= MAX_ACTIVE_INVOKES {
+                    return false;
+                }
+                let domain = p["domain"].as_str().map(Self::normalize_domain).unwrap_or("").to_string();
+                let effect = p["effect"].as_str().unwrap_or("").to_string();
+                let started_at = p["ts"]
+                    .as_str()
+                    .or_else(|| p["started_at"].as_str())
+                    .or_else(|| env["ts"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.active.push(ActiveInvoke {
+                    request_id: request_id.to_string(),
+                    app: app.to_string(),
+                    verb: verb.to_string(),
+                    domain,
+                    effect,
+                    started_at,
+                });
+                true
+            }
+            INVOKE_CANCELLED | INVOKE_COMPLETED | INVOKE_FAILED => {
+                let Some(request_id) = p["request_id"].as_str().filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                self.mark_finished(request_id);
+                let before = self.active.len();
+                self.active.retain(|a| a.request_id != request_id);
+                self.active.len() != before
+            }
+            PROVENANCE_CREATED => {
+                if let Some(request_id) = p["request_id"].as_str().filter(|s| !s.is_empty()) {
+                    self.mark_finished(request_id);
+                    let before = self.active.len();
+                    self.active.retain(|a| a.request_id != request_id);
+                    return self.active.len() != before;
+                }
+                let (Some(app), Some(verb)) = (
+                    p["app"].as_str().filter(|s| !s.is_empty()),
+                    p["verb"].as_str().filter(|s| !s.is_empty()),
+                ) else {
+                    return false;
+                };
+                let dom = p["domain"].as_str().map(Self::normalize_domain).unwrap_or("");
+                if let Some(idx) = self.active.iter().position(|a| {
+                    a.app == app && a.verb == verb && (a.domain.is_empty() || dom.is_empty() || a.domain == dom)
+                }) {
+                    let removed = self.active.remove(idx);
+                    self.mark_finished(&removed.request_id);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Resolve the host path backing a domain's `/domain/data` directory
+/// (`$AURORA_DOMAINS_DIR/<domain>/data` or `${XDG_DATA_HOME:-~/.local/share}/aurora/domains/<domain>/data`).
+pub fn domain_data_host_path(domain: &str) -> Option<String> {
+    domain_data_host_path_with(
+        domain,
+        std::env::var("AURORA_DOMAINS_DIR").ok().as_deref(),
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+pub fn domain_data_host_path_with(
+    domain: &str,
+    domains_dir: Option<&str>,
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<String> {
+    if domain.is_empty() || domain.contains('/') || domain.contains("..") {
+        return None;
+    }
+    let base = if let Some(d) = domains_dir.filter(|s| !s.is_empty()) {
+        d.trim_end_matches('/').to_string()
+    } else if let Some(x) = xdg_data_home.filter(|s| !s.is_empty()) {
+        format!("{}/aurora/domains", x.trim_end_matches('/'))
+    } else if let Some(h) = home.filter(|s| !s.is_empty()) {
+        format!("{}/.local/share/aurora/domains", h.trim_end_matches('/'))
+    } else {
+        return None;
+    };
+    Some(format!("{base}/{domain}/data"))
+}
+
+/// Short display name for a dotted app id ("org.aurora.lumen" -> "lumen").
+pub fn short_app_name(app: &str) -> String {
+    let clean = safe(app);
+    clean
+        .rsplit('.')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(&clean)
+        .to_string()
+}
 
 /// Folds `net.conn` and `net.summary` events (decision 0015) into per-domain host tallies.
 #[derive(Default)]
@@ -478,5 +647,85 @@ mod tests {
         order(&mut g, &gs, &ws);
         assert_eq!(g.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(g[1].wins.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["w2", "w3"]);
+    }
+
+    #[test]
+    fn invoke_model_tracks_started_and_removes_on_cancelled_or_completed() {
+        let mut m = InvokeModel::default();
+        let started = json!({
+            "id": "e1",
+            "topic": INVOKE_STARTED,
+            "ts": "1000-0",
+            "payload": {
+                "request_id": "req-1",
+                "app": "org.aurora.lumen",
+                "verb": "resize_batch@v1",
+                "domain": "domain:app-lumen:abcd",
+                "effect": "write",
+                "ts": "2026-12-27T00:00:00Z"
+            }
+        });
+        assert!(m.apply(&started));
+        assert!(!m.apply(&started), "duplicate started event is idempotent");
+        let active = m.active();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].request_id, "req-1");
+        assert_eq!(active[0].app, "org.aurora.lumen");
+        assert_eq!(active[0].verb, "resize_batch@v1");
+        assert_eq!(active[0].domain, "app-lumen");
+        assert_eq!(active[0].effect, "write");
+
+        let cancelled = json!({
+            "id": "e2",
+            "topic": INVOKE_CANCELLED,
+            "ts": "1001-0",
+            "payload": {"request_id": "req-1", "state": "cancelled"}
+        });
+        assert!(m.apply(&cancelled));
+        assert!(m.active().is_empty());
+        assert!(!m.apply(&started), "replayed started event after cancel does not resurrect invoke");
+    }
+
+    #[test]
+    fn invoke_model_clears_running_row_on_provenance_created_completion() {
+        let mut m = InvokeModel::default();
+        m.apply(&json!({
+            "topic": INVOKE_STARTED,
+            "payload": {
+                "request_id": "req-2",
+                "app": "org.aurora.magick",
+                "verb": "convert_batch@v1",
+                "domain": "app-magick",
+                "effect": "write"
+            }
+        }));
+        assert_eq!(m.active().len(), 1);
+        assert!(m.apply(&json!({
+            "topic": PROVENANCE_CREATED,
+            "payload": {
+                "app": "org.aurora.magick",
+                "verb": "convert_batch@v1",
+                "domain": "domain:app-magick:9999"
+            }
+        })));
+        assert!(m.active().is_empty());
+    }
+
+    #[test]
+    fn domain_data_host_path_prefers_env_override_then_xdg_then_home() {
+        assert_eq!(
+            domain_data_host_path_with("win-atlas-1", Some("/tmp/doms/"), Some("/xdg"), Some("/home/u")).as_deref(),
+            Some("/tmp/doms/win-atlas-1/data")
+        );
+        assert_eq!(
+            domain_data_host_path_with("win-atlas-1", None, Some("/xdg/data"), Some("/home/u")).as_deref(),
+            Some("/xdg/data/aurora/domains/win-atlas-1/data")
+        );
+        assert_eq!(
+            domain_data_host_path_with("win-atlas-1", None, None, Some("/home/u")).as_deref(),
+            Some("/home/u/.local/share/aurora/domains/win-atlas-1/data")
+        );
+        assert_eq!(domain_data_host_path_with("../escape", Some("/tmp/doms"), None, None), None);
+        assert_eq!(domain_data_host_path_with("", Some("/tmp/doms"), None, None), None);
     }
 }

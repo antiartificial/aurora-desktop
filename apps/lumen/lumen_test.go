@@ -218,3 +218,66 @@ func TestBadUsage(t *testing.T) {
 		t.Fatal("bad JSON accepted")
 	}
 }
+
+func TestResizeBatchWritesPerInputPNGs(t *testing.T) {
+	dir := t.TempDir()
+	inDir1 := filepath.Join(dir, "in1")
+	inDir2 := filepath.Join(dir, "in2")
+	outDir := filepath.Join(dir, "out")
+	for _, d := range []string{inDir1, inDir2, outDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p1 := filepath.Join(inDir1, "photo.png")
+	p2 := filepath.Join(inDir1, "banner.png")
+	p3 := filepath.Join(inDir2, "photo.png") // collides on stem with p1
+	writePNG(t, p1, gradient(400, 200))
+	writePNG(t, p2, gradient(300, 300))
+	writePNG(t, p3, gradient(200, 100))
+
+	res, code := call(t, "resize_batch@v1", Request{
+		Inputs: []string{p1, p2, p3},
+		Output: outDir,
+		Args:   args(100, 0, "", 0),
+	})
+	if code != 0 || res["ok"] != true {
+		t.Fatalf("resize_batch failed: code=%d res=%v", code, res)
+	}
+	if int(res["count"].(float64)) != 3 {
+		t.Fatalf("count=%v want 3", res["count"])
+	}
+	results := res["results"].([]any)
+	wantFiles := []struct {
+		name string
+		w, h int
+	}{
+		{"photo.resize.png", 100, 50},
+		{"banner.resize.png", 100, 100},
+		{"photo-2.resize.png", 100, 50},
+	}
+	for i, want := range wantFiles {
+		item := results[i].(map[string]any)
+		outPath := filepath.Join(outDir, want.name)
+		if item["output"] != outPath {
+			t.Fatalf("result[%d] output=%v want %s", i, item["output"], outPath)
+		}
+		img, f := decode(t, outPath)
+		if f != "png" || img.Bounds().Dx() != want.w || img.Bounds().Dy() != want.h {
+			t.Fatalf("%s: got %s %v want png %dx%d", want.name, f, img.Bounds(), want.w, want.h)
+		}
+	}
+}
+
+func TestResizeBatchRejectsMissingInputsOrNonDirOutput(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "a.png")
+	writePNG(t, in, gradient(40, 40))
+
+	if res, code := call(t, "resize_batch@v1", Request{Output: dir, Args: args(20, 0, "", 0)}); code == 0 || res["ok"] != false {
+		t.Fatalf("empty inputs accepted: %v", res)
+	}
+	if res, code := call(t, "resize_batch@v1", Request{Inputs: []string{in}, Output: filepath.Join(dir, "missing"), Args: args(20, 0, "", 0)}); code == 0 || res["ok"] != false {
+		t.Fatalf("missing output dir accepted: %v", res)
+	}
+}

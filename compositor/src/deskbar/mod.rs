@@ -41,7 +41,7 @@ use crate::{
     windeco::win_key,
 };
 use draw::{Kind, Placed, View};
-use model::{Dom, Figures, Group, Net, SysFigures, Win};
+use model::{ActiveInvoke, Dom, Figures, Group, Net, SysFigures, Win};
 
 /// How often the cgroup and /proc figures are read. A rate over less than this is mostly noise.
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
@@ -50,6 +50,8 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 pub struct Deskbar {
     /// What the bus thread last said about the network.
     pub net: Net,
+    /// Active running verb invocations announced on `invoke.started`.
+    pub invokes: Vec<ActiveInvoke>,
     /// A `--bus-socket` was given: silence from the bus then means "nothing", not "no bus".
     pub watching: bool,
     pub(crate) sampler: sample::Sampler,
@@ -75,6 +77,8 @@ pub struct Deskbar {
     key: String,
     net_action_tx: Option<Sender<NetActionResult>>,
     net_action_rx: Option<Receiver<NetActionResult>>,
+    cancel_action_tx: Option<Sender<CancelActionResult>>,
+    cancel_action_rx: Option<Receiver<CancelActionResult>>,
 }
 
 struct NetActionResult {
@@ -82,6 +86,12 @@ struct NetActionResult {
     host: String,
     blocked: bool,
     ok: bool,
+}
+
+struct CancelActionResult {
+    request_id: String,
+    ok: bool,
+    note: String,
 }
 
 /// A window as the Deskbar sees it, before grouping.
@@ -190,6 +200,69 @@ impl Aurora {
         notes
     }
 
+    /// Ask the controller (`registry.cancel@v1`) to cancel a running verb off the main loop.
+    pub fn cancel_invoke(&mut self, request_id: String) {
+        let Some(sock) = self.shell.registry.sock.clone() else {
+            self.shell.set_status("Cannot cancel invoke: no bus socket configured".into());
+            return;
+        };
+        if self.deskbar.cancel_action_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.deskbar.cancel_action_tx = Some(tx);
+            self.deskbar.cancel_action_rx = Some(rx);
+        }
+        let tx = self.deskbar.cancel_action_tx.as_ref().unwrap().clone();
+        let req_id = request_id.clone();
+        let worker = std::thread::Builder::new()
+            .name("deskbar-cancel-invoke".into())
+            .spawn(move || {
+                let payload = serde_json::json!({"request_id": req_id});
+                let res = match crate::trusted::verify::call_to(&sock, "registry", "registry.cancel@v1", Some(payload)) {
+                    Ok(reply) => {
+                        let ok = reply["ok"].as_bool().unwrap_or(false);
+                        let note = reply["note"]
+                            .as_str()
+                            .or_else(|| reply["error"].as_str())
+                            .unwrap_or(if ok { "Verb cancelled" } else { "Cancel failed" })
+                            .to_string();
+                        tracing::info!("deskbar: registry.cancel@v1 {req_id} -> ok={ok} note={note:?}");
+                        CancelActionResult { request_id: req_id, ok, note }
+                    }
+                    Err(e) => {
+                        tracing::warn!("deskbar: registry.cancel@v1 {req_id} failed: {e}");
+                        CancelActionResult {
+                            request_id: req_id,
+                            ok: false,
+                            note: format!("Cancel failed: {e}"),
+                        }
+                    }
+                };
+                let _ = tx.send(res);
+            });
+        if let Err(e) = worker {
+            tracing::error!("deskbar cancel worker could not start: {e}");
+            self.shell.set_status("Cancel failed: could not start worker".into());
+        }
+    }
+
+    fn take_cancel_action_notices(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let Some(rx) = self.deskbar.cancel_action_rx.as_ref() else {
+            return notes;
+        };
+        loop {
+            let result = match rx.try_recv() {
+                Ok(r) => r,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            };
+            if result.ok {
+                self.deskbar.invokes.retain(|inv| inv.request_id != result.request_id);
+            }
+            notes.push(result.note);
+        }
+        notes
+    }
+
     fn deskbar_seen(&mut self) -> (Vec<Seen>, bool) {
         self.shell.hidden.retain(|(w, _)| w.alive());
         let hidden: Vec<Window> = self.shell.hidden.iter().map(|(w, _)| w.clone()).collect();
@@ -246,6 +319,9 @@ impl Aurora {
         for note in self.take_network_action_notices() {
             self.shell.set_status(note);
         }
+        for note in self.take_cancel_action_notices() {
+            self.shell.set_status(note);
+        }
         let cfg = self.fx.theme.deskbar.clone();
         let on = cfg.enabled && !self.shell.legacy_scene;
         let (seen, fullscreen) = if on { self.deskbar_seen() } else { (vec![], false) };
@@ -287,7 +363,16 @@ impl Aurora {
         // Below the clock and the margin: what is left of the output's height, logical.
         let max_h = ((usable.h as f64 / scale) as f32 - cfg.margin - 130.0).max(120.0);
         let style = draw::Style { cfg: &cfg, scale, font: st.font_size(), glass_on: st.glass_enabled(), radius: st.glass_radius(), max_h };
-        let view = View { groups: &groups, expand: &expand, figures: &self.deskbar.figures, net: &self.deskbar.net, net_watching: self.deskbar.watching, sys: self.deskbar.sys.clone(), hover: self.deskbar.hover.clone() };
+        let view = View {
+            groups: &groups,
+            expand: &expand,
+            figures: &self.deskbar.figures,
+            net: &self.deskbar.net,
+            invokes: &self.deskbar.invokes,
+            net_watching: self.deskbar.watching,
+            sys: self.deskbar.sys.clone(),
+            hover: self.deskbar.hover.clone(),
+        };
         let key = draw::key(&view, &style);
         let rebuilt = (key != self.deskbar.key).then(|| draw::build(&view, &style, &mut self.shell.text));
         self.deskbar.shown = true;
@@ -428,6 +513,14 @@ impl Aurora {
                 let at = ((dp.0 / s) as f32, (dp.1 / s) as f32);
                 let p = self.output_physical();
                 self.shell.open_applications_menu(at, (p.w, p.h));
+            }
+            Some(Kind::CancelInvoke { request_id }) => {
+                tracing::info!("deskbar: cancel invoke {request_id}");
+                self.cancel_invoke(request_id);
+            }
+            Some(Kind::DomainData { domain, host_path }) => {
+                tracing::info!("deskbar: inspect domain data {domain} -> {host_path}");
+                self.shell.set_status(format!("Domain {domain} data: {host_path}"));
             }
             Some(Kind::App(key)) => {
                 let open = !self.deskbar.expanded.remove(&key);

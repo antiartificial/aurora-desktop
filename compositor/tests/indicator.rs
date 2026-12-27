@@ -119,6 +119,16 @@ impl FakeBus {
         self.mint(id, resource, CTL);
         self.attribute(id, resource, CTL, identity);
     }
+
+    fn grant_with_source(&self, id: &str, resource: &str, identity: &str, source: &str) {
+        self.mint(id, resource, CTL);
+        self.emit_at(
+            now_ns(),
+            "provenance.grant.held",
+            CTL,
+            serde_json::json!({"cap": id, "resource": resource, "domain": identity, "app": "org.aurora.demo", "verb": "display@v1", "source": source}),
+        );
+    }
 }
 
 /// A compositor with the fake bus and the scale. `theme_toml` becomes `[indicator]` and friends in a private theme.
@@ -593,4 +603,29 @@ fn which_classes_count_is_the_themes_decision_and_the_default_is_the_display_alo
     // and the whole thing can be switched off
     t.edit("classes = [\"device:gpu\"]", "classes = [\"device:gpu\"]\nenabled = false");
     wait_for("the indicator to go", || { std::thread::sleep(Duration::from_millis(100)); frame(&c, "off.png").count(i.dot_rgb) == 0 });
+}
+
+#[test]
+fn gesture_source_is_distinguished_from_powerbox_and_ambient_in_pill_and_panel() {
+    let d = tempfile::tempdir().unwrap();
+    let bus = FakeBus::start(d.path());
+    let c = comp("1", &bus, None);
+
+    bus.grant_with_source("cap:gest0001", "device:wayland", IDA, "gesture");
+    bus.grant_with_source("cap:pbox0001", "device:wayland", IDB, "powerbox");
+    let i = shown(&c);
+    assert!(i.text.contains("[gesture]"), "pill should flag leading gesture grant: {:?}", i.text);
+
+    let (cx, cy) = centre(i.pill, i.scale);
+    c.inject(&format!("pointer {cx:.2} {cy:.2}"));
+    wait_for("panel with gesture and powerbox rows", || {
+        layout(&c).is_some_and(|l| l.panel.is_some() && l.rows.contains("source:gesture") && l.rows.contains("source:powerbox"))
+    });
+    std::thread::sleep(Duration::from_millis(450));
+    let l = layout(&c).unwrap();
+    let panel = l.panel.unwrap();
+    let img = frame(&c, "gesture-panel.png");
+    let gesture_rgb = [255u8, 198, 92];
+    assert!(in_rect(&img, panel, gesture_rgb) > 10, "panel did not render gesture highlight pixels");
+    assert!(contrast(gesture_rgb, l.panel_rgb) >= 4.5, "gesture highlight must meet 4.5:1 contrast floor");
 }

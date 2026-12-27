@@ -21,7 +21,7 @@ func TestCLI(t *testing.T) {
 		t.Errorf("validate: %d %q", c, out)
 	}
 	c, out, _ := do("verbs", lumen, "--accepts", "image/png")
-	if c != 0 || out != "resize@v1\twrite\nexport@v1\twrite\nhistogram@v1\tread\n" {
+	if c != 0 || out != "resize@v1\twrite\nresize_batch@v1\twrite\nexport@v1\twrite\nhistogram@v1\tread\n" {
 		t.Errorf("verbs: %d %q", c, out)
 	}
 	if c, _, _ := do("verbs", lumen); c != 2 {

@@ -63,6 +63,42 @@ case $verb in
     else magick "$in[0]" "$fmt:$out" || die "magick failed"; fi
     describe "$out" | jq -c --arg o "$out" '.output=$o'
     ;;
+  convert_batch@v1)
+    [ -n "$out" ] && [ -d "$out" ] || die "convert_batch@v1 needs an existing output directory"
+    fmt_raw=$(arg format)
+    fmt=$(coder "$fmt_raw") || die "format must be one of png jpeg gif webp bmp"
+    case $(printf '%s' "$fmt_raw" | tr 'A-Z' 'a-z') in
+      jpg|jpeg) ext=jpg;;
+      *) ext=$(printf '%s' "$fmt_raw" | tr 'A-Z' 'a-z');;
+    esac
+    q=$(arg quality); qarg=
+    [ -n "$q" ] && { isint "$q" 100 || die "quality must be 1..100"; qarg=$q; }
+    items_file=$(mktemp /tmp/aurora-magick-batch.XXXXXX) || die "cannot create batch temp file"
+    trap 'rm -f "$items_file"' EXIT HUP INT TERM
+    idx=0
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      case $p in *\[*) die "path contains '['";; esac
+      [ -r "$p" ] || die "cannot read input '$p'"
+      base=$(basename "$p")
+      stem=${base%.*}
+      [ -n "$stem" ] || stem="image"
+      dest="$out/$stem.$ext"
+      if [ -e "$dest" ]; then
+        idx=$((idx + 1))
+        dest="$out/$stem-$idx.$ext"
+      else
+        idx=$((idx + 1))
+      fi
+      if [ -n "$qarg" ]; then magick "$p[0]" -quality "$qarg" "$fmt:$dest" || die "magick failed on '$p'"
+      else magick "$p[0]" "$fmt:$dest" || die "magick failed on '$p'"; fi
+      describe "$dest" | jq -c --arg i "$p" --arg o "$dest" '. + {input:$i,output:$o}' >> "$items_file"
+    done <<EOF
+$(printf '%s' "$req" | jq -r 'if (.inputs | type) == "array" and (.inputs | length) > 0 then .inputs[] else (.input // empty) end')
+EOF
+    [ "$idx" -gt 0 ] || die "convert_batch@v1 needs at least one input"
+    jq -sc --arg dir "$out" --arg fmt "$fmt" '{ok:true,output_dir:$dir,format:$fmt,count:length,results:.}' "$items_file"
+    ;;
   grayscale@v1)
     [ -n "$out" ] || die "grayscale@v1 needs an output"
     fmt=$(coder "${out##*.}") || die "cannot tell the output format from '$out' (png, jpg, gif, webp, bmp)"

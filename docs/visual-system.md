@@ -461,6 +461,31 @@ pyramid is an 8-bit precision problem whether or not the display is HDR.
 Claiming HDR before items 3-6 would be the kind of claim this project's
 decision records exist to prevent.
 
+### 2.7 Client-buffer compositing and alpha contract
+
+This section defines the pixel, opacity, damage, and scale contract between a Wayland client and the Aurora compositor (`docs/future-directions.md` section 3.6). Every client that submits translucent buffers or requests background blur (starting with Atlas's glass sidebar) relies on these four rules.
+
+**Premultiplied alpha convention.** Every `wl_shm` `ARGB8888` buffer arriving at the compositor carries premultiplied sRGB colour channels in the Porter-Duff algebra `[PORTER-DUFF-1984]`, where each channel satisfies `0 <= R, G, B <= A <= 255`. Clients submitting `XRGB8888` buffers have implicit alpha `1.0` and the compositor ignores the unused alpha byte. Smithay imports client shm textures as 8-bit encoded `Abgr8888` and composites them into the sRGB-encoded scene texture with fixed-function premultiplied source-over:
+
+```
+glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+out_rgb = src_rgb + dst_rgb * (1 - src_a)
+```
+
+Submitting straight (un-premultiplied) alpha in an `ARGB8888` buffer violates `R, G, B <= A` and produces two distinct defects. First, fixed-function source-over adds full-intensity `src_rgb` instead of `src_rgb * src_a`, creating bright fringes along antialiased edges and lifting semi-transparent panels past `1.0`. Second, when the glass chain downsamples the scene and decodes sRGB to linear light (`down.frag`, section 2.2), an out-of-range or un-premultiplied edge leaks energy across the blur support footprint. Clients must premultiply RGB by alpha in sRGB space before committing `ARGB8888` buffers, and clients never receive backdrop pixels from the compositor.
+
+**Opaque-region declaration and wallpaper occlusion.** Protocol fullscreen state and window geometry do not prove that a window occludes what sits beneath it (`compositor/src/render.rs::fullscreen_covers_output`). A client declares opaque coverage explicitly through `wl_surface.set_opaque_region` (or implicitly by committing an opaque format such as `XRGB8888`). The compositor collects the declared opaque regions across the mapped surface tree, including subsurfaces, capped at 128 rectangles per window, and checks physical output coverage via `fx::has_uncovered_area`. The animated desktop wallpaper pauses only when declared opaque regions cover every physical pixel of the output. Translucent fullscreen windows and glass panels (such as an Atlas sidebar) must omit their translucent areas from `opaque_region` so the compositor keeps the wallpaper and glass backdrop live behind them, while opaque regions should still be declared so obscured panels and wallpaper passes can be skipped.
+
+**Damage and blur support footprint (`rect ⊕ support`).** Clients report changed buffer pixels through `wl_surface.damage_buffer` in buffer coordinates. The compositor uploads only damaged rectangles (`glTexSubImage2D` in Smithay's shm import) and maps them into physical output damage. For any glass surface covering physical rectangle `rect`, its blurred backdrop is a pure function of scene pixels inside the Minkowski expansion `rect ⊕ support(radius_dev, passes, kind)` (`docs/performance-architecture.md` section 3.2), the surface's size and position modulo the blur chain's downsampling factor, and the active theme, scale, and linear-light mode. Using section 3.2's calibrated reach for `fx/blur.rs`:
+
+```
+one-sided support ~= 1.95 * blur_radius * 2^blur_passes * 2^start   (device px)
+```
+
+Output damage that does not intersect `rect ⊕ support` leaves a cached glass backdrop valid with zero blur passes. When a client declares a blur region under `ext-background-effect-v1` (section 3.9), the initial region is empty, `NULL` removes the effect, changes latch on `wl_surface.commit`, and the compositor retains ownership of the blur algorithm, material parameters, and rounded corner clip.
+
+**Fractional scale rounding rules.** `compositor/src/scale.rs` owns the logical-to-physical boundary. Output scales are quantised onto the `wp_fractional_scale_v1` 1/120th wire grid (`scale::quantise`, clamped to `[0.5, 8.0]`) so client and compositor agree on exact buffer dimensions. Integer-only clients receive `ceil(scale)` via `wl_output.scale` and `wl_surface.preferred_buffer_scale` and are downscaled by the compositor. Fractional-scale clients render at `round(logical * scale)` physical pixels and declare logical surface extent via `wp_viewport`. Logical-to-physical surface geometry rounds with `to_physical_precise_round` (`scale::rect_to_physical`), while physical chrome strips (such as the dock) convert to logical usable space inward with `scale::rect_to_logical_inward` (origin `ceil`, far edge `floor`) so client windows never cover a device pixel owned by chrome. All chrome and client layouts stay in logical units and round once to device pixels.
+
 ---
 
 ## 3. Glass
@@ -2313,6 +2338,10 @@ inference it says so in the text.
 
 **Colour, precision, dither**
 
+- [PORTER-DUFF-1984] Thomas Porter, Tom Duff, "Compositing digital images",
+  *Computer Graphics* 18(3) (SIGGRAPH 1984), pp. 253-259, DOI
+  10.1145/800031.808606. https://keithp.com/~keithp/porterduff/p253-porter.pdf
+  — premultiplied alpha representation and source-over compositing algebra.
 - [WCAG22] *Web Content Accessibility Guidelines (WCAG) 2.2*, W3C
   Recommendation, 12 December 2024. Relative luminance and contrast ratio
   definitions. https://www.w3.org/TR/WCAG22/#dfn-relative-luminance

@@ -10,7 +10,10 @@
 
 use std::{cmp::Reverse, collections::HashMap};
 
-use super::model::{self, Dom, Figures, Group, Net, SysFigures, Tone, Verdict, safe};
+use super::model::{
+    self, ActiveInvoke, Dom, Figures, Group, Net, SysFigures, Tone, Verdict, domain_data_host_path,
+    safe, short_app_name,
+};
 use crate::{
     fx::theme::{self, oklab_to_u8},
     shell::layout::Rect,
@@ -29,6 +32,7 @@ fn meta_room(box_w: f32, pad: f32, label_w: f32) -> f32 {
 
 const PAD: f32 = 6.0;
 const HEADER_H: f32 = 32.0;
+const INVOKE_H: f32 = 38.0;
 const APP_H: f32 = 46.0;
 const APP_NET_H: f32 = 15.0;
 const WIN_H: f32 = 26.0;
@@ -38,14 +42,24 @@ const INDENT: f32 = 46.0;
 const TILE: f32 = 26.0;
 /// Hosts listed under an open application before "+N more". The row of refusals sorts first.
 const MAX_NET_ROWS: usize = 4;
+/// Active running verbs shown before "+N more running".
+const MAX_INVOKE_ROWS: usize = 6;
 
 /// What a row is, for hit-testing and for hover. The header opens Applications; `Win` and `App`
-/// operate on running windows.
+/// operate on running windows; `CancelInvoke` triggers `registry.cancel@v1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Header,
+    Invoke(String),
+    CancelInvoke {
+        request_id: String,
+    },
     App(String),
     Win(String),
+    DomainData {
+        domain: String,
+        host_path: String,
+    },
     NetHost {
         domain: String,
         host: String,
@@ -58,14 +72,22 @@ impl Kind {
     pub fn clickable(&self) -> bool {
         matches!(
             self,
-            Kind::Header | Kind::App(_) | Kind::Win(_) | Kind::NetHost { .. }
+            Kind::Header
+                | Kind::CancelInvoke { .. }
+                | Kind::App(_)
+                | Kind::Win(_)
+                | Kind::DomainData { .. }
+                | Kind::NetHost { .. }
         )
     }
     fn tag(&self) -> &'static str {
         match self {
             Kind::Header => "header",
+            Kind::Invoke(_) => "invoke",
+            Kind::CancelInvoke { .. } => "invoke-cancel",
             Kind::App(_) => "app",
             Kind::Win(_) => "win",
+            Kind::DomainData { .. } => "domain-data",
             Kind::NetHost { .. } => "net-host",
             Kind::Info => "info",
         }
@@ -97,6 +119,8 @@ pub struct View<'a> {
     /// By domain name.
     pub figures: &'a HashMap<String, Figures>,
     pub net: &'a Net,
+    /// Currently running verb invocations (`invoke.started` minus cancelled/completed).
+    pub invokes: &'a [ActiveInvoke],
     /// A `--bus-socket` was given, so silence from the bus means something.
     pub net_watching: bool,
     pub sys: SysFigures,
@@ -116,9 +140,11 @@ pub struct Style<'a> {
 
 enum Body {
     Header,
+    Invoke(usize),
     App(usize),
     Win { title: String, focused: bool, hidden: bool },
     Dom(String),
+    DomainData { host_path: String },
     Net { host: String, verdict: Verdict, count: u64 },
     Note { text: String, tone: Tone },
     More(String),
@@ -138,6 +164,25 @@ fn q(e: f32) -> f32 {
 
 fn rows(v: &View, st: &Style) -> Vec<Row> {
     let mut out = vec![Row { kind: Kind::Header, h: HEADER_H, e: 1.0, body: Body::Header }];
+    for (i, inv) in v.invokes.iter().take(MAX_INVOKE_ROWS).enumerate() {
+        out.push(Row {
+            kind: Kind::Invoke(inv.request_id.clone()),
+            h: INVOKE_H,
+            e: 1.0,
+            body: Body::Invoke(i),
+        });
+    }
+    if v.invokes.len() > MAX_INVOKE_ROWS {
+        out.push(Row {
+            kind: Kind::Info,
+            h: SUB_H,
+            e: 1.0,
+            body: Body::Note {
+                text: format!("+{} more running", v.invokes.len() - MAX_INVOKE_ROWS),
+                tone: Tone::Dim,
+            },
+        });
+    }
     for (i, g) in v.groups.iter().enumerate() {
         let dom = g.dom.name();
         let lines = model::meta(g, dom.and_then(|n| v.figures.get(n)), dom.and_then(|n| v.net.domains.get(n)));
@@ -152,6 +197,16 @@ fn rows(v: &View, st: &Style) -> Vec<Row> {
         }
         let Some(name) = dom else { continue };
         out.push(Row { kind: Kind::Info, h: SUB_H, e, body: Body::Dom(safe(name)) });
+        let host_path = domain_data_host_path(name).unwrap_or_else(|| "/domain/data".to_string());
+        out.push(Row {
+            kind: Kind::DomainData {
+                domain: name.to_string(),
+                host_path: host_path.clone(),
+            },
+            h: SUB_H,
+            e,
+            body: Body::DomainData { host_path },
+        });
         let net = v.net.domains.get(name).filter(|n| !n.hosts.is_empty());
         match net {
             Some(n) => {
@@ -215,8 +270,8 @@ pub fn key(v: &View, st: &Style) -> String {
     let mut figs: Vec<_> = v.figures.iter().collect();
     figs.sort_by(|a, b| a.0.cmp(b.0));
     format!(
-        "{:?}|{e:?}|{figs:?}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
-        v.groups, v.net, v.net_watching, v.sys, v.hover, st.cfg, st.scale, st.font, st.glass_on, st.max_h, st.radius
+        "{:?}|{e:?}|{figs:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
+        v.groups, v.net, v.invokes, v.net_watching, v.sys, v.hover, st.cfg, st.scale, st.font, st.glass_on, st.max_h, st.radius
     )
 }
 
@@ -315,6 +370,59 @@ pub fn build(v: &View, st: &Style, t: &mut TextSystem) -> Raster {
                 // a hairline under the header, so the first app does not read as part of it
                 c.over_rect(d(pad_x), bot - 1.max(d(0.5)), cw - 2 * d(pad_x), 1.max(d(0.5)), [dim[0], dim[1], dim[2], 50]);
             }
+            Body::Invoke(i) => {
+                let inv = &v.invokes[*i];
+                let cancel_kind = Kind::CancelInvoke { request_id: inv.request_id.clone() };
+                let cancel_hovered = v.hover.as_ref() == Some(&cancel_kind);
+                let btn_label = "Cancel";
+                let btn_w = (t.string_width(btn_label, &tiny, st.scale) + 16.0).ceil();
+                let btn_h = 22.0f32;
+                let btn_x = (w - pad_x - btn_w).max(pad_x + 40.0);
+                let btn_y = y + (h - btn_h) / 2.0;
+                let btn_rect = Rect {
+                    x: d(btn_x),
+                    y: d(btn_y),
+                    w: d(btn_w),
+                    h: d(btn_h),
+                };
+                let btn_bg = if cancel_hovered {
+                    [warn[0], warn[1], warn[2], 70]
+                } else {
+                    [warn[0], warn[1], warn[2], 32]
+                };
+                c.round_rect(btn_rect.x, btn_rect.y, btn_rect.w, btn_rect.h, d(6.0) as f32, btn_bg);
+                let bw = t.string_width(btn_label, &tiny, st.scale);
+                t.draw(&mut c, btn_x + (btn_w - bw) / 2.0, mid(btn_y, btn_h, &mt), btn_label, &tiny, warn, st.scale);
+
+                let dot_d = d(7.0);
+                c.round_rect(d(pad_x), top + d(10.0), dot_d, dot_d, dot_d as f32 / 2.0, accent);
+                let tx = pad_x + 13.0;
+                let maxw = (btn_x - tx - 8.0).max(24.0);
+                let title = format!("{} \u{b7} {}", short_app_name(&inv.app), safe(&inv.verb));
+                label = fit(t, &title, &bold, st.scale, maxw, Elide::Head);
+                t.draw(&mut c, tx, y + 4.0, &label, &bold, text, st.scale);
+                let sub = match (inv.effect.is_empty(), inv.domain.is_empty()) {
+                    (false, false) => format!("running \u{b7} {} \u{b7} {}", safe(&inv.effect), safe(&inv.domain)),
+                    (false, true) => format!("running \u{b7} {}", safe(&inv.effect)),
+                    (true, false) => format!("running \u{b7} {}", safe(&inv.domain)),
+                    (true, true) => "running".to_string(),
+                };
+                let sub_tone = if matches!(inv.effect.as_str(), "destructive" | "external") { warn } else { dim };
+                let sub_shown = fit(t, &sub, &tiny, st.scale, maxw, Elide::Head);
+                t.draw(&mut c, tx, y + 4.0 + mb.ascent + mb.descent + 2.0, &sub_shown, &tiny, sub_tone, st.scale);
+                meta_text = sub_shown;
+
+                let left_rect = Rect { x: 0, y: top, w: btn_rect.x.max(0), h: rect.h };
+                placed.push(Placed { kind: r.kind.clone(), rect: left_rect, text: label, meta: meta_text });
+                placed.push(Placed {
+                    kind: cancel_kind,
+                    rect: btn_rect,
+                    text: btn_label.to_string(),
+                    meta: safe(&inv.request_id),
+                });
+                y += h;
+                continue;
+            }
             Body::App(i) => {
                 let g = &v.groups[*i];
                 let dom = g.dom.name();
@@ -385,6 +493,19 @@ pub fn build(v: &View, st: &Style, t: &mut TextSystem) -> Raster {
                 label = fit(t, &format!("in domain {name}"), &tiny, st.scale, w - INDENT - 12.0, Elide::Head);
                 t.draw(&mut c, INDENT, mid(y, h, &mt), &label, &tiny, scaled(dim, a), st.scale);
             }
+            Body::DomainData { host_path } => {
+                label = "data /domain/data".to_string();
+                let lw = t.string_width(&label, &tiny, st.scale);
+                t.draw(&mut c, INDENT, mid(y, h, &mt), &label, &tiny, scaled(if hovered { text } else { dim }, a), st.scale);
+                let avail = (w - INDENT - lw - 20.0).max(0.0);
+                if avail > 20.0 {
+                    let clean_host = safe(host_path);
+                    let shown = fit(t, &clean_host, &tiny, st.scale, avail, Elide::Middle);
+                    let sw = t.string_width(&shown, &tiny, st.scale);
+                    t.draw(&mut c, w - 12.0 - sw, mid(y, h, &mt), &shown, &tiny, scaled(dim, a), st.scale);
+                }
+                meta_text = safe(host_path);
+            }
             Body::Net { host, verdict, count } => {
                 let right = if *count > 0 { format!("{} {}", verdict.word(), count) } else { verdict.word().to_string() };
                 let colour = if *verdict == Verdict::Refused { warn } else { dim };
@@ -447,7 +568,7 @@ mod tests {
         let g = vec![grp("a", "Notes", Dom::None, &[("1", "one", false), ("2", "two", true)]), grp("b", "Term", Dom::None, &[("3", "three", false)])];
         let (figs, net) = (HashMap::new(), Net::default());
         let mut mk = |expand: &[f32]| {
-            let v = View { groups: &g, expand, figures: &figs, net: &net, net_watching: false, sys: SysFigures::default(), hover: None };
+            let v = View { groups: &g, expand, figures: &figs, net: &net, invokes: &[], net_watching: false, sys: SysFigures::default(), hover: None };
             build(&v, &st(&cfg, 900.0), &mut t)
         };
         let closed = mk(&[0.0, 0.0]);
@@ -472,7 +593,7 @@ mod tests {
         // a figure keyed under a name that is NOT a domain a row is in must go nowhere
         figs.insert("Plain".to_string(), Figures { cpu: Some(99.0), mem: Some(1 << 30), procs: Some(9) });
         let net = Net::default();
-        let v = View { groups: &g, expand: &[0.0, 0.0], figures: &figs, net: &net, net_watching: false, sys: SysFigures::default(), hover: None };
+        let v = View { groups: &g, expand: &[0.0, 0.0], figures: &figs, net: &net, invokes: &[], net_watching: false, sys: SysFigures::default(), hover: None };
         let r = build(&v, &st(&cfg, 900.0), &mut t);
         let apps: Vec<&Placed> = r.rows.iter().filter(|r| r.kind.tag() == "app").collect();
         assert_eq!(apps[0].meta, "not in a domain");
@@ -492,7 +613,7 @@ mod tests {
         let g = vec![grp("a", "A", Dom::None, &[("1", "w", false)])];
         let (figs, net) = (HashMap::new(), Net::default());
         let mut head = |cfg: &theme::Deskbar, sys: SysFigures| {
-            let v = View { groups: &g, expand: &[0.0], figures: &figs, net: &net, net_watching: false, sys, hover: None };
+            let v = View { groups: &g, expand: &[0.0], figures: &figs, net: &net, invokes: &[], net_watching: false, sys, hover: None };
             build(&v, &st(cfg, 900.0), &mut t).rows[0].meta.clone()
         };
         assert_eq!(head(&cfg, SysFigures::default()), "", "nothing read yet: no 0%");
@@ -559,7 +680,7 @@ mod tests {
         let g: Vec<Group> = (0..30).map(|i| grp(&format!("k{i}"), &format!("App {i}"), Dom::None, &[("w", "t", false)])).collect();
         let ex = vec![0.0; 30];
         let (figs, net) = (HashMap::new(), Net::default());
-        let v = View { groups: &g, expand: &ex, figures: &figs, net: &net, net_watching: false, sys: SysFigures::default(), hover: None };
+        let v = View { groups: &g, expand: &ex, figures: &figs, net: &net, invokes: &[], net_watching: false, sys: SysFigures::default(), hover: None };
         let r = build(&v, &st(&cfg, 400.0), &mut t);
         assert!(r.canvas.h <= 400, "{} px tall", r.canvas.h);
         let last = r.rows.last().unwrap();
@@ -577,7 +698,7 @@ mod tests {
         let figs = HashMap::new();
         let note = |watching: bool, up: bool| {
             let net = Net { up, ..Default::default() };
-            let v = View { groups: &g, expand: &[1.0], figures: &figs, net: &net, net_watching: watching, sys: SysFigures::default(), hover: None };
+            let v = View { groups: &g, expand: &[1.0], figures: &figs, net: &net, invokes: &[], net_watching: watching, sys: SysFigures::default(), hover: None };
             build(&v, &st(&cfg, 900.0), &mut TextSystem::new("", "")).rows.last().unwrap().text.clone()
         };
         let _ = &mut t;
@@ -616,7 +737,7 @@ mod tests {
             },
         );
         let figs = HashMap::new();
-        let v = View { groups: &g, expand: &[1.0], figures: &figs, net: &net, net_watching: true, sys: SysFigures::default(), hover: None };
+        let v = View { groups: &g, expand: &[1.0], figures: &figs, net: &net, invokes: &[], net_watching: true, sys: SysFigures::default(), hover: None };
         let r = build(&v, &st(&cfg, 900.0), &mut t);
         let nets: Vec<(&str, &str)> = r
             .rows
@@ -630,6 +751,62 @@ mod tests {
         );
         let app = r.rows.iter().find(|r| r.kind.tag() == "app").unwrap();
         assert_eq!(app.meta, "in a domain / net 2 hosts \u{b7} 1 refused");
+        let data_row = r.rows.iter().find(|r| r.kind.tag() == "domain-data").expect("expanded domain shows /domain/data row");
+        assert_eq!(data_row.text, "data /domain/data");
+        assert!(data_row.meta.contains("d1/data") || data_row.meta == "/domain/data", "meta={}", data_row.meta);
+    }
+
+    #[test]
+    fn running_invokes_render_row_and_clickable_cancel_button_and_disappear_when_empty() {
+        let cfg = theme::Deskbar::default();
+        let mut t = TextSystem::new("", "");
+        let g = vec![grp("a", "Notes", Dom::None, &[("1", "one", false)])];
+        let (figs, net) = (HashMap::new(), Net::default());
+        let invokes = vec![ActiveInvoke {
+            request_id: "req-42".into(),
+            app: "org.aurora.lumen".into(),
+            verb: "resize_batch@v1".into(),
+            domain: "app-lumen".into(),
+            effect: "write".into(),
+            started_at: "1000-0".into(),
+        }];
+        let v_run = View {
+            groups: &g,
+            expand: &[0.0],
+            figures: &figs,
+            net: &net,
+            invokes: &invokes,
+            net_watching: true,
+            sys: SysFigures::default(),
+            hover: None,
+        };
+        let running = build(&v_run, &st(&cfg, 900.0), &mut t);
+        let inv_row = running.rows.iter().find(|r| r.kind == Kind::Invoke("req-42".into())).expect("running invoke row");
+        assert!(inv_row.text.contains("lumen") && inv_row.text.contains("resize_batch@v1"), "text={}", inv_row.text);
+        assert!(inv_row.meta.contains("write") && inv_row.meta.contains("app-lumen"), "meta={}", inv_row.meta);
+        let cancel_row = running
+            .rows
+            .iter()
+            .find(|r| r.kind == Kind::CancelInvoke { request_id: "req-42".into() })
+            .expect("cancel button row");
+        assert_eq!(cancel_row.text, "Cancel");
+        assert_eq!(cancel_row.meta, "req-42");
+        assert!(cancel_row.kind.clickable());
+        assert!(cancel_row.rect.x >= inv_row.rect.x + inv_row.rect.w, "cancel button sits to the right of the invoke label");
+
+        let v_done = View {
+            groups: &g,
+            expand: &[0.0],
+            figures: &figs,
+            net: &net,
+            invokes: &[],
+            net_watching: true,
+            sys: SysFigures::default(),
+            hover: None,
+        };
+        let done = build(&v_done, &st(&cfg, 900.0), &mut t);
+        assert!(done.rows.iter().all(|r| r.kind.tag() != "invoke" && r.kind.tag() != "invoke-cancel"));
+        assert_ne!(running.key, done.key);
     }
 }
 
@@ -702,7 +879,7 @@ mod header_fit_tests {
             battery: Some(crate::deskbar::sysinfo::Battery { percent: 97, charging: false }),
             audio: None,
         };
-        let v = View { groups: &g, expand: &[0.0], figures: &figs, net: &net, net_watching: false, sys, hover: None };
+        let v = View { groups: &g, expand: &[0.0], figures: &figs, net: &net, invokes: &[], net_watching: false, sys, hover: None };
         let meta = build(&v, &st(&cfg, 900.0), &mut t).rows[0].meta.clone();
 
         // Measure the label the header actually draws. The old app-count label made this

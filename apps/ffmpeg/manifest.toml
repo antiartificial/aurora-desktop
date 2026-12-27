@@ -92,3 +92,11 @@ summary = "Report a media file's container, duration, stream counts, video size 
 effect = "read"
 accepts = ["audio/wave", "audio/wav", "audio/mpeg", "audio/ogg", "application/ogg", "audio/flac", "video/mp4", "video/webm"]
 output = { container = "string", duration = "float", video_streams = "int", audio_streams = "int", width = "int", height = "int", sample_rate = "int", channels = "int" }
+
+[[verb]]
+name = "probe_batch@v1"
+summary = "Report container, duration and stream metadata for multiple media files"
+effect = "read"
+cardinality = "many"
+accepts = ["audio/wave", "audio/wav", "audio/mpeg", "audio/ogg", "application/ogg", "audio/flac", "video/mp4", "video/webm"]
+output = { count = "int" }

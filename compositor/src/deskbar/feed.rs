@@ -21,7 +21,10 @@ use std::{
 use serde_json::{Value, json};
 use smithay::reexports::calloop::{LoopHandle, channel};
 
-use super::model::{NET_CONN, NET_SUMMARY, Net, NetModel};
+use super::model::{
+    ActiveInvoke, INVOKE_CANCELLED, INVOKE_COMPLETED, INVOKE_FAILED, INVOKE_STARTED, InvokeModel,
+    NET_CONN, NET_SUMMARY, Net, NetModel, PROVENANCE_CREATED,
+};
 use crate::{Aurora, trusted::verify};
 
 const RETRY: Duration = Duration::from_secs(1);
@@ -30,54 +33,96 @@ const RETRY: Duration = Duration::from_secs(1);
 /// ran this morning is not painted onto an app that started a minute ago.
 const REPLAY_SINCE: &str = "15m";
 
+const TOPICS: [&str; 7] = [
+    NET_CONN,
+    NET_SUMMARY,
+    INVOKE_STARTED,
+    INVOKE_CANCELLED,
+    INVOKE_COMPLETED,
+    INVOKE_FAILED,
+    PROVENANCE_CREATED,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Snapshot {
+    pub net: Net,
+    pub invokes: Vec<ActiveInvoke>,
+}
+
 pub fn spawn(handle: &LoopHandle<'static, Aurora>, sock: PathBuf) {
-    let (tx, rx) = channel::channel::<Net>();
+    let (tx, rx) = channel::channel::<Snapshot>();
     let _ = handle.insert_source(rx, |ev, _, state| {
-        if let channel::Event::Msg(n) = ev {
-            tracing::info!("deskbar: bus snapshot up={} domains={}", n.up, n.domains.len());
-            state.deskbar.net = n;
+        if let channel::Event::Msg(s) = ev {
+            tracing::info!(
+                "deskbar: bus snapshot up={} domains={} invokes={}",
+                s.net.up,
+                s.net.domains.len(),
+                s.invokes.len()
+            );
+            state.deskbar.net = s.net;
+            state.deskbar.invokes = s.invokes;
             state.request_winit_redraw();
         }
     });
     let _ = std::thread::Builder::new().name("deskbar-bus".into()).spawn(move || run(sock, tx));
 }
 
-fn run(sock: PathBuf, tx: channel::Sender<Net>) {
-    let mut model = NetModel::default();
-    let mut last: Option<Net> = None;
-    let mut send = |model: &NetModel, up: bool| {
-        let n = Net { domains: model.domains(), up };
-        if last.as_ref() != Some(&n) {
-            last = Some(n.clone());
-            let _ = tx.send(n);
+fn run(sock: PathBuf, tx: channel::Sender<Snapshot>) {
+    let mut net_model = NetModel::default();
+    let mut invoke_model = InvokeModel::default();
+    let mut last: Option<Snapshot> = None;
+    let mut send = |net_model: &NetModel, invoke_model: &InvokeModel, up: bool| {
+        let snap = Snapshot {
+            net: Net { domains: net_model.domains(), up },
+            invokes: invoke_model.active(),
+        };
+        if last.as_ref() != Some(&snap) {
+            last = Some(snap.clone());
+            let _ = tx.send(snap);
         }
     };
     loop {
-        match session(&sock, &mut model, &mut |m| send(m, true)) {
+        match session(&sock, &mut net_model, &mut invoke_model, &mut |n, iv| send(n, iv, true)) {
             Ok(()) => {}
             Err(e) => tracing::warn!("deskbar: bus session ended: {e}"),
         }
-        send(&model, false);
+        send(&net_model, &invoke_model, false);
         std::thread::sleep(RETRY);
     }
 }
 
-fn session(sock: &PathBuf, model: &mut NetModel, publish: &mut dyn FnMut(&NetModel)) -> Result<(), String> {
+fn session(
+    sock: &PathBuf,
+    net_model: &mut NetModel,
+    invoke_model: &mut InvokeModel,
+    publish: &mut dyn FnMut(&NetModel, &InvokeModel),
+) -> Result<(), String> {
     let s = UnixStream::connect(sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
-    for (i, t) in [NET_CONN, NET_SUMMARY].iter().enumerate() {
+    for (i, t) in TOPICS.iter().enumerate() {
         let req = json!({"id": format!("sub{i}"), "kind": "request", "to": "bus", "verb": "bus.subscribe@v1", "payload": {"topic": t}});
         (&s).write_all(format!("{req}\n").as_bytes()).map_err(|e| format!("subscribe: {e}"))?;
     }
-    // Subscribed first, replayed second: an event between the two arrives twice, and the model drops the second by id.
+    // Subscribed first, replayed second: an event between the two arrives twice, and the models drop duplicates by id.
     for t in [NET_CONN, NET_SUMMARY] {
         let q = json!({"topic": t, "since": REPLAY_SINCE, "limit": 5000});
         if let Ok(log) = verify::call(sock, "bus.log@v1", Some(q)) {
             for m in log["messages"].as_array().into_iter().flatten() {
-                model.apply(m);
+                net_model.apply(m);
             }
         }
     }
-    publish(model);
+    let mut invoke_history: Vec<Value> = vec![];
+    for t in [INVOKE_STARTED, INVOKE_CANCELLED, INVOKE_COMPLETED, INVOKE_FAILED, PROVENANCE_CREATED] {
+        let q = json!({"topic": t, "since": REPLAY_SINCE, "limit": 5000});
+        if let Ok(log) = verify::call(sock, "bus.log@v1", Some(q)) {
+            invoke_history.extend(log["messages"].as_array().into_iter().flatten().cloned());
+        }
+    }
+    invoke_history.sort_by(|a, b| a["ts"].as_str().unwrap_or("").cmp(b["ts"].as_str().unwrap_or("")));
+    for m in &invoke_history {
+        invoke_model.apply(m);
+    }
+    publish(net_model, invoke_model);
     let mut rd = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
     s.set_read_timeout(Some(Duration::from_millis(500))).ok();
     let mut line = String::new();
@@ -86,8 +131,9 @@ fn session(sock: &PathBuf, model: &mut NetModel, publish: &mut dyn FnMut(&NetMod
             Ok(0) => return Err("bus closed the connection".into()),
             Ok(_) if line.ends_with('\n') => {
                 if let Ok(env) = serde_json::from_str::<Value>(&line) {
-                    if model.apply(&env) {
-                        publish(model);
+                    let changed = net_model.apply(&env) | invoke_model.apply(&env);
+                    if changed {
+                        publish(net_model, invoke_model);
                     }
                 }
                 line.clear();

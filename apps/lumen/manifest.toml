@@ -38,6 +38,16 @@ input = { width = "int", height = "int?" }
 output = { image = "image/*" }
 
 [[verb]]
+name = "resize_batch@v1"
+summary = "Resize multiple images to a given width into an output directory"
+effect = "write"
+cardinality = "many"
+accepts = ["image/png", "image/jpeg"]
+capabilities = ["path:~/Pictures"]
+input = { width = "int", height = "int?" }
+output = { output_dir = "path", count = "int" }
+
+[[verb]]
 name = "export@v1"
 summary = "Export an image in another format"
 effect = "write"

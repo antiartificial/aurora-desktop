@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 // Request is the JSON-on-stdin form.
 type Request struct {
-	Input  string `json:"input"`
-	Output string `json:"output"`
+	Input  string   `json:"input"`
+	Inputs []string `json:"inputs,omitempty"`
+	Output string   `json:"output"`
 	Args   struct {
 		Width   int    `json:"width"`
 		Height  int    `json:"height"`
@@ -86,6 +89,8 @@ func Do(verb string, req Request) (result, error) {
 	switch verb {
 	case "resize", "resize@v1":
 		return doResize(req)
+	case "resize_batch", "resize_batch@v1":
+		return doResizeBatch(req)
 	case "export", "export@v1":
 		return doExport(req)
 	case "histogram", "histogram@v1":
@@ -130,6 +135,71 @@ func doResize(req Request) (result, error) {
 	}
 	return result{"output": req.Output, "width": w, "height": h, "format": format,
 		"source_width": sb.Dx(), "source_height": sb.Dy()}, nil
+}
+
+func doResizeBatch(req Request) (result, error) {
+	inputs := req.Inputs
+	if len(inputs) == 0 && req.Input != "" {
+		inputs = []string{req.Input}
+	}
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("inputs are required")
+	}
+	if req.Output == "" {
+		return nil, fmt.Errorf("output directory is required")
+	}
+	st, err := os.Stat(req.Output)
+	if err != nil || !st.IsDir() {
+		return nil, fmt.Errorf("output must be an existing directory: %s", req.Output)
+	}
+	q := req.Args.Quality
+	if q == 0 {
+		q = 90
+	}
+	used := map[string]int{}
+	items := make([]result, 0, len(inputs))
+	outputs := make([]string, 0, len(inputs))
+	for _, in := range inputs {
+		src, _, err := decodeFile(in)
+		if err != nil {
+			return nil, err
+		}
+		sb := src.Bounds()
+		w, h, err := targetSize(sb.Dx(), sb.Dy(), req.Args.Width, req.Args.Height)
+		if err != nil {
+			return nil, err
+		}
+		base := filepath.Base(in)
+		stem := strings.TrimSuffix(base, filepath.Ext(base))
+		if stem == "" {
+			stem = "image"
+		}
+		used[stem]++
+		name := stem + ".resize.png"
+		if used[stem] > 1 {
+			name = fmt.Sprintf("%s-%d.resize.png", stem, used[stem])
+		}
+		outPath := filepath.Join(req.Output, name)
+		if err := writeFile(outPath, scale(src, w, h), "png", q); err != nil {
+			return nil, err
+		}
+		outputs = append(outputs, outPath)
+		items = append(items, result{
+			"input":         in,
+			"output":        outPath,
+			"width":         w,
+			"height":        h,
+			"format":        "png",
+			"source_width":  sb.Dx(),
+			"source_height": sb.Dy(),
+		})
+	}
+	return result{
+		"output_dir": req.Output,
+		"count":      len(items),
+		"outputs":    outputs,
+		"results":    items,
+	}, nil
 }
 
 func doExport(req Request) (result, error) {

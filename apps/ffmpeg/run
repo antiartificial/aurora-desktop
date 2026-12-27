@@ -119,6 +119,24 @@ case $verb in
   probe@v1)
     probe_json "$in" || die "not recognised media"
     ;;
+  probe_batch@v1)
+    [ -z "$out" ] || die "probe_batch@v1 does not write an output file"
+    items_file=$(mktemp /tmp/aurora-ffmpeg-batch.XXXXXX) || die "cannot create batch temp file"
+    trap 'rm -f "$items_file"' EXIT HUP INT TERM
+    count=0
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      case $p in /*) ;; *) die "input must be an absolute path: '$p'";; esac
+      [ -r "$p" ] || die "cannot read input '$p'"
+      r=$(probe_json "$p") || die "not recognised media: '$p'"
+      printf '%s' "$r" | jq -c --arg i "$p" '. + {input:$i}' >> "$items_file"
+      count=$((count + 1))
+    done <<EOF
+$(printf '%s' "$req" | jq -r 'if (.inputs | type) == "array" and (.inputs | length) > 0 then .inputs[] else (.input // empty) end')
+EOF
+    [ "$count" -gt 0 ] || die "probe_batch@v1 needs at least one input"
+    jq -sc '{ok:true,count:length,results:.}' "$items_file"
+    ;;
   frame.thumbnail@v1)
     # This read-only verb returns exactly one padded RGBA frame. An omitted timestamp chooses the
     # clip midpoint; an explicit `at` lets the preview UI select another frame. It does not write

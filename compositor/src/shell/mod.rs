@@ -18,6 +18,7 @@ pub mod layout;
 pub mod menu;
 pub mod motion;
 pub mod settings;
+pub mod transition_group;
 
 use std::time::{Instant, SystemTime};
 

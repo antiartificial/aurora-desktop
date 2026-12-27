@@ -55,6 +55,16 @@ input = { format = "string", quality = "int?" }
 output = { image = "image/*" }
 
 [[verb]]
+name = "convert_batch@v1"
+summary = "Re-encode multiple images as png, jpeg, gif, webp or bmp into an output directory"
+effect = "write"
+cardinality = "many"
+accepts = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]
+capabilities = ["path:~/Pictures"]
+input = { format = "string", quality = "int?" }
+output = { output_dir = "path", count = "int" }
+
+[[verb]]
 name = "grayscale@v1"
 summary = "Desaturate an image; the output format follows the output file's extension"
 effect = "write"

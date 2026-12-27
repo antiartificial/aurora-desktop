@@ -567,6 +567,7 @@ fn the_network_note_says_what_is_known_about_the_bus_and_never_claims_silence_it
 struct BusState {
     history: Vec<serde_json::Value>,
     subs: Vec<Arc<Mutex<UnixStream>>>,
+    cancelled_reqs: Vec<String>,
     seq: u64,
 }
 
@@ -610,6 +611,11 @@ impl FakeBus {
                     let msgs: Vec<_> = st.history.iter().filter(|m| m["topic"] == want.as_str()).cloned().collect();
                     serde_json::json!({"messages": msgs})
                 }
+                "registry.cancel@v1" => {
+                    let req_id = req["payload"]["request_id"].as_str().unwrap_or("").to_string();
+                    self.st.lock().unwrap().cancelled_reqs.push(req_id.clone());
+                    serde_json::json!({"ok": true, "request_id": req_id, "state": "cancelled", "note": "cancelled cleanly; output file discarded"})
+                }
                 _ => serde_json::json!({}),
             };
             send(&out, &serde_json::json!({"id": "r", "kind": "response", "corr": req["id"], "verb": req["verb"], "payload": payload}));
@@ -635,6 +641,60 @@ impl FakeBus {
         let es: Vec<_> = entries.iter().map(|(h, v, n)| serde_json::json!({"host": h, "verdict": v, "reason": "r", "count": n})).collect();
         self.emit("net.summary", serde_json::json!({"domain": domain, "entries": es, "dropped": 0}));
     }
+
+    fn invoke_started(&self, request_id: &str, app: &str, verb: &str, domain: &str, effect: &str) {
+        self.emit(
+            "invoke.started",
+            serde_json::json!({
+                "request_id": request_id,
+                "app": app,
+                "verb": verb,
+                "domain": domain,
+                "effect": effect,
+                "state": "running",
+                "ts": "2026-12-27T00:00:00Z"
+            }),
+        );
+    }
+
+    fn invoke_cancelled(&self, request_id: &str) {
+        self.emit(
+            "invoke.cancelled",
+            serde_json::json!({
+                "request_id": request_id,
+                "state": "cancelled",
+                "clean": true,
+                "note": "cancelled cleanly; output file discarded"
+            }),
+        );
+    }
+}
+
+#[test]
+fn running_invoke_appears_with_cancel_trigger_and_clears_when_cancelled() {
+    let d = tempfile::tempdir().unwrap();
+    let bus = FakeBus::start(d.path());
+    let (_t, c) = themed("1", "", &["--bus-socket", bus.path.to_str().unwrap()]);
+    let _ = settled(&c);
+
+    bus.invoke_started("req-deskbar-1", "org.aurora.lumen", "resize_batch@v1", "app-lumen", "write");
+    wait_for("running invoke row in Deskbar", || {
+        bar(&c).is_some_and(|b| {
+            b.rows.iter().any(|r| r.kind == "invoke" && r.text.contains("resize_batch@v1"))
+                && b.rows.iter().any(|r| r.kind == "invoke-cancel" && r.meta == "req-deskbar-1")
+        })
+    });
+    let b = settled(&c);
+    let cancel_btn = b.rows.iter().find(|r| r.kind == "invoke-cancel" && r.meta == "req-deskbar-1").unwrap();
+    click(&c, cancel_btn.rect, b.scale);
+
+    wait_for("registry.cancel@v1 sent to bus", || {
+        bus.st.lock().unwrap().cancelled_reqs.iter().any(|id| id == "req-deskbar-1")
+    });
+    bus.invoke_cancelled("req-deskbar-1");
+    wait_for("running invoke row removed after cancel", || {
+        bar(&c).is_some_and(|b| b.rows.iter().all(|r| r.kind != "invoke" && r.kind != "invoke-cancel"))
+    });
 }
 
 // ---- cost -------------------------------------------------------------------------------------------------------

@@ -27,6 +27,53 @@ pub const MINTED: &str = "bus.cap.minted";
 pub const REVOKED: &str = "bus.cap.revoked";
 pub const HELD: &str = "provenance.grant.held";
 
+/// How a held grant was authorised (decision 0007, docs/future-directions.md §3.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GrantSource {
+    /// Not carried on the wire (omitted or unknown value).
+    #[default]
+    Unspecified,
+    /// Declared in the app's manifest.
+    Ambient,
+    /// Backed by a single-use powerbox ticket or compositor-mediated drop.
+    Powerbox,
+    /// Requested by the caller without a powerbox ticket or manifest coverage.
+    Gesture,
+}
+
+impl GrantSource {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "ambient" => GrantSource::Ambient,
+            "powerbox" => GrantSource::Powerbox,
+            "gesture" => GrantSource::Gesture,
+            _ => GrantSource::Unspecified,
+        }
+    }
+
+    pub fn is_gesture(self) -> bool {
+        self == GrantSource::Gesture
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            GrantSource::Unspecified => "unspecified",
+            GrantSource::Ambient => "ambient",
+            GrantSource::Powerbox => "powerbox",
+            GrantSource::Gesture => "gesture",
+        }
+    }
+
+    pub fn panel_label(self) -> Option<&'static str> {
+        match self {
+            GrantSource::Unspecified => None,
+            GrantSource::Ambient => Some("source: ambient"),
+            GrantSource::Powerbox => Some("source: powerbox"),
+            GrantSource::Gesture => Some("source: gesture (no ticket)"),
+        }
+    }
+}
+
 /// One held capability, as the indicator shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Held {
@@ -40,6 +87,8 @@ pub struct Held {
     pub since_ns: i128,
     /// busd currently has this domain registered and cgroup-attested.
     pub verdict: Verdict,
+    /// Grant authorisation source (`ambient`, `powerbox`, `gesture`, or unspecified).
+    pub source: GrantSource,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +103,7 @@ struct Attr {
     from: String,
     resource: String,
     identity: String,
+    source: GrantSource,
 }
 
 #[derive(Default)]
@@ -102,11 +152,12 @@ impl Model {
             }
             HELD => {
                 let (Some(id), Some(res), Some(ident)) = (p["cap"].as_str(), p["resource"].as_str(), p["domain"].as_str()) else { return false };
+                let source = p["source"].as_str().map(GrantSource::parse).unwrap_or_default();
                 // Kept whoever sent it: an early forgery must not shadow the minter's own, which may come later.
                 // The first one that passes `held_entry` stands, so a later one cannot re-point a grant.
                 let e = self.caps.entry(id.to_string()).or_default();
                 if e.attrs.len() < 8 {
-                    e.attrs.push(Attr { from: from.to_string(), resource: res.to_string(), identity: ident.to_string() });
+                    e.attrs.push(Attr { from: from.to_string(), resource: res.to_string(), identity: ident.to_string(), source });
                 }
                 true
             }
@@ -155,6 +206,7 @@ impl Model {
                     since_ns: m.since_ns,
                     // Not asked yet is not vouched for.
                     verdict: e.verdict.unwrap_or(Verdict::Unknown),
+                    source: a.source,
                 })
             })
             .collect();
@@ -261,5 +313,27 @@ mod tests {
         assert_eq!(m.held().len(), 1);
         m.reconcile(&[]);
         assert!(m.held().is_empty(), "expired or daemon restarted");
+    }
+
+    #[test]
+    fn grant_source_distinguishes_gesture_from_ambient_and_powerbox() {
+        let mut m = Model::default();
+        let held_src = |id: &str, src: &str| {
+            json!({"kind":"event","topic":HELD,"from":"c","ts":"1000000000000000001-0",
+                   "payload":{"cap":id,"resource":"device:wayland","domain":ID,"source":src}})
+        };
+        for (id, src) in [("cap:g1", "gesture"), ("cap:p1", "powerbox"), ("cap:a1", "ambient"), ("cap:u1", "bogus")] {
+            m.apply(&minted(id, "device:wayland", "c"));
+            m.apply(&held_src(id, src));
+        }
+        let by_id: HashMap<String, GrantSource> = m.held().into_iter().map(|h| (h.id, h.source)).collect();
+        assert_eq!(by_id["cap:g1"], GrantSource::Gesture);
+        assert_eq!(by_id["cap:p1"], GrantSource::Powerbox);
+        assert_eq!(by_id["cap:a1"], GrantSource::Ambient);
+        assert_eq!(by_id["cap:u1"], GrantSource::Unspecified);
+        assert_eq!(GrantSource::Gesture.panel_label(), Some("source: gesture (no ticket)"));
+        assert_eq!(GrantSource::Powerbox.panel_label(), Some("source: powerbox"));
+        assert_eq!(GrantSource::Ambient.panel_label(), Some("source: ambient"));
+        assert_eq!(GrantSource::Unspecified.panel_label(), None);
     }
 }
