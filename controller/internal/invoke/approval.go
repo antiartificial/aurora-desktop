@@ -63,6 +63,7 @@ type ApprovalRequest struct {
 	DomainClaim    string          `json:"domain_claim,omitempty"`
 	Verb           string          `json:"verb"`
 	Effect         manifest.Effect `json:"effect"`
+	EffectPreview  string          `json:"effect_preview,omitempty"`
 	Grants         []prov.Grant    `json:"grants"`
 	Args           json.RawMessage `json:"args"`
 	TimeoutSeconds int             `json:"timeout_seconds"`
@@ -205,7 +206,7 @@ func (iv *Invoker) approveIn(ctx context.Context, app *apps.App, dname string, v
 	if ap == nil {
 		return nil, fail("approval_unavailable", "%s is %s and needs approval, but this controller has no approval channel", "refusing to run unapproved; nothing was run", name, verb.Effect)
 	}
-	req := ApprovalRequest{App: app.ID(), DomainName: dname, Verb: name, Effect: verb.Effect, Grants: grants, Args: argsJSON, GatewayCallID: gatewayCallID}
+	req := ApprovalRequest{App: app.ID(), DomainName: dname, Verb: name, Effect: verb.Effect, EffectPreview: effectPreview(grants), Grants: grants, Args: argsJSON, GatewayCallID: gatewayCallID}
 	if ap.Preflight != nil && !ap.AutoApprove && iv.Runner.Available() == nil {
 		// The helper runs in the domain, so the domain must exist (and be
 		// registered with busd, below) before the prompt rather than at execute.

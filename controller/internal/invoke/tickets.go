@@ -33,34 +33,69 @@ func (t *Tickets) now() time.Time {
 func (iv *Invoker) checkTickets(req contract.Request, app string, grants []prov.Grant) (func() *Error, *Error) {
 	none := func() *Error { return nil }
 	var claims []ticket.Claims
-	for _, c := range []struct{ tok, mode, what string }{{req.Ticket, "ro", "input"}, {req.OutputTicket, "rw", "output"}} {
-		if c.tok == "" {
-			continue
+
+	var roIdx []int
+	rwIdx := -1
+	for i, g := range grants {
+		switch g.Mode {
+		case "ro":
+			roIdx = append(roIdx, i)
+		case "rw":
+			rwIdx = i
 		}
+	}
+
+	verifyOne := func(tok, what string, gi int) *Error {
 		if iv.Tickets == nil {
-			return nil, fail("ticket_unavailable", "this controller has no powerbox key, so it cannot verify tickets", "")
+			return fail("ticket_unavailable", "this controller has no powerbox key, so it cannot verify tickets", "")
 		}
-		gi := -1
-		for i, g := range grants {
-			if g.Mode == c.mode {
-				gi = i
-			}
-		}
-		if gi < 0 {
-			return nil, fail("bad_request", "a %s ticket was given but this verb has no %s grant", "", c.what, c.what)
-		}
-		cl, err := ticket.Verify(iv.Tickets.Key, c.tok, iv.Tickets.now())
+		cl, err := ticket.Verify(iv.Tickets.Key, tok, iv.Tickets.now())
 		if err == nil {
 			err = cl.Check(ticket.Want{Path: grants[gi].Path, Mode: grants[gi].Mode, App: app, Verb: req.Verb})
 		}
 		if err != nil {
 			var te *ticket.Error
 			errors.As(err, &te)
-			return nil, fail(te.Code, "%s ticket refused: %s", te.Msg, c.what, te.Msg)
+			return fail(te.Code, "%s ticket refused: %s", te.Msg, what, te.Msg)
 		}
 		grants[gi].Source = prov.SourcePowerbox
 		claims = append(claims, cl)
+		return nil
 	}
+
+	if len(req.InputTickets) > 0 {
+		if req.Ticket != "" && (len(req.InputTickets) != 1 || req.InputTickets[0] != req.Ticket) {
+			return nil, fail("bad_request", "specify either ticket or input_tickets, not both", "")
+		}
+		if len(req.InputTickets) > len(roIdx) {
+			return nil, fail("bad_request", "got %d input tickets for %d input grant(s)", "", len(req.InputTickets), len(roIdx))
+		}
+		for i, tok := range req.InputTickets {
+			if tok == "" {
+				continue
+			}
+			if e := verifyOne(tok, "input", roIdx[i]); e != nil {
+				return nil, e
+			}
+		}
+	} else if req.Ticket != "" {
+		if len(roIdx) == 0 {
+			return nil, fail("bad_request", "a input ticket was given but this verb has no input grant", "")
+		}
+		if e := verifyOne(req.Ticket, "input", roIdx[0]); e != nil {
+			return nil, e
+		}
+	}
+
+	if req.OutputTicket != "" {
+		if rwIdx < 0 {
+			return nil, fail("bad_request", "a output ticket was given but this verb has no output grant", "")
+		}
+		if e := verifyOne(req.OutputTicket, "output", rwIdx); e != nil {
+			return nil, e
+		}
+	}
+
 	if len(claims) == 0 {
 		return none, nil
 	}

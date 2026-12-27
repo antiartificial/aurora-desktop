@@ -887,3 +887,153 @@ func TestUIToolsReturnCleanedTextAndAuditMetadataOnly(t *testing.T) {
 		t.Fatalf("ui audit events must not include result field:\n%s", ev)
 	}
 }
+
+func TestCallResultStatesAndCommitted(t *testing.T) {
+	g, f, _, root := rig(t)
+	g.Policy.Effects = []string{"read", "write", "destructive", "external"}
+	f.verbs = append(f.verbs, invoke.Verb{
+		Name: "send@v1", App: "app.a", Effect: "external", Accepts: []string{"text/plain"}, Summary: "send",
+	})
+	f.desc["app.a/send@v1"] = describeReply{Description: invoke.Description{App: "app.a", Verb: "send@v1", Effect: "external"}}
+	if err := g.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	in := filepath.Join(root, "a.png")
+	txt := filepath.Join(root, "doc.txt")
+	os.WriteFile(in, []byte("png"), 0o644)
+	os.WriteFile(txt, []byte("hi"), 0o644)
+
+	// 1. Completed read.
+	f.invoke = func(r invoke.Request) (invoke.Result, error) {
+		return invoke.Result{OK: true, Result: json.RawMessage(`{"w":1}`), Isolated: isoTrue()}, nil
+	}
+	r := g.Call(context.Background(), "agent", "app.a.identify_v1", args(map[string]any{"input": in}))
+	if r.Status != StatusOK || r.State != StateCompleted || r.Committed != "" {
+		t.Fatalf("read result: %+v", r)
+	}
+
+	// 2. Cancelled write.
+	f.invoke = func(r invoke.Request) (invoke.Result, error) {
+		return invoke.Result{}, &invoke.Error{Verb: "registry.invoke@v1", Msg: "cancelled: copy@v1 was cancelled", Detail: "output file discarded"}
+	}
+	r = g.Call(context.Background(), "agent", "app.a.resize_v1", args(map[string]any{"input": in, "output": filepath.Join(root, "out.png"), "width": 10}))
+	if r.Status != StatusCancelled || r.State != StateCancelled || !r.IsError() {
+		t.Fatalf("cancelled result: %+v", r)
+	}
+	lu := g.Call(context.Background(), "agent", ResultTool, args(map[string]any{"call_id": r.CallID}))
+	if lu.Status != StatusCancelled || lu.State != StateCancelled {
+		t.Fatalf("aurora_result for cancelled: %+v", lu)
+	}
+
+	// 3. External: awaiting_approval -> committed_external.
+	release := make(chan struct{})
+	f.invoke = func(r invoke.Request) (invoke.Result, error) {
+		f.appr <- invoke.ApprovalRequest{RequestID: "ext-1", GatewayCallID: r.GatewayCallID, App: "app.a", Verb: "send@v1", Effect: "external", TimeoutSeconds: 30}
+		<-release
+		return invoke.Result{OK: true, Output: r.Output, Committed: "external", Isolated: isoTrue(),
+			Approval: json.RawMessage(`{"required":true,"route":"compositor","decision":"allow","request_id":"ext-1"}`)}, nil
+	}
+	r = g.Call(context.Background(), "agent", "app.a.send_v1", args(map[string]any{"input": txt, "output": filepath.Join(root, "sent.json")}))
+	if r.Status != StatusAwaiting || r.State != StateAwaitingApproval {
+		t.Fatalf("awaiting external result: %+v", r)
+	}
+	close(release)
+	var final CallResult
+	for i := 0; i < 100; i++ {
+		final = g.Call(context.Background(), "agent", ResultTool, args(map[string]any{"call_id": r.CallID}))
+		if final.Status != StatusAwaiting && final.Status != StatusRunning {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if final.Status != StatusOK || final.State != StateCommittedExternal || final.Committed != "external" {
+		t.Fatalf("final external result: %+v", final)
+	}
+
+	// 4. Denied destructive -> state: denied.
+	f.invoke = func(r invoke.Request) (invoke.Result, error) {
+		return invoke.Result{}, &invoke.Error{Verb: "registry.invoke@v1", Msg: "approval_denied: denied", Detail: "request r2; nothing was run"}
+	}
+	r = g.Call(context.Background(), "agent", "app.a.redact_v1", args(map[string]any{"input": txt, "output": filepath.Join(root, "red.txt")}))
+	if r.Status != StatusDenied || r.State != StateDenied {
+		t.Fatalf("denied result: %+v", r)
+	}
+}
+
+func TestBatchInputsSchemaAndRootConfinement(t *testing.T) {
+	g, f, _, root := rig(t)
+	f.verbs = append(f.verbs, invoke.Verb{
+		Name: "pack@v1", App: "app.a", Effect: "write", Cardinality: "many",
+		Accepts: []string{"image/png"}, Summary: "pack many",
+	})
+	f.desc["app.a/pack@v1"] = describeReply{Description: invoke.Description{
+		App: "app.a", Verb: "pack@v1", Effect: "write", Cardinality: "many",
+	}}
+	tools, err := g.Tools(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var packTool, resizeTool *Tool
+	for i := range tools {
+		switch tools[i].Name {
+		case "app.a.pack_v1":
+			packTool = &tools[i]
+		case "app.a.resize_v1":
+			resizeTool = &tools[i]
+		}
+	}
+	if packTool == nil || resizeTool == nil {
+		t.Fatalf("missing tools: pack=%v resize=%v", packTool != nil, resizeTool != nil)
+	}
+	packProps := packTool.InputSchema["properties"].(map[string]any)
+	if _, ok := packProps["inputs"]; !ok {
+		t.Fatalf("batch tool missing inputs in schema: %+v", packTool.InputSchema)
+	}
+	if packTool.Meta["aurora/cardinality"] != "many" {
+		t.Fatalf("batch tool missing aurora/cardinality meta: %+v", packTool.Meta)
+	}
+	resizeProps := resizeTool.InputSchema["properties"].(map[string]any)
+	if _, ok := resizeProps["inputs"]; ok {
+		t.Fatalf("single tool should not expose inputs: %+v", resizeTool.InputSchema)
+	}
+
+	in1 := filepath.Join(root, "1.png")
+	in2 := filepath.Join(root, "2.png")
+	out := filepath.Join(root, "out.png")
+	os.WriteFile(in1, []byte("a"), 0o644)
+	os.WriteFile(in2, []byte("b"), 0o644)
+
+	outsideDir, _ := filepath.EvalSymlinks(t.TempDir())
+	outside := filepath.Join(outsideDir, "secret.png")
+	os.WriteFile(outside, []byte("s"), 0o644)
+
+	// Single tool rejects inputs[].
+	res := g.Call(context.Background(), "agent", "app.a.resize_v1", args(map[string]any{
+		"inputs": []string{in1, in2}, "output": out, "width": 10,
+	}))
+	if res.Status != StatusRefused || res.State != StateFailed {
+		t.Fatalf("single tool should refuse inputs: %+v", res)
+	}
+
+	// Batch tool confines every path in inputs[] against Policy.Roots.
+	res = g.Call(context.Background(), "agent", "app.a.pack_v1", args(map[string]any{
+		"inputs": []string{in1, outside}, "output": out,
+	}))
+	if res.Status != StatusRefused || f.count() != 0 {
+		t.Fatalf("outside path in inputs[] must be refused before Invoke: res=%+v count=%d", res, f.count())
+	}
+
+	// Valid batch call forwards Inputs to Controller.Invoke.
+	f.invoke = func(r invoke.Request) (invoke.Result, error) {
+		return invoke.Result{OK: true, Output: r.Output, Committed: "local", Isolated: isoTrue()}, nil
+	}
+	res = g.Call(context.Background(), "agent", "app.a.pack_v1", args(map[string]any{
+		"inputs": []string{in1, in2}, "output": out,
+	}))
+	if res.Status != StatusOK || res.State != StateCompleted || res.Committed != "local" {
+		t.Fatalf("valid batch call failed: %+v", res)
+	}
+	if f.count() != 1 || len(f.invoked[0].Inputs) != 2 || f.invoked[0].Inputs[0] != in1 || f.invoked[0].Inputs[1] != in2 {
+		t.Fatalf("invoked request missing batch inputs: %+v", f.invoked)
+	}
+}

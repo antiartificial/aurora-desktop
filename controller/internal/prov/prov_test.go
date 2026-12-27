@@ -53,3 +53,26 @@ func TestReportedFrom(t *testing.T) {
 		t.Fatal("oversize not refused")
 	}
 }
+
+func TestCancelSemanticsAndCommitted(t *testing.T) {
+	cases := []struct {
+		effect      string
+		outputIsDir bool
+		wantSem     string
+		wantCommit  string
+	}{
+		{"read", false, "free", ""},
+		{"write", false, "clean_discard", "local"},
+		{"write", true, "partial_dir", "local"},
+		{"destructive", false, "irreversible_local", "local"},
+		{"external", false, "irreversible_external", "external"},
+	}
+	for _, c := range cases {
+		if got := CancelSemantics(c.effect, c.outputIsDir); got != c.wantSem {
+			t.Errorf("CancelSemantics(%q, %v) = %q, want %q", c.effect, c.outputIsDir, got, c.wantSem)
+		}
+		if got := CommittedForEffect(c.effect); got != c.wantCommit {
+			t.Errorf("CommittedForEffect(%q) = %q, want %q", c.effect, got, c.wantCommit)
+		}
+	}
+}

@@ -35,12 +35,25 @@ const (
 	StatusOK              = "ok"
 	StatusAwaiting        = "awaiting_approval"
 	StatusRunning         = "running"
+	StatusCancelled       = "cancelled"
 	StatusDenied          = "denied"
 	StatusApprovalTimeout = "approval_timeout"
 	StatusRefused         = "refused"
 	StatusError           = "error"
 	DefaultApprovalWait   = 10 * time.Second
 	maxRecordedCalls      = 1000
+)
+
+// Action lifecycle states surfaced on CallResult.State (docs/future-directions.md §3.2).
+const (
+	StateProposed          = "proposed"
+	StateRunning           = "running"
+	StateCompleted         = "completed"
+	StateFailed            = "failed"
+	StateCancelled         = "cancelled"
+	StateCommittedExternal = "committed_external"
+	StateDenied            = "denied"
+	StateAwaitingApproval  = "awaiting_approval"
 )
 
 // Gateway serves one agent policy.
@@ -192,13 +205,15 @@ type callState struct {
 // CallResult is what a tool call returns. Strings that came from the agent or
 // from an app have been cleaned.
 type CallResult struct {
-	Status  string `json:"status"`
-	CallID  string `json:"call_id,omitempty"`
-	Tool    string `json:"tool,omitempty"`
-	Effect  string `json:"effect,omitempty"`
-	Message string `json:"message,omitempty"`
-	Output  string `json:"output,omitempty"`
-	Code    string `json:"code,omitempty"`
+	Status    string `json:"status"`
+	State     string `json:"state,omitempty"`
+	Committed string `json:"committed,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+	Tool      string `json:"tool,omitempty"`
+	Effect    string `json:"effect,omitempty"`
+	Message   string `json:"message,omitempty"`
+	Output    string `json:"output,omitempty"`
+	Code      string `json:"code,omitempty"`
 	// Warning is set when the effect ran without the interactive approval the
 	// gateway expected for its class.
 	Warning string `json:"warning,omitempty"`
@@ -209,6 +224,42 @@ type CallResult struct {
 	Isolated   *bool           `json:"isolated,omitempty"`
 	Grants     json.RawMessage `json:"grants,omitempty"`
 	Provenance json.RawMessage `json:"provenance,omitempty"`
+}
+
+func stateForResult(status, effect, committed string) (state, outCommitted string) {
+	switch status {
+	case StatusOK:
+		if committed == "external" || effect == invoke.EffectExternal {
+			return StateCommittedExternal, "external"
+		}
+		return StateCompleted, committed
+	case StatusAwaiting:
+		return StateAwaitingApproval, ""
+	case StatusRunning:
+		return StateRunning, ""
+	case StatusCancelled:
+		if committed == "external" || effect == invoke.EffectExternal {
+			return StateCancelled, "external"
+		}
+		return StateCancelled, committed
+	case StatusDenied, StatusApprovalTimeout:
+		return StateDenied, ""
+	default:
+		return StateFailed, ""
+	}
+}
+
+func committedFromProvenance(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var p struct {
+		Committed string `json:"committed"`
+	}
+	if json.Unmarshal(raw, &p) == nil {
+		return clean(p.Committed)
+	}
+	return ""
 }
 
 // IsError is the MCP isError flag: set for every outcome that is not a
@@ -304,7 +355,7 @@ func (g *Gateway) audit(topic string, v map[string]any) error {
 }
 
 func refuse(tool, format string, a ...any) CallResult {
-	return CallResult{Status: StatusRefused, Tool: clean(tool), Message: clean(fmt.Sprintf(format, a...))}
+	return CallResult{Status: StatusRefused, State: StateFailed, Tool: clean(tool), Message: clean(fmt.Sprintf(format, a...))}
 }
 
 // gated is the contract's own test, named here because the gateway reads it
@@ -347,7 +398,7 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	}
 	pol, live, err := g.resolvePolicy(ctx)
 	if err != nil {
-		return CallResult{Status: StatusError, Tool: clean(name), Message: clean("cannot refresh capability policy: " + err.Error())}
+		return CallResult{Status: StatusError, State: StateFailed, Tool: clean(name), Message: clean("cannot refresh capability policy: " + err.Error())}
 	}
 	var tools []Tool
 	if live {
@@ -356,7 +407,7 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 		tools, err = g.cachedTools(ctx, pol)
 	}
 	if err != nil {
-		return CallResult{Status: StatusError, Tool: clean(name), Message: clean("cannot read the verb catalogue: " + err.Error())}
+		return CallResult{Status: StatusError, State: StateFailed, Tool: clean(name), Message: clean("cannot read the verb catalogue: " + err.Error())}
 	}
 	var tool *Tool
 	for i := range tools {
@@ -391,14 +442,58 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	if tool.surface {
 		return g.callSurface(ctx, agent, pol, tool, id, args, in, out)
 	}
+	rawInputs, hasInputs := args["inputs"]
+	if hasInputs {
+		delete(args, "inputs")
+	}
+	var inList []string
+	if hasInputs {
+		if tool.cardinality != "many" {
+			return g.refused(id, agent, pol, tool, args, in, out, "inputs is only supported for batch tools (cardinality: many)")
+		}
+		arr, ok := rawInputs.([]any)
+		if !ok || len(arr) == 0 {
+			return g.refused(id, agent, pol, tool, args, in, out, "inputs must be a non-empty array of file paths")
+		}
+		for i, item := range arr {
+			s, ok := item.(string)
+			if !ok || s == "" {
+				return g.refused(id, agent, pol, tool, args, in, out, fmt.Sprintf("inputs[%d] must be a non-empty string", i))
+			}
+			inList = append(inList, s)
+		}
+	}
+	var requestedInputs []string
+	if len(inList) > 0 {
+		if in != "" && inList[0] != in {
+			requestedInputs = append([]string{in}, inList...)
+		} else {
+			requestedInputs = inList
+		}
+	} else if in != "" {
+		requestedInputs = []string{in}
+	}
 	var inPath, outPath string
-	if tool.takesInput || in != "" {
-		if in == "" {
+	var inPaths []string
+	if tool.takesInput || len(requestedInputs) > 0 {
+		if len(requestedInputs) == 0 {
+			if tool.cardinality == "many" {
+				return g.refused(id, agent, pol, tool, args, in, out, "input or inputs is required")
+			}
 			return g.refused(id, agent, pol, tool, args, in, out, "input is required")
 		}
-		if inPath, err = pol.Confine(in, true); err != nil {
-			return g.refused(id, agent, pol, tool, args, in, out, "input: "+err.Error())
+		for i, p := range requestedInputs {
+			confined, err := pol.Confine(p, true)
+			if err != nil {
+				prefix := "input: "
+				if len(requestedInputs) > 1 || hasInputs {
+					prefix = fmt.Sprintf("inputs[%d]: ", i)
+				}
+				return g.refused(id, agent, pol, tool, args, p, out, prefix+err.Error())
+			}
+			inPaths = append(inPaths, confined)
 		}
+		inPath = inPaths[0]
 	}
 	if tool.effect == invoke.EffectRead {
 		if out != "" {
@@ -423,7 +518,8 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 		// manifest. If every path this call names is declared (or it names none),
 		// the controller would run it with no prompt. Refuse that here.
 		nonAmbient := false
-		for _, p := range []string{inPath, outPath} {
+		checkPaths := append(append([]string(nil), inPaths...), outPath)
+		for _, p := range checkPaths {
 			if p != "" && !g.declaredCover(*tool, p) {
 				nonAmbient = true
 			}
@@ -436,11 +532,15 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	cs := &callState{id: id, agent: agent, label: g.policyLabel(pol), tool: tool.Name, app: tool.app, verb: tool.verb, effect: tool.effect,
 		args: canonArgs(argsCanon), approval: make(chan invoke.ApprovalRequest, 1), done: make(chan struct{})}
 	// Audit first and fail closed: a call that cannot be recorded is not made.
-	if err := g.audit(TopicCall, map[string]any{
+	auditFields := map[string]any{
 		"call_id": id, "agent": g.agentField(agent, pol), "tool": tool.Name, "app": tool.app, "verb": tool.verb, "effect": tool.effect,
 		"input": inPath, "output": outPath, "args": args, "gated": gated(tool.effect),
-	}); err != nil {
-		return CallResult{Status: StatusError, CallID: id, Tool: clean(tool.Name), Message: "audit event could not be published, so the call was not made: " + clean(err.Error())}
+	}
+	if len(inPaths) > 1 || hasInputs {
+		auditFields["inputs"] = inPaths
+	}
+	if err := g.audit(TopicCall, auditFields); err != nil {
+		return CallResult{Status: StatusError, State: StateFailed, CallID: id, Tool: clean(tool.Name), Message: "audit event could not be published, so the call was not made: " + clean(err.Error())}
 	}
 	g.record(cs)
 	rawArgs, err := invoke.EncodeArgs(args)
@@ -448,6 +548,9 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 		return g.refused(id, agent, pol, tool, args, in, out, "arguments: "+err.Error())
 	}
 	req := invoke.Request{App: tool.app, Verb: tool.verb, Input: inPath, Output: outPath, Args: rawArgs, GatewayCallID: id, MayBlock: gated(tool.effect)}
+	if len(inPaths) > 1 || hasInputs {
+		req.Inputs = inPaths
+	}
 	if !gated(tool.effect) {
 		g.run(ctx, cs, req)
 		return *g.finalOf(cs)
@@ -463,10 +566,10 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	case ar := <-cs.approval:
 		return awaitingResult(cs, ar)
 	case <-wait.C:
-		return CallResult{Status: StatusRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect,
+		return CallResult{Status: StatusRunning, State: StateRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect,
 			Message: "the controller has not raised an approval yet; poll " + ResultTool + " with this call_id"}
 	case <-ctx.Done():
-		return CallResult{Status: StatusRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect, Message: "request canceled; the call continues; poll " + ResultTool}
+		return CallResult{Status: StatusRunning, State: StateRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect, Message: "request canceled; the call continues; poll " + ResultTool}
 	}
 }
 
@@ -546,9 +649,10 @@ func (g *Gateway) callSurface(ctx context.Context, agent string, pol *Policy, to
 				r.Message = r.Warning
 			}
 		}
+		r.State, r.Committed = stateForResult(r.Status, tool.effect, "")
 		approvalReqID := approvalRequestID(req, r.Approval)
 		g.audit(TopicResult, map[string]any{"call_id": id, "agent": agentFieldWithLabel(agent, cs.label),
-			"tool": tool.Name, "status": r.Status, "code": r.Code, "surface_action": true,
+			"tool": tool.Name, "status": r.Status, "state": r.State, "committed": r.Committed, "code": r.Code, "surface_action": true,
 			"approval": json.RawMessage(orNull(r.Approval)), "approval_request_id": approvalReqID,
 			"warning": r.Warning, "result": json.RawMessage(orNull(r.Result))})
 		g.mu.Lock()
@@ -569,10 +673,10 @@ func (g *Gateway) callSurface(ctx context.Context, agent string, pol *Policy, to
 	case ar := <-cs.approval:
 		return awaitingResult(cs, ar)
 	case <-wait.C:
-		return CallResult{Status: StatusRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect,
+		return CallResult{Status: StatusRunning, State: StateRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect,
 			Message: "the controller has not raised an approval yet; poll " + ResultTool + " with this call_id"}
 	case <-ctx.Done():
-		return CallResult{Status: StatusRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect,
+		return CallResult{Status: StatusRunning, State: StateRunning, CallID: id, Tool: clean(tool.Name), Effect: tool.effect,
 			Message: "request canceled; the action continues; poll " + ResultTool + " with this call_id"}
 	}
 }
@@ -601,6 +705,7 @@ func (g *Gateway) callSystem(ctx context.Context, agent string, pol *Policy, too
 	} else {
 		r.Status, r.Result = StatusOK, cleanJSON(result)
 	}
+	r.State, r.Committed = stateForResult(r.Status, tool.effect, "")
 	g.mu.Lock()
 	cs.final = &r
 	g.mu.Unlock()
@@ -709,6 +814,7 @@ func (g *Gateway) callUI(ctx context.Context, agent string, pol *Policy, tool *T
 	} else {
 		r.Status, r.Result = StatusOK, cleanJSON(raw)
 	}
+	r.State, r.Committed = stateForResult(r.Status, tool.effect, "")
 	g.mu.Lock()
 	cs.final = &r
 	g.mu.Unlock()
@@ -747,7 +853,7 @@ func approvalRequestID(req *invoke.ApprovalRequest, raw json.RawMessage) string 
 }
 
 func awaitingResult(cs *callState, ar invoke.ApprovalRequest) CallResult {
-	return CallResult{Status: StatusAwaiting, CallID: cs.id, Tool: clean(cs.tool), Effect: cs.effect, Approval: approvalMetadata(ar),
+	return CallResult{Status: StatusAwaiting, State: StateAwaitingApproval, CallID: cs.id, Tool: clean(cs.tool), Effect: cs.effect, Approval: approvalMetadata(ar),
 		Message: fmt.Sprintf("awaiting approval: a person must allow this %s call on their own approval prompt. This tool cannot approve it. The controller denies it if nobody answers within %ds. Poll %s with call_id %s.", cs.effect, ar.TimeoutSeconds, ResultTool, cs.id)}
 }
 
@@ -778,6 +884,7 @@ func (g *Gateway) finalOf(cs *callState) *CallResult {
 func (g *Gateway) run(ctx context.Context, cs *callState, req invoke.Request) {
 	res, err := g.Ctl.Invoke(ctx, req)
 	r := CallResult{CallID: cs.id, Tool: clean(cs.tool), Effect: cs.effect}
+	committed := ""
 	switch {
 	case err != nil:
 		var ie *invoke.Error
@@ -793,6 +900,8 @@ func (g *Gateway) run(ctx context.Context, cs *callState, req invoke.Request) {
 				r.Status = StatusDenied
 			case strings.HasPrefix(ie.Msg, "approval_timeout"):
 				r.Status = StatusApprovalTimeout
+			case strings.HasPrefix(ie.Msg, "cancelled"):
+				r.Status = StatusCancelled
 			}
 			r.Code, _, _ = strings.Cut(ie.Msg, ":")
 		}
@@ -803,10 +912,15 @@ func (g *Gateway) run(ctx context.Context, cs *callState, req invoke.Request) {
 		r.Status, r.Output = StatusOK, clean(res.Output)
 		r.Result, r.Grants, r.Provenance, r.Approval = cleanJSON(res.Result), cleanJSON(res.Grants), cleanJSON(res.Provenance), cleanJSON(res.Approval)
 		r.Isolated = res.Isolated
+		committed = clean(res.Committed)
+		if committed == "" {
+			committed = committedFromProvenance(res.Provenance)
+		}
 		if gated(cs.effect) && !approvedInteractively(res.Approval) {
 			r.Warning = "this " + cs.effect + " call ran without an interactive approval on record; the controller treated it as consented. It is already done."
 		}
 	}
+	r.State, r.Committed = stateForResult(r.Status, cs.effect, committed)
 	g.mu.Lock()
 	cs.finished = true
 	apReq := cs.req
@@ -815,7 +929,7 @@ func (g *Gateway) run(ctx context.Context, cs *callState, req invoke.Request) {
 		r.Approval = approvalMetadata(*apReq)
 	}
 	approvalReqID := approvalRequestID(apReq, r.Approval)
-	g.audit(TopicResult, map[string]any{"call_id": cs.id, "agent": agentFieldWithLabel(cs.agent, cs.label), "tool": cs.tool, "status": r.Status, "code": r.Code,
+	g.audit(TopicResult, map[string]any{"call_id": cs.id, "agent": agentFieldWithLabel(cs.agent, cs.label), "tool": cs.tool, "status": r.Status, "state": r.State, "committed": r.Committed, "code": r.Code,
 		"output": r.Output, "approval": json.RawMessage(orNull(r.Approval)), "approval_request_id": approvalReqID, "warning": r.Warning})
 	g.mu.Lock()
 	cs.final = &r
@@ -862,5 +976,5 @@ func (g *Gateway) lookup(raw json.RawMessage) CallResult {
 	if req != nil {
 		return awaitingResult(cs, *req)
 	}
-	return CallResult{Status: StatusRunning, CallID: cs.id, Tool: clean(cs.tool), Effect: cs.effect, Message: "still running"}
+	return CallResult{Status: StatusRunning, State: StateRunning, CallID: cs.id, Tool: clean(cs.tool), Effect: cs.effect, Message: "still running"}
 }

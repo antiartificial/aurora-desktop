@@ -148,6 +148,7 @@ type actRecord struct {
 	Inputs         []string        `json:"inputs"`
 	Args           json.RawMessage `json:"args"`
 	Isolated       *bool           `json:"isolated"`
+	Committed      string          `json:"committed"`
 	Grants         []actGrant      `json:"grants"`
 	Approval       *actApproval    `json:"approval"`
 	CapEpoch       string          `json:"cap_epoch"`
@@ -160,6 +161,7 @@ type actReply struct {
 	Output        string          `json:"output"`
 	Result        json.RawMessage `json:"result"`
 	Isolated      *bool           `json:"isolated"`
+	Committed     string          `json:"committed"`
 	Grants        []actGrant      `json:"grants"`
 	Approval      *actApproval    `json:"approval"`
 	NeedsApproval bool            `json:"needs_approval"`
@@ -175,8 +177,35 @@ type actInvokeReq struct {
 	App    string          `json:"app"`
 	Verb   string          `json:"verb"`
 	Input  string          `json:"input"`
+	Inputs []string        `json:"inputs"`
 	Output string          `json:"output"`
 	Args   json.RawMessage `json:"args"`
+}
+
+type actInvokeStarted struct {
+	RequestID string   `json:"request_id"`
+	App       string   `json:"app"`
+	Verb      string   `json:"verb"`
+	Domain    string   `json:"domain"`
+	Effect    string   `json:"effect"`
+	Inputs    []string `json:"inputs"`
+	State     string   `json:"state"`
+	TS        string   `json:"ts"`
+}
+
+type actInvokeCancelled struct {
+	RequestID       string `json:"request_id"`
+	App             string `json:"app"`
+	Verb            string `json:"verb"`
+	Domain          string `json:"domain"`
+	Effect          string `json:"effect"`
+	State           string `json:"state"`
+	ElapsedMS       int64  `json:"elapsed_ms"`
+	Clean           bool   `json:"clean"`
+	CancelSemantics string `json:"cancel_semantics"`
+	Committed       string `json:"committed"`
+	Note            string `json:"note"`
+	TS              string `json:"ts"`
 }
 
 type actDecided struct {
@@ -220,18 +249,22 @@ type approvalState struct {
 }
 
 type invocation struct {
-	n        int
-	req      ent
-	rq       actInvokeReq
-	reply    *ent
-	rp       actReply
-	prov     *ent // provenance.created event
-	pv       actRecord
-	approval *approvalState
-	how      string // how the approval was linked
-	warns    []string
-	gestures int
-	provHow  string
+	n         int
+	req       ent
+	rq        actInvokeReq
+	started   *ent // invoke.started event
+	st        actInvokeStarted
+	cancelled *ent // invoke.cancelled event
+	cn        actInvokeCancelled
+	reply     *ent
+	rp        actReply
+	prov      *ent // provenance.created event
+	pv        actRecord
+	approval  *approvalState
+	how       string // how the approval was linked
+	warns     []string
+	gestures  int
+	provHow   string
 }
 
 // capPayload is a bus.cap.* event payload. All of it was written by busd from
@@ -338,6 +371,32 @@ func correlate(entries []proto.Envelope) *timeline {
 		iv.reply = &ent{i, e}
 		decode(e, &iv.rp)
 		t.take(i)
+	}
+	// invoke.started and invoke.cancelled lifecycle events, by request_id
+	for i, e := range entries {
+		if e.Kind != proto.KindEvent {
+			continue
+		}
+		switch e.Topic {
+		case "invoke.started":
+			var st actInvokeStarted
+			if !t.isController(e.From) || !decode(e, &st) || st.RequestID == "" {
+				continue
+			}
+			if iv := byID[st.RequestID]; iv != nil && iv.started == nil {
+				iv.started, iv.st = &ent{i, e}, st
+				t.take(i)
+			}
+		case "invoke.cancelled":
+			var cn actInvokeCancelled
+			if !t.isController(e.From) || !decode(e, &cn) || cn.RequestID == "" {
+				continue
+			}
+			if iv := byID[cn.RequestID]; iv != nil && iv.cancelled == nil {
+				iv.cancelled, iv.cn = &ent{i, e}, cn
+				t.take(i)
+			}
+		}
 	}
 	// approval traffic, by request id
 	decideByID := map[string]*approvalState{}
@@ -717,9 +776,17 @@ type step struct {
 func (iv *invocation) status() string {
 	switch {
 	case iv.reply == nil:
+		if iv.cancelled != nil {
+			return "CANCELLED"
+		}
+		if iv.started != nil {
+			return "RUNNING (no reply in log)"
+		}
 		return "NO REPLY IN LOG"
 	case iv.reply.e.Kind == proto.KindError || !iv.rp.OK:
 		switch iv.rp.Code {
+		case "cancelled":
+			return "CANCELLED"
 		case "approval_denied":
 			return "DENIED"
 		case "approval_timeout":
@@ -823,8 +890,45 @@ func (t *timeline) renderInvoke(b *strings.Builder, iv *invocation, sm *summary)
 	if len(iv.rq.Args) > 0 && string(iv.rq.Args) != "null" {
 		args = "  args " + short(string(iv.rq.Args))
 	}
+	inDisplay := dash(iv.rq.Input)
+	if len(iv.rq.Inputs) > 0 {
+		var ins []string
+		for _, p := range iv.rq.Inputs {
+			ins = append(ins, short(p))
+		}
+		inDisplay = strings.Join(ins, ", ")
+	}
 	add(iv.req.i, req, fmt.Sprintf("ASKED by %s (stamped by busd): %s %s%s", dash(req.From), dash(iv.rq.App), dash(iv.rq.Verb), args),
-		fmt.Sprintf("input %s  output %s", dash(iv.rq.Input), dash(iv.rq.Output)))
+		fmt.Sprintf("input %s  output %s", inDisplay, dash(iv.rq.Output)))
+
+	if iv.started != nil {
+		st := iv.st
+		ls := []string{fmt.Sprintf("STARTED in domain %s (effect %s, state running)", dash(st.Domain), dash(st.Effect))}
+		if len(st.Inputs) > 0 {
+			var ins []string
+			for _, p := range st.Inputs {
+				ins = append(ins, short(p))
+			}
+			ls = append(ls, "inputs "+strings.Join(ins, ", "))
+		}
+		add(iv.started.i, iv.started.e, ls...)
+	}
+
+	if iv.cancelled != nil {
+		cn := iv.cn
+		kind := "clean"
+		if !cn.Clean {
+			kind = "partial / not undone"
+		}
+		ls := []string{fmt.Sprintf("CANCELLED after %dms (%s: %s)", cn.ElapsedMS, kind, dash(cn.CancelSemantics))}
+		if cn.Note != "" {
+			ls = append(ls, short(cn.Note))
+		}
+		if cn.Committed == "external" {
+			ls = append(ls, "committed: external (cannot undo)")
+		}
+		add(iv.cancelled.i, iv.cancelled.e, ls...)
+	}
 
 	ap := iv.approval
 	if ap != nil {
@@ -843,6 +947,9 @@ func (t *timeline) renderInvoke(b *strings.Builder, iv *invocation, sm *summary)
 			r := ap.requested
 			ls := []string{fmt.Sprintf("APPROVAL REQUESTED %s: %s verb %s (%s)", short(ap.id), strings.ToUpper(dash(r.Effect)), dash(r.Verb), dash(r.App)),
 				fmt.Sprintf("domain %s %s", dash(shown), trust)}
+			if r.EffectPreview != "" {
+				ls = append(ls, "preview: "+short(r.EffectPreview))
+			}
 			ls = append(ls, extra...)
 			for _, g := range r.Grants {
 				ls = append(ls, fmt.Sprintf("asks for %-2s %-8s %s", short(g.Mode), short(g.Source), short(g.Path)))
@@ -976,10 +1083,30 @@ func (t *timeline) renderInvoke(b *strings.Builder, iv *invocation, sm *summary)
 	if len(gs) == 0 {
 		gs = iv.pv.Grants
 	}
-	if iv.reply == nil {
+	if iv.reply == nil && iv.cancelled == nil {
 		flag("the request has no reply in the log: still running, or the controller died; any grants it made are unaccounted for")
 	}
+	if iv.cancelled != nil {
+		if iv.cn.Clean {
+			note("cancelled cleanly (%s): %s", dash(iv.cn.CancelSemantics), dash(iv.cn.Note))
+		} else {
+			flag("cancelled without undo (%s): %s", dash(iv.cn.CancelSemantics), dash(iv.cn.Note))
+		}
+		if iv.cn.Committed == "external" {
+			flag("committed: external (cannot undo)")
+		}
+	}
 	if iv.reply != nil && iv.rp.OK {
+		committed := iv.rp.Committed
+		if committed == "" {
+			committed = iv.pv.Committed
+		}
+		switch committed {
+		case "external":
+			note("committed: external (cannot undo)")
+		case "local":
+			note("committed: local")
+		}
 		iso := iv.rp.Isolated
 		if iso == nil {
 			iso = iv.pv.Isolated
@@ -1104,7 +1231,13 @@ func (t *timeline) renderApprovalOrphan(b *strings.Builder, a *approvalState, sm
 
 // controllerOnly are the topics only the controller may publish; the bus does
 // not enforce that, so a copy from anyone else is shown as untrusted.
-var controllerOnly = map[string]bool{"provenance.created": true, "approval.requested": true, "approval.decided": true}
+var controllerOnly = map[string]bool{
+	"provenance.created": true,
+	"approval.requested": true,
+	"approval.decided":   true,
+	"invoke.started":     true,
+	"invoke.cancelled":   true,
+}
 
 // renderRest prints every entry the correlation did not claim. Request/reply
 // pairs are folded onto one line; nothing is omitted.

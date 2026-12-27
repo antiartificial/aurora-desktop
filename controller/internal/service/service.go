@@ -279,6 +279,18 @@ func (s *Service) dispatch(req proto.Envelope) (out any, e *invoke.Error) {
 				}
 			}
 		}
+	case "registry.cancel@v1":
+		// Stopping a running verb is the session user's to call, like registry.stop@v1.
+		if !mayDecide(req.From) {
+			return nil, &invoke.Error{Code: "not_permitted", Msg: "registry.cancel@v1 may only be called from the session socket", Detail: "caller " + req.From + " is not the session user"}
+		}
+		if s.Inv == nil {
+			return nil, &invoke.Error{Code: "cancel_unavailable", Msg: "the controller has no invoker"}
+		}
+		var q invoke.CancelRequest
+		if e = decode(req, &q); e == nil {
+			out, e = cancelResult(s.Inv.Cancel(context.Background(), q.RequestID))
+		}
 	case "ui.act@v1":
 		// One surface action, run only when the app holds every grant it
 		// declares. The gate and its reasoning are in act.go.
@@ -286,7 +298,7 @@ func (s *Service) dispatch(req proto.Envelope) (out any, e *invoke.Error) {
 	case "registry.invoke@v1":
 		var q contract.Request
 		if e = decode(req, &q); e == nil {
-			out, e = invokeResult(s.Inv.Invoke(context.Background(), q))
+			out, e = invokeResult(s.Inv.InvokeWithID(context.Background(), req.ID, q))
 		}
 	case "registry.export@v1":
 		return s.export(req)
@@ -308,6 +320,13 @@ func launchResult(r *invoke.LaunchResult, e *invoke.Error) (any, *invoke.Error) 
 }
 
 func invokeResult(r *invoke.Result, e *invoke.Error) (any, *invoke.Error) {
+	if e != nil {
+		return nil, e
+	}
+	return r, nil
+}
+
+func cancelResult(r *invoke.CancelResult, e *invoke.Error) (any, *invoke.Error) {
 	if e != nil {
 		return nil, e
 	}
@@ -373,11 +392,12 @@ func (s *Service) listApps() any {
 }
 
 type verbInfo struct {
-	Name    string          `json:"name"`
-	App     string          `json:"app"`
-	Effect  manifest.Effect `json:"effect"`
-	Accepts []string        `json:"accepts"`
-	Summary string          `json:"summary"`
+	Name        string          `json:"name"`
+	App         string          `json:"app"`
+	Effect      manifest.Effect `json:"effect"`
+	Cardinality string          `json:"cardinality,omitempty"`
+	Accepts     []string        `json:"accepts"`
+	Summary     string          `json:"summary"`
 	// Default and Group are the manifest's, passed on unchanged. Group is
 	// presentation only; Effect is the authority signal.
 	Default bool   `json:"default,omitempty"`
@@ -396,7 +416,7 @@ func (s *Service) listVerbs(accepts string) any {
 			if acc == nil {
 				acc = []string{}
 			}
-			list = append(list, verbInfo{v.Name, a.ID(), v.Effect, acc, v.Summary, v.Default, v.Group})
+			list = append(list, verbInfo{v.Name, a.ID(), v.Effect, v.Cardinality, acc, v.Summary, v.Default, v.Group})
 		}
 	}
 	return map[string]any{"verbs": list}
@@ -488,11 +508,15 @@ func (s *Service) describe(appID, verb string) (any, *invoke.Error) {
 	if err != nil {
 		return nil, &invoke.Error{Code: "bad_surface", Msg: "app " + appID + " has no drawable surface", Detail: err.Error()}
 	}
-	return map[string]any{
+	desc := map[string]any{
 		"app": appID, "verb": v.Name, "effect": v.Effect, "summary": v.Summary,
 		"accepts": acc, "input": nz(v.Input), "output": nz(v.Output), "capabilities": caps,
 		"surface": json.RawMessage(sb),
-	}, nil
+	}
+	if v.Cardinality != "" {
+		desc["cardinality"] = v.Cardinality
+	}
+	return desc, nil
 }
 
 // verify serves registry.verify@v1 {"record": <provenance record>}: it asks

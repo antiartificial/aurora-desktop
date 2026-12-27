@@ -99,6 +99,7 @@ type wireRequest struct {
 	DomainIdentity string          `json:"domain_identity"`
 	Verb           string          `json:"verb"`
 	Effect         string          `json:"effect"`
+	EffectPreview  string          `json:"effect_preview,omitempty"`
 	Grants         []wireGrant     `json:"grants"`
 	Args           json.RawMessage `json:"args"`
 	Changes        []string        `json:"changes,omitempty"`
@@ -270,7 +271,7 @@ func (c *CompositorPrompt) Ask(ctx context.Context, req ApprovalRequest, wait ti
 		return nil, fmt.Errorf("ordinary approval prompt cannot contain catalog review page data")
 	}
 	w := wireRequest{V: 1, Op: op, RequestID: req.RequestID, App: req.App, Domain: req.DomainName, DomainIdentity: req.Domain, Verb: req.Verb,
-		Effect: string(req.Effect), Args: req.Args, Changes: req.Changes, ChangeLabels: req.ChangeLabels,
+		Effect: string(req.Effect), EffectPreview: req.EffectPreview, Args: req.Args, Changes: req.Changes, ChangeLabels: req.ChangeLabels,
 		ChangePage: req.ChangePage, ChangePages: req.ChangePages, ManifestDigest: req.ManifestDigest, TimeoutMS: wait.Milliseconds()}
 	for _, g := range req.Grants {
 		w.Grants = append(w.Grants, wireGrant{g.Path, g.Mode, g.Source})

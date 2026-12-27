@@ -262,6 +262,11 @@ func (v *validator) verbs() {
 		if !validEffects[vb.Effect] {
 			v.add(f+".effect", "verb", i, "effect", `unknown effect class %q (want read, write, destructive or external)`, vb.Effect)
 		}
+		switch vb.Cardinality {
+		case "", CardinalityOne, CardinalityMany:
+		default:
+			v.add(f+".cardinality", "verb", i, "cardinality", `unknown cardinality %q (want "one" or "many")`, vb.Cardinality)
+		}
 		if (vb.Effect == EffectExternal || vb.Effect == EffectDestructive) && len(vb.Capabilities) == 0 {
 			v.add(f+".capabilities", "verb", i, "effect", "a %s verb must declare the capabilities it needs", vb.Effect)
 		}

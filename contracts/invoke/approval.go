@@ -34,6 +34,7 @@ type ApprovalRequest struct {
 	DomainClaim    string          `json:"domain_claim"`
 	Verb           string          `json:"verb"`
 	Effect         string          `json:"effect"`
+	EffectPreview  string          `json:"effect_preview,omitempty"`
 	Grants         []ApprovalGrant `json:"grants"`
 	Args           json.RawMessage `json:"args"`
 	TimeoutSeconds int             `json:"timeout_seconds"`

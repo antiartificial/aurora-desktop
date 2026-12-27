@@ -34,8 +34,9 @@ type Result struct {
 	OK       bool            `json:"ok"`
 	Output   string          `json:"output,omitempty"`
 	Result   json.RawMessage `json:"result,omitempty"`
-	Isolated bool            `json:"isolated"`
-	Grants   []prov.Grant    `json:"grants"`
+	Isolated bool         `json:"isolated"`
+	Committed string      `json:"committed,omitempty"`
+	Grants   []prov.Grant `json:"grants"`
 	// NeedsApproval is set when approval was required and given (the verb is
 	// external/destructive and a grant was not ambient). Approval says how.
 	NeedsApproval bool `json:"needs_approval,omitempty"`
@@ -113,6 +114,9 @@ type Invoker struct {
 	regMu      sync.Mutex
 	registered map[string]string // domain name -> identity registered with the bus
 	locks      map[string]*sync.Mutex
+
+	activeMu sync.Mutex
+	active   map[string]*activeInvoke
 }
 
 func (iv *Invoker) logf(f string, a ...any) {
@@ -157,15 +161,26 @@ func DomainName(appID string) string {
 
 // Invoke runs one verb.
 func (iv *Invoker) Invoke(ctx context.Context, req contract.Request) (*Result, *Error) {
+	return iv.InvokeWithID(ctx, "", req)
+}
+
+// InvokeWithID runs one verb tagged with requestID for lifecycle events
+// (invoke.started / invoke.cancelled) and cancellation (registry.cancel@v1).
+// When requestID is empty, a fresh random id is minted.
+func (iv *Invoker) InvokeWithID(ctx context.Context, requestID string, req contract.Request) (*Result, *Error) {
 	iv.catalogMu.RLock()
 	defer iv.catalogMu.RUnlock()
-	return iv.invoke(ctx, req)
+	return iv.invokeWithID(ctx, requestID, req)
 }
 
 // invoke is Invoke with the catalog read gate already held. Compound operations such as an
 // approved dropped-file preview use it so the manifest checked before prompting remains the one
 // used when the decoder runs.
 func (iv *Invoker) invoke(ctx context.Context, req contract.Request) (*Result, *Error) {
+	return iv.invokeWithID(ctx, "", req)
+}
+
+func (iv *Invoker) invokeWithID(ctx context.Context, requestID string, req contract.Request) (*Result, *Error) {
 	if req.GatewayCallID != "" && !gatewayCallIDPattern.MatchString(req.GatewayCallID) {
 		return nil, fail("bad_request", "gateway_call_id must be a 32-character lowercase hexadecimal id", "")
 	}
@@ -184,13 +199,15 @@ func (iv *Invoker) invoke(ctx context.Context, req contract.Request) (*Result, *
 	}
 	writes := verb.Effect != manifest.EffectRead
 	succeeded := false
-	input, output, e := checkPaths(req, verb, writes)
+	inputs, output, outputIsDir, e := checkPaths(req, verb, writes)
 	if e != nil {
 		return nil, e
 	}
 	if len(verb.Accepts) > 0 {
-		if t := sniffMIME(input); t != "" && !acceptsMIME(verb.Accepts, t) {
-			return nil, fail("unsupported_type", "%s does not accept %s", fmt.Sprintf("input %s; accepts %v", input, verb.Accepts), req.Verb, t)
+		for _, in := range inputs {
+			if t := sniffMIME(in); t != "" && !acceptsMIME(verb.Accepts, t) {
+				return nil, fail("unsupported_type", "%s does not accept %s", fmt.Sprintf("input %s; accepts %v", in, verb.Accepts), req.Verb, t)
+			}
 		}
 	}
 	if err := checkArgs(verb.Input, req.Args); err != nil {
@@ -206,13 +223,22 @@ func (iv *Invoker) invoke(ctx context.Context, req contract.Request) (*Result, *
 	}
 	argsJSON, _ := json.Marshal(args)
 	argv := []string{"--verb", req.Verb}
+	firstInput := ""
+	if len(inputs) > 0 {
+		firstInput = inputs[0]
+	}
+	var stdinInputs []string
+	if len(inputs) > 1 || verb.Cardinality == manifest.CardinalityMany {
+		stdinInputs = inputs
+	}
 	stdin, _ := json.Marshal(struct {
 		Input  string                     `json:"input,omitempty"`
+		Inputs []string                   `json:"inputs,omitempty"`
 		Output string                     `json:"output,omitempty"`
 		Args   map[string]json.RawMessage `json:"args"`
-	}{input, output, args})
+	}{firstInput, stdinInputs, output, args})
 
-	grants := iv.planGrants(app.Manifest, verb, input, output)
+	grants := iv.planGrants(app.Manifest, verb, inputs, output)
 	redeem, e := iv.checkTickets(req, app.ID(), grants)
 	if e != nil {
 		return nil, e
@@ -238,13 +264,25 @@ func (iv *Invoker) invoke(ctx context.Context, req contract.Request) (*Result, *
 		return nil, e
 	}
 
-	l := iv.domainLock(DomainName(app.ID()))
+	dname := DomainName(app.ID())
+	l := iv.domainLock(dname)
 	l.Lock()
 	defer l.Unlock()
+
+	var active *activeInvoke
+	defer func() {
+		if active != nil {
+			iv.unregisterActive(active.requestID)
+			close(active.done)
+		}
+	}()
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
 	if iv.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, iv.Timeout)
-		defer cancel()
+		var timeoutCancel context.CancelFunc
+		runCtx, timeoutCancel = context.WithTimeout(runCtx, iv.Timeout)
+		defer timeoutCancel()
 	}
 
 	if e := iv.bindUIGrants(app, grants); e != nil {
@@ -253,7 +291,7 @@ func (iv *Invoker) invoke(ctx context.Context, req contract.Request) (*Result, *
 	cs := iv.mintCaps(grants)
 	defer cs.release(iv.logf)
 
-	if writes {
+	if writes && !outputIsDir {
 		created, e := prepareOutput(output)
 		if e != nil {
 			return nil, e
@@ -266,9 +304,36 @@ func (iv *Invoker) invoke(ctx context.Context, req contract.Request) (*Result, *
 			}()
 		}
 	}
+
+	if requestID == "" {
+		requestID = newID()
+	}
+	runDomain := ""
+	if iv.Runner.Available() == nil {
+		runDomain = dname
+	}
+	active = &activeInvoke{
+		requestID:   requestID,
+		cancel:      runCancel,
+		domain:      runDomain,
+		app:         app.ID(),
+		verb:        req.Verb,
+		effect:      string(verb.Effect),
+		outputPath:  output,
+		outputIsDir: outputIsDir,
+		startedAt:   time.Now(),
+		done:        make(chan struct{}),
+	}
+	iv.registerActive(active)
+	iv.publishInvokeStarted(active, inputs)
+
 	var ident domIdent
-	res, isolated, e := iv.execute(ctx, app, exe, argv, stdin, grants, &ident,
+	res, isolated, e := iv.execute(runCtx, app, exe, argv, stdin, grants, &ident,
 		iv.RequireIsolation || verb.RequireIsolation)
+	if active.finishOrCancel() {
+		cres := iv.finalizeCancelled(active)
+		return nil, fail("cancelled", "%s was cancelled", cres.Note, req.Verb)
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -281,18 +346,29 @@ func (iv *Invoker) invoke(ctx context.Context, req contract.Request) (*Result, *
 	} else {
 		reported = rep
 	}
-	out := &Result{OK: true, Isolated: isolated, Grants: grants, CapNote: cs.note, NeedsApproval: approval != nil && approval.Required, Approval: approval, Log: tail(res.Stderr)}
+	committed := prov.CommittedForEffect(string(verb.Effect))
+	out := &Result{OK: true, Isolated: isolated, Committed: committed, Grants: grants, CapNote: cs.note, NeedsApproval: approval != nil && approval.Required, Approval: approval, Log: tail(res.Stderr)}
 	if t := bytes.TrimSpace(res.Stdout); len(t) > 0 && json.Valid(t) {
 		out.Result = json.RawMessage(t)
 	}
 	if !writes {
 		return out, nil
 	}
-	if st, err := os.Stat(output); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-		return nil, fail("no_output", "%s finished but wrote no file at %s", tail(res.Stderr), req.Verb, output)
+	if outputIsDir {
+		if st, err := os.Lstat(output); err != nil || !st.IsDir() {
+			return nil, fail("no_output", "%s finished but output directory %s is unusable", tail(res.Stderr), req.Verb, output)
+		}
+	} else {
+		if st, err := os.Stat(output); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+			return nil, fail("no_output", "%s finished but wrote no file at %s", tail(res.Stderr), req.Verb, output)
+		}
 	}
-	rec := prov.Record{File: output, App: app.ID(), Verb: req.Verb, Inputs: []string{input},
-		Domain: ident.ID, DomainAttested: ident.Attested, Args: argsJSON, Isolated: isolated, Grants: grants, Approval: approval, CapEpoch: cs.epoch, CapNote: cs.note, Reported: reported, TS: iv.clock.Now().String()}
+	recInputs := inputs
+	if len(recInputs) == 0 {
+		recInputs = []string{""}
+	}
+	rec := prov.Record{File: output, App: app.ID(), Verb: req.Verb, Inputs: recInputs,
+		Domain: ident.ID, DomainAttested: ident.Attested, Args: argsJSON, Isolated: isolated, Committed: committed, Grants: grants, Approval: approval, CapEpoch: cs.epoch, CapNote: cs.note, Reported: reported, TS: iv.clock.Now().String()}
 	set := iv.SetProvenance
 	if set == nil {
 		set = prov.Write
@@ -309,49 +385,67 @@ func (iv *Invoker) invoke(ctx context.Context, req contract.Request) (*Result, *
 	return out, nil
 }
 
-// checkPaths canonicalises input and output and checks they are usable. The
+// checkPaths canonicalises inputs and output and checks they are usable. The
 // output is its resolved directory plus its base name; a base name that is
-// itself a symlink or a directory is refused, so the one granted file is the
-// file the caller named and not wherever a link points.
-
-func checkPaths(req contract.Request, verb manifest.Verb, writes bool) (input, output string, e *Error) {
-	if req.Input != "" || len(verb.Accepts) > 0 {
-		if !filepath.IsAbs(req.Input) {
-			return "", "", fail("bad_request", "input must be an absolute path", "got "+req.Input)
+// itself a symlink is refused, so the granted path is the one the caller named
+// and not wherever a link points. Batch verbs (cardinality = "many") may also
+// target an existing real output directory.
+func checkPaths(req contract.Request, verb manifest.Verb, writes bool) (inputs []string, output string, outputIsDir bool, e *Error) {
+	rawInputs := req.AllInputs()
+	if len(rawInputs) > 1 && verb.Cardinality != manifest.CardinalityMany {
+		return nil, "", false, fail("too_many_inputs", "%s accepts at most one input (got %d)", fmt.Sprintf("verb %s has cardinality %q", req.Verb, verb.EffectiveCardinality()), req.Verb, len(rawInputs))
+	}
+	if len(rawInputs) == 0 && len(verb.Accepts) > 0 {
+		return nil, "", false, fail("bad_request", "input must be an absolute path", "got ")
+	}
+	seen := make(map[string]bool, len(rawInputs))
+	for _, rawIn := range rawInputs {
+		if !filepath.IsAbs(rawIn) {
+			return nil, "", false, fail("bad_request", "input must be an absolute path", "got "+rawIn)
 		}
-		p, err := filepath.EvalSymlinks(req.Input)
+		p, err := filepath.EvalSymlinks(rawIn)
 		if err != nil {
-			return "", "", fail("bad_input", "cannot read input", err.Error())
+			return nil, "", false, fail("bad_input", "cannot read input", err.Error())
 		}
 		if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
-			return "", "", fail("bad_input", "input is not a regular file", p)
+			return nil, "", false, fail("bad_input", "input is not a regular file", p)
 		}
-		input = p
+		if seen[p] {
+			return nil, "", false, fail("bad_request", "duplicate input path", p)
+		}
+		seen[p] = true
+		inputs = append(inputs, p)
 	}
 	if !writes {
 		if req.Output != "" {
-			return "", "", fail("bad_request", "%s is a read verb and takes no output", "", req.Verb)
+			return nil, "", false, fail("bad_request", "%s is a read verb and takes no output", "", req.Verb)
 		}
-		return input, "", nil
+		return inputs, "", false, nil
 	}
 	if !filepath.IsAbs(req.Output) {
-		return "", "", fail("bad_request", "%s writes a file: output must be an absolute path", "got "+req.Output, req.Verb)
+		return nil, "", false, fail("bad_request", "%s writes a file: output must be an absolute path", "got "+req.Output, req.Verb)
 	}
 	dir, err := filepath.EvalSymlinks(filepath.Dir(req.Output))
 	if err != nil {
-		return "", "", fail("bad_output", "output directory unusable", err.Error())
+		return nil, "", false, fail("bad_output", "output directory unusable", err.Error())
 	}
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		return "", "", fail("bad_output", "output directory is not a directory", dir)
+		return nil, "", false, fail("bad_output", "output directory is not a directory", dir)
 	}
 	output = filepath.Join(dir, filepath.Base(req.Output))
-	if st, err := os.Lstat(output); err == nil && !st.Mode().IsRegular() {
-		return "", "", fail("bad_output", "output exists and is not a regular file (symlinks are refused)", output)
+	if st, err := os.Lstat(output); err == nil {
+		if st.IsDir() && verb.Cardinality == manifest.CardinalityMany {
+			outputIsDir = true
+		} else if !st.Mode().IsRegular() {
+			return nil, "", false, fail("bad_output", "output exists and is not a regular file (symlinks are refused)", output)
+		}
 	}
-	if output == input {
-		return "", "", fail("bad_request", "output must differ from input", "")
+	for _, in := range inputs {
+		if output == in {
+			return nil, "", false, fail("bad_request", "output must differ from input", "")
+		}
 	}
-	return input, output, nil
+	return inputs, output, outputIsDir, nil
 }
 
 func tail(b []byte) string {

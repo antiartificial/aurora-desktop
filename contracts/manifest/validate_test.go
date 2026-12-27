@@ -170,3 +170,21 @@ func TestRoundTripCoversEverySection(t *testing.T) {
 		t.Fatalf("lumen should exercise every section: %+v", m)
 	}
 }
+
+func TestVerbCardinalityValidation(t *testing.T) {
+	m := mustLoad(t, baseTOML)
+	if m.Verbs[0].Cardinality != "" || m.Verbs[0].EffectiveCardinality() != CardinalityOne {
+		t.Fatalf("default cardinality: %+v", m.Verbs[0])
+	}
+	for _, card := range []string{"one", "many"} {
+		src := strings.Replace(baseTOML, `effect = "read"`, "effect = \"read\"\ncardinality = \""+card+"\"", 1)
+		m := mustLoad(t, src)
+		if m.Verbs[0].Cardinality != card || m.Verbs[0].EffectiveCardinality() != card {
+			t.Fatalf("cardinality %s: got %q / %q", card, m.Verbs[0].Cardinality, m.Verbs[0].EffectiveCardinality())
+		}
+	}
+	for _, bad := range []string{"all", "two", "MANY"} {
+		src := strings.Replace(baseTOML, `effect = "read"`, "effect = \"read\"\ncardinality = \""+bad+"\"", 1)
+		wantErr(t, src, "cardinality", `unknown cardinality`)
+	}
+}

@@ -25,6 +25,85 @@ const TopicExported = "provenance.exported"
 // so no domain connection hears it.
 const TopicHeld = "provenance.grant.held"
 
+// TopicInvokeStarted is published right before an invoke begins executing.
+const TopicInvokeStarted = "invoke.started"
+
+// TopicInvokeCancelled is published when a running invoke is cancelled.
+const TopicInvokeCancelled = "invoke.cancelled"
+
+// Action lifecycle states (docs/future-directions.md §3.2).
+const (
+	StateProposed          = "proposed"
+	StateRunning           = "running"
+	StateCompleted         = "completed"
+	StateFailed            = "failed"
+	StateCancelled         = "cancelled"
+	StateCommittedExternal = "committed_external"
+)
+
+// CommittedForEffect returns how a completed verb's effect is committed:
+// "external" for external verbs, "local" for local write/destructive verbs,
+// and "" for read-only verbs.
+func CommittedForEffect(effect string) string {
+	switch effect {
+	case "external":
+		return "external"
+	case "write", "destructive":
+		return "local"
+	default:
+		return ""
+	}
+}
+
+// CancelSemantics classifies what cancelling a running verb can guarantee
+// (docs/future-directions.md §3.3). Cancelling is never confused with undoing.
+func CancelSemantics(effect string, outputIsDir bool) string {
+	switch effect {
+	case "read":
+		return "free"
+	case "write":
+		if outputIsDir {
+			return "partial_dir"
+		}
+		return "clean_discard"
+	case "destructive":
+		return "irreversible_local"
+	case "external":
+		return "irreversible_external"
+	default:
+		return "irreversible_external"
+	}
+}
+
+// InvokeStartedEvent is published on TopicInvokeStarted right before execution.
+type InvokeStartedEvent struct {
+	RequestID string   `json:"request_id"`
+	App       string   `json:"app"`
+	Verb      string   `json:"verb"`
+	Domain    string   `json:"domain,omitempty"`
+	Effect    string   `json:"effect"`
+	Inputs    []string `json:"inputs,omitempty"`
+	State     string   `json:"state"`
+	TS        string   `json:"ts"`
+}
+
+// InvokeCancelledEvent is published on TopicInvokeCancelled when a running
+// invoke is stopped via registry.cancel@v1.
+type InvokeCancelledEvent struct {
+	RequestID       string `json:"request_id"`
+	App             string `json:"app"`
+	Verb            string `json:"verb"`
+	Domain          string `json:"domain,omitempty"`
+	Effect          string `json:"effect"`
+	State           string `json:"state"`
+	ElapsedMS       int64  `json:"elapsed_ms"`
+	Clean           bool   `json:"clean"`
+	CancelSemantics string `json:"cancel_semantics"`
+	Committed       string `json:"committed,omitempty"`
+	Note            string `json:"note"`
+	TS              string `json:"ts"`
+}
+
 // How a grant was authorised.
 const (
 	// SourceAmbient: covered by a capability the app's manifest declares
@@ -219,6 +298,7 @@ type Record struct {
 	Inputs         []string        `json:"inputs"`
 	Args           json.RawMessage `json:"args"`
 	Isolated       bool            `json:"isolated"`
+	Committed      string          `json:"committed,omitempty"`
 	Grants         []Grant         `json:"grants"`
 	Approval       *Approval       `json:"approval,omitempty"`
 	// CapEpoch is the id of a handle the controller minted when it connected

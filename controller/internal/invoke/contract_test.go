@@ -42,12 +42,13 @@ func fullResult() *Result {
 	return &Result{
 		OK: true, Output: "/out/o.png", Result: json.RawMessage(`{"width":1}`),
 		Isolated:      true,
+		Committed:     "external",
 		Grants:        []prov.Grant{{Path: "/in.png", Mode: "ro", Source: "ambient", Cap: "cap:aa"}},
 		NeedsApproval: true,
 		Approval:      &prov.Approval{Required: true, Route: "interactive", Decision: "allow", RequestID: "r1", At: "2026-01-01T00:00:00Z"},
 		CapNote:       "note", Log: "stderr tail",
 		Provenance: &prov.Record{File: "/out/o.png", App: "org.aurora.demo", Verb: "copy@v1",
-			Inputs: []string{"/in.png"}, Args: json.RawMessage(`{}`), Isolated: true},
+			Inputs: []string{"/in.png"}, Args: json.RawMessage(`{}`), Isolated: true, Committed: "external"},
 	}
 }
 
@@ -57,7 +58,7 @@ func fullResult() *Result {
 // field — not to re-run with the new name.
 func TestResultFieldSetsAreAccountedFor(t *testing.T) {
 	// Shared: the same key, read at both fidelities.
-	shared := []string{"approval", "grants", "isolated", "ok", "output", "provenance", "result"}
+	shared := []string{"approval", "committed", "grants", "isolated", "ok", "output", "provenance", "result"}
 	// Server only: a client has no use for these, and they are not in
 	// contract.Result on purpose.
 	serverOnly := []string{"cap_note", "log", "needs_approval"}
@@ -73,6 +74,7 @@ func TestResultFieldSetsAreAccountedFor(t *testing.T) {
 
 	iso := true
 	full := contract.Result{OK: true, Output: "o", Result: json.RawMessage(`{}`), Isolated: &iso,
+		Committed:  "external",
 		Provenance: json.RawMessage(`{}`), Grants: json.RawMessage(`[]`), Approval: json.RawMessage(`{}`),
 		Error: "e", Detail: "d"}
 	want = append(append([]string{}, shared...), clientOnly...)
@@ -103,6 +105,8 @@ func TestContractReadsEveryFieldItClaims(t *testing.T) {
 		t.Error("result did not survive")
 	case got.Isolated == nil || !*got.Isolated:
 		t.Errorf("isolated did not survive: %v", got.Isolated)
+	case got.Committed != "external":
+		t.Errorf("committed did not survive: %q", got.Committed)
 	case len(got.Grants) == 0:
 		t.Error("grants did not survive")
 	case len(got.Approval) == 0:

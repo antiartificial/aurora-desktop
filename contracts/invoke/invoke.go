@@ -85,11 +85,12 @@ type App struct {
 
 // Verb is one entry of registry.verbs@v1.
 type Verb struct {
-	Name    string   `json:"name"`
-	App     string   `json:"app"`
-	Effect  string   `json:"effect"`
-	Accepts []string `json:"accepts"`
-	Summary string   `json:"summary"`
+	Name        string   `json:"name"`
+	App         string   `json:"app"`
+	Effect      string   `json:"effect"`
+	Cardinality string   `json:"cardinality,omitempty"`
+	Accepts     []string `json:"accepts"`
+	Summary     string   `json:"summary"`
 	// Default and Group come from the manifest. Group is presentation only.
 	Default bool   `json:"default,omitempty"`
 	Group   string `json:"group,omitempty"`
@@ -103,12 +104,13 @@ func (v Verb) NeedsApproval() bool { return Gated(v.Effect) }
 // of argument name to either a type string ("int", "int?") or an object
 // {"type","default","description"}.
 type Description struct {
-	App     string                     `json:"app"`
-	Verb    string                     `json:"verb"`
-	Effect  string                     `json:"effect"`
-	Summary string                     `json:"summary"`
-	Input   map[string]json.RawMessage `json:"input"`
-	Output  map[string]json.RawMessage `json:"output"`
+	App         string                     `json:"app"`
+	Verb        string                     `json:"verb"`
+	Effect      string                     `json:"effect"`
+	Cardinality string                     `json:"cardinality,omitempty"`
+	Summary     string                     `json:"summary"`
+	Input       map[string]json.RawMessage `json:"input"`
+	Output      map[string]json.RawMessage `json:"output"`
 }
 
 // Request is the request of registry.invoke@v1. It is the one Go shape of
@@ -123,20 +125,43 @@ type Request struct {
 	App    string                     `json:"app"`
 	Verb   string                     `json:"verb"`
 	Input  string                     `json:"input"`
+	Inputs []string                   `json:"inputs,omitempty"`
 	Args   map[string]json.RawMessage `json:"args,omitempty"`
 	Output string                     `json:"output,omitempty"`
 	// GatewayCallID correlates a gated agent call with its controller approval
 	// event. It is informational and never participates in access decisions.
 	GatewayCallID string `json:"gateway_call_id,omitempty"`
-	// Tickets are powerbox grant tickets for the input and output, carried
+	// Tickets are powerbox grant tickets for the input(s) and output, carried
 	// opaquely from the picker to the controller.
-	Ticket       string `json:"ticket,omitempty"`
-	OutputTicket string `json:"output_ticket,omitempty"`
+	Ticket       string   `json:"ticket,omitempty"`
+	InputTickets []string `json:"input_tickets,omitempty"`
+	OutputTicket string   `json:"output_ticket,omitempty"`
 	// MayBlock is the one field that is not wire state: it tells a Backend
 	// that this call can wait on an approval, so the transport may let it
 	// outlast its usual timeout. It is tagged json:"-" and TestRequestWireFields
 	// asserts it never reaches the wire.
 	MayBlock bool `json:"-"`
+}
+
+// AllInputs normalizes Input and Inputs into a single ordered slice without
+// breaking single-input callers. If both Input and Inputs are set and
+// Inputs[0] == Input, Input is not duplicated.
+func (r Request) AllInputs() []string {
+	if len(r.Inputs) == 0 {
+		if r.Input == "" {
+			return nil
+		}
+		return []string{r.Input}
+	}
+	if r.Input != "" && r.Inputs[0] != r.Input {
+		out := make([]string, 0, 1+len(r.Inputs))
+		out = append(out, r.Input)
+		out = append(out, r.Inputs...)
+		return out
+	}
+	out := make([]string, len(r.Inputs))
+	copy(out, r.Inputs)
+	return out
 }
 
 // EncodeArgs converts arguments held as Go values into the raw form Request
@@ -185,6 +210,7 @@ type Result struct {
 	Output     string          `json:"output"`
 	Result     json.RawMessage `json:"result,omitempty"` // read verbs: data instead of a file
 	Isolated   *bool           `json:"isolated,omitempty"`
+	Committed  string          `json:"committed,omitempty"` // "external", "local", or empty for read
 	Provenance json.RawMessage `json:"provenance,omitempty"`
 	Grants     json.RawMessage `json:"grants,omitempty"`
 	Approval   json.RawMessage `json:"approval,omitempty"`

@@ -37,10 +37,13 @@ func setup(t *testing.T) (*Invoker, *domain.Fake, string, *[]string, *[]prov.Rec
 	var mu sync.Mutex
 	inv := &Invoker{Reg: reg, Runner: fk, Logf: t.Logf,
 		Publish: func(topic string, p []byte) error {
-			var r prov.Record
-			json.Unmarshal(p, &r)
 			mu.Lock()
-			topics, recs = append(topics, topic), append(recs, r)
+			topics = append(topics, topic)
+			if topic == prov.Topic {
+				var r prov.Record
+				json.Unmarshal(p, &r)
+				recs = append(recs, r)
+			}
 			mu.Unlock()
 			return nil
 		},
@@ -76,17 +79,17 @@ func TestGrantRevokeSequence(t *testing.T) {
 	if !res.Isolated || res.Provenance == nil || res.Output != out {
 		t.Fatalf("result %+v", res)
 	}
-	if len(*topics) != 1 || (*topics)[0] != "provenance.created" {
+	if !reflect.DeepEqual(*topics, []string{prov.TopicInvokeStarted, prov.Topic}) {
 		t.Fatalf("topics %v", *topics)
 	}
 	r := (*recs)[0]
-	if r.File != out || r.App != "org.aurora.demo" || r.Verb != "copy@v1" || !reflect.DeepEqual(r.Inputs, []string{in}) || !r.Isolated || r.TS == "" {
+	if r.File != out || r.App != "org.aurora.demo" || r.Verb != "copy@v1" || !reflect.DeepEqual(r.Inputs, []string{in}) || !r.Isolated || r.Committed != "local" || r.TS == "" {
 		t.Fatalf("record %+v", r)
 	}
 }
 
 func TestRevokeOnFailure(t *testing.T) {
-	inv, fk, dir, topics, _ := setup(t)
+	inv, fk, dir, topics, recs := setup(t)
 	fk.OnRun = func([]string, []byte) domain.Result { return domain.Result{Exit: 3, Stderr: []byte("boom")} }
 	in := filepath.Join(dir, "in.png")
 	os.WriteFile(in, png, 0o644)
@@ -97,13 +100,13 @@ func TestRevokeOnFailure(t *testing.T) {
 	if n := len(fk.Calls); n < 2 || !strings.HasPrefix(fk.Calls[n-1], "revoke") || !strings.HasPrefix(fk.Calls[n-2], "revoke") {
 		t.Fatalf("grants not revoked after failure: %q", fk.Calls)
 	}
-	if len(*topics) != 0 {
-		t.Fatal("event published for failed run")
+	if len(*recs) != 0 || !reflect.DeepEqual(*topics, []string{prov.TopicInvokeStarted}) {
+		t.Fatalf("unexpected events for failed run: topics=%v recs=%v", *topics, *recs)
 	}
 }
 
 func TestReadVerbGrantsInputOnly(t *testing.T) {
-	inv, fk, dir, topics, _ := setup(t)
+	inv, fk, dir, topics, recs := setup(t)
 	fk.OnRun = func([]string, []byte) domain.Result { return domain.Result{Stdout: []byte(`{"bytes":15}`)} }
 	in := filepath.Join(dir, "in.png")
 	os.WriteFile(in, png, 0o644)
@@ -111,8 +114,8 @@ func TestReadVerbGrantsInputOnly(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if string(res.Result) != `{"bytes":15}` || res.Provenance != nil || len(*topics) != 0 {
-		t.Fatalf("%+v", res)
+	if string(res.Result) != `{"bytes":15}` || res.Provenance != nil || res.Committed != "" || len(*recs) != 0 || !reflect.DeepEqual(*topics, []string{prov.TopicInvokeStarted}) {
+		t.Fatalf("%+v topics=%v", res, *topics)
 	}
 	for _, c := range fk.Calls {
 		if strings.Contains(c, " rw") {

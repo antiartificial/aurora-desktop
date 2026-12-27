@@ -9,17 +9,21 @@ import (
 	"github.com/antiartificial/aurora/controller/internal/prov"
 )
 
-// planGrants lists the grants an invoke needs, each classified: the input file
-// ro and the single output file rw (never its directory). A read-effect verb
-// has no output, so it can only ever get the ro input grant. The paths are
-// canonical and are resolved here exactly once: classification and the grant
-// call use these very strings, and the domain binds them without re-resolving.
-func (iv *Invoker) planGrants(m *manifest.Manifest, verb manifest.Verb, input, output string) []prov.Grant {
+// planGrants lists the grants an invoke needs, each classified: one ro grant
+// per input file and one rw grant for the output file (or directory for batch
+// verbs). A read-effect verb has no output, so it can only ever get ro input
+// grants. The paths are canonical and are resolved here exactly once:
+// classification and the grant call use these very strings, and the domain
+// binds them without re-resolving.
+func (iv *Invoker) planGrants(m *manifest.Manifest, verb manifest.Verb, inputs []string, output string) []prov.Grant {
 	var gs []prov.Grant
-	for _, c := range []struct{ path, mode string }{{input, "ro"}, {output, "rw"}} {
-		if c.path != "" {
-			gs = append(gs, prov.Grant{Path: c.path, Mode: c.mode, Source: iv.classify(m, c.path, c.mode)})
+	for _, in := range inputs {
+		if in != "" {
+			gs = append(gs, prov.Grant{Path: in, Mode: "ro", Source: iv.classify(m, in, "ro")})
 		}
+	}
+	if output != "" {
+		gs = append(gs, prov.Grant{Path: output, Mode: "rw", Source: iv.classify(m, output, "rw")})
 	}
 	gs = append(gs, planDevices(m, verb)...)
 	return append(gs, planUI(verb)...)

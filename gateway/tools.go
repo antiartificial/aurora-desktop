@@ -26,6 +26,7 @@ type Tool struct {
 	Meta        map[string]any `json:"_meta,omitempty"`
 
 	app, verb, effect string
+	cardinality       string
 	accepts           []string
 	takesInput        bool
 	pathCaps          []string // "path:" capabilities the verb declares, for the approval pre-check
@@ -72,7 +73,11 @@ func jsonType(t string) map[string]any {
 func buildTool(v invoke.Verb, d describeReply) Tool {
 	props := map[string]any{}
 	var required []string
-	t := Tool{app: v.App, verb: v.Name, effect: v.Effect, accepts: v.Accepts}
+	card := v.Cardinality
+	if card == "" {
+		card = d.Cardinality
+	}
+	t := Tool{app: v.App, verb: v.Name, effect: v.Effect, cardinality: card, accepts: v.Accepts}
 	for _, c := range d.Capabilities {
 		if strings.HasPrefix(c, "path:") {
 			t.pathCaps = append(t.pathCaps, strings.TrimPrefix(c, "path:"))
@@ -83,11 +88,24 @@ func buildTool(v invoke.Verb, d describeReply) Tool {
 	// generative, so input is optional there.
 	t.takesInput = len(v.Accepts) > 0
 	if t.takesInput {
-		props["input"] = map[string]any{
-			"type":        "string",
-			"description": "Absolute path of the input file. Accepted types: " + strings.Join(v.Accepts, ", ") + ".",
+		if card == "many" {
+			props["input"] = map[string]any{
+				"type":        "string",
+				"description": "Absolute path of a single input file (or use inputs for a batch). Accepted types: " + strings.Join(v.Accepts, ", ") + ".",
+			}
+			props["inputs"] = map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"minItems":    1,
+				"description": "Absolute paths of multiple input files for a batch call. Accepted types: " + strings.Join(v.Accepts, ", ") + ".",
+			}
+		} else {
+			props["input"] = map[string]any{
+				"type":        "string",
+				"description": "Absolute path of the input file. Accepted types: " + strings.Join(v.Accepts, ", ") + ".",
+			}
+			required = append(required, "input")
 		}
-		required = append(required, "input")
 	}
 	if v.Effect != invoke.EffectRead {
 		props["output"] = map[string]any{
@@ -97,7 +115,7 @@ func buildTool(v invoke.Verb, d describeReply) Tool {
 		required = append(required, "output")
 	}
 	for _, s := range invoke.ParseSchema(d.Input) {
-		if s.Name == "input" || s.Name == "output" {
+		if s.Name == "input" || s.Name == "output" || (card == "many" && s.Name == "inputs") {
 			continue // would shadow the path fields; the manifest cannot rename them
 		}
 		p := jsonType(s.Type)
@@ -143,6 +161,9 @@ func buildTool(v invoke.Verb, d describeReply) Tool {
 			return v.Accepts
 		}(),
 	}
+	if card != "" {
+		t.Meta["aurora/cardinality"] = card
+	}
 	return t
 }
 
@@ -150,7 +171,7 @@ func resultTool() Tool {
 	return Tool{
 		Name:        ResultTool,
 		Title:       "Result of an earlier call",
-		Description: "Reports the state of an earlier tool call by call_id: running, awaiting_approval, ok, denied, approval_timeout or error. It cannot approve anything.",
+		Description: "Reports the status, action state (completed, committed_external, cancelled, failed, denied, awaiting_approval, running), and committed scope of an earlier tool call by call_id. It cannot approve anything.",
 		InputSchema: map[string]any{
 			"type":                 "object",
 			"properties":           map[string]any{"call_id": map[string]any{"type": "string"}},

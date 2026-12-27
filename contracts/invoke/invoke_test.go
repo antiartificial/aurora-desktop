@@ -32,13 +32,34 @@ func keys(t *testing.T, v any) []string {
 // fails if a field is added, renamed or retagged on either side, which is the
 // whole reason there is only one Request: the controller decodes this struct.
 func TestRequestWireFields(t *testing.T) {
-	r := Request{App: "a", Verb: "v@v1", Input: "/in", Output: "/out",
+	r := Request{App: "a", Verb: "v@v1", Input: "/in", Inputs: []string{"/in", "/in2"}, Output: "/out",
 		Args:          map[string]json.RawMessage{"n": json.RawMessage(`1`)},
 		GatewayCallID: "0123456789abcdef0123456789abcdef",
-		Ticket:        "t", OutputTicket: "ot", MayBlock: true}
-	want := []string{"app", "args", "gateway_call_id", "input", "output", "output_ticket", "ticket", "verb"}
+		Ticket:        "t", InputTickets: []string{"t1", "t2"}, OutputTicket: "ot", MayBlock: true}
+	want := []string{"app", "args", "gateway_call_id", "input", "input_tickets", "inputs", "output", "output_ticket", "ticket", "verb"}
 	if got := keys(t, r); !reflect.DeepEqual(got, want) {
 		t.Fatalf("invoke request wire fields:\n got %v\nwant %v", got, want)
+	}
+}
+
+func TestRequestAllInputs(t *testing.T) {
+	cases := []struct {
+		name string
+		req  Request
+		want []string
+	}{
+		{"empty", Request{}, nil},
+		{"single input", Request{Input: "/a"}, []string{"/a"}},
+		{"inputs only", Request{Inputs: []string{"/a", "/b"}}, []string{"/a", "/b"}},
+		{"input mirrors inputs[0]", Request{Input: "/a", Inputs: []string{"/a", "/b"}}, []string{"/a", "/b"}},
+		{"distinct input and inputs", Request{Input: "/a", Inputs: []string{"/b", "/c"}}, []string{"/a", "/b", "/c"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.req.AllInputs(); !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("AllInputs() = %v, want %v", got, c.want)
+			}
+		})
 	}
 }
 
@@ -62,9 +83,10 @@ func TestMayBlockIsNotWireState(t *testing.T) {
 func TestResultWireFields(t *testing.T) {
 	iso := true
 	r := Result{OK: true, Output: "/o", Result: json.RawMessage(`{}`), Isolated: &iso,
+		Committed:  "external",
 		Provenance: json.RawMessage(`{}`), Grants: json.RawMessage(`[]`),
 		Approval: json.RawMessage(`{}`), Error: "e", Detail: "d"}
-	want := []string{"approval", "detail", "error", "grants", "isolated", "ok", "output", "provenance", "result"}
+	want := []string{"approval", "committed", "detail", "error", "grants", "isolated", "ok", "output", "provenance", "result"}
 	if got := keys(t, r); !reflect.DeepEqual(got, want) {
 		t.Fatalf("invoke result wire fields:\n got %v\nwant %v", got, want)
 	}

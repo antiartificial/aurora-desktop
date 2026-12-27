@@ -449,3 +449,35 @@ func TestActivityHandleOddities(t *testing.T) {
 		}
 	}
 }
+
+func TestActivitySurfacesStartedCancelledAndExternalCommitted(t *testing.T) {
+	var b logBuilder
+	// 1. Cleanly cancelled single-file write invoke.
+	i1 := b.invoke("uid1000:aurora", "org.aurora.demo", "copy@v1", "/out/clean.png")
+	b.event(ctl, "invoke.started", fmt.Sprintf(`{"request_id":%q,"app":"org.aurora.demo","verb":"copy@v1","domain":"app-org-aurora-demo-aa","effect":"write","inputs":["/in.png"],"state":"running"}`, i1))
+	b.event(ctl, "invoke.cancelled", fmt.Sprintf(`{"request_id":%q,"app":"org.aurora.demo","verb":"copy@v1","domain":"app-org-aurora-demo-aa","effect":"write","state":"cancelled","elapsed_ms":42,"clean":true,"cancel_semantics":"clean_discard","note":"cancelled cleanly; output file discarded"}`, i1))
+	b.fail(i1, "cancelled", "cancelled cleanly; output file discarded")
+
+	// 2. Partial directory cancel (not clean).
+	i2 := b.invoke("uid1000:aurora", "org.aurora.batch", "pack@v1", "/out/dir")
+	b.event(ctl, "invoke.started", fmt.Sprintf(`{"request_id":%q,"app":"org.aurora.batch","verb":"pack@v1","domain":"app-org-aurora-batch-bb","effect":"write","inputs":["/a.png","/b.png"],"state":"running"}`, i2))
+	b.event(ctl, "invoke.cancelled", fmt.Sprintf(`{"request_id":%q,"app":"org.aurora.batch","verb":"pack@v1","domain":"app-org-aurora-batch-bb","effect":"write","state":"cancelled","elapsed_ms":120,"clean":false,"cancel_semantics":"partial_dir","committed":"local","note":"cancelling is not undoing: files already written into the output directory remain"}`, i2))
+	b.fail(i2, "cancelled", "cancelling is not undoing: files already written into the output directory remain")
+
+	// 3. Completed external invoke (committed: external).
+	i3 := b.invoke("uid1000:aurora", "org.aurora.batch", "upload@v1", "/out/receipt.json")
+	b.event(ctl, "invoke.started", fmt.Sprintf(`{"request_id":%q,"app":"org.aurora.batch","verb":"upload@v1","domain":"app-org-aurora-batch-bb","effect":"external","inputs":["/a.png"],"state":"running"}`, i3))
+	b.reply(i3, `{"ok":true,"output":"/out/receipt.json","isolated":true,"committed":"external","grants":[{"path":"/a.png","mode":"ro","source":"gesture","cap":"cap:cc"}],"provenance":{"file":"/out/receipt.json","app":"org.aurora.batch","verb":"upload@v1","inputs":["/a.png"],"isolated":true,"committed":"external","ts":"T3"}}`)
+
+	got := FormatActivity(b.out)
+	g1 := got[idx(t, got, "[#1]"):idx(t, got, "[#2]")]
+	g2 := got[idx(t, got, "[#2]"):idx(t, got, "[#3]")]
+	g3 := got[idx(t, got, "[#3]"):idx(t, got, "== Not tied to any invoke")]
+
+	mustContain(t, g1, "CANCELLED", "STARTED in domain app-org-aurora-demo-aa", "CANCELLED after 42ms (clean: clean_discard)", "cancelled cleanly (clean_discard)")
+	mustNotContain(t, g1, "partial / not undone")
+
+	mustContain(t, g2, "CANCELLED", "STARTED in domain app-org-aurora-batch-bb", "CANCELLED after 120ms (partial / not undone: partial_dir)", "cancelled without undo (partial_dir)", "cancelling is not undoing")
+
+	mustContain(t, g3, "STARTED in domain app-org-aurora-batch-bb (effect external, state running)", "committed: external (cannot undo)")
+}

@@ -111,6 +111,12 @@ type Types struct {
 	Creates []string `toml:"creates,omitempty"`
 }
 
+// Cardinality values for Verb.Cardinality. Empty defaults to CardinalityOne.
+const (
+	CardinalityOne  = "one"
+	CardinalityMany = "many"
+)
+
 // Verb is a named, versioned operation. Capabilities lists the app-level
 // capabilities it uses as "path:<p>", "net:<host>", "device:<d>" or "ui:<class>".
 // Accepts is the MIME patterns of objects the verb can take.
@@ -118,6 +124,9 @@ type Verb struct {
 	Name    string `toml:"name"`
 	Summary string `toml:"summary,omitempty"`
 	Effect  Effect `toml:"effect"`
+	// Cardinality says whether this verb accepts one input ("one", the default
+	// when empty) or a batch of inputs ("many").
+	Cardinality string `toml:"cardinality,omitempty" json:"cardinality,omitempty"`
 	// RequireIsolation refuses this verb before execution when the domain runner
 	// is unavailable. It is for operations such as decoding untrusted files that
 	// must never fall back to running in the controller's host context.
@@ -137,6 +146,14 @@ type Verb struct {
 
 	Input  map[string]string `toml:"input,omitempty"`
 	Output map[string]string `toml:"output,omitempty"`
+}
+
+// EffectiveCardinality returns "many" when declared, else "one".
+func (v Verb) EffectiveCardinality() string {
+	if v.Cardinality == CardinalityMany {
+		return CardinalityMany
+	}
+	return CardinalityOne
 }
 
 type Event struct {
