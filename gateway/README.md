@@ -6,7 +6,10 @@ no process, makes no grant, draws no prompt and writes no provenance: isolation,
 grants, capability handles, approval and provenance are the controller's, and a
 call through the gateway is the same `registry.invoke@v1` the launcher sends.
 
-    aurora-gateway --policy policy.json [--socket PATH] [--timeout 30s] [--approval-wait 10s]
+    aurora-gateway (--policy policy.json | --cap-holder HOLDER) [--socket PATH] [--timeout 30s] [--approval-wait 10s] [--recipe-dir DIR] [--strict-surface-approval]
+
+At least one of `--policy` or `--cap-holder` is required. Passing both narrows
+live capabilities with the static `--policy` file as an upper bound.
 
 Demo: `demos/agent-gateway/run.sh` (real busd, controllerd, bwrap domains,
 ImageMagick; a scripted MCP client, no LLM). Tests: `go test ./...` here.
@@ -28,24 +31,50 @@ per published window action, filtered by the same app/effect policy. Those calls
 current folder for a create action). This keeps app-authored surface actions inside the operator's
 path profile instead of treating the window's ambient filesystem view as unrestricted authority.
 
-**Which verbs an agent sees: the rule.** A policy file (operator-written JSON:
-`apps`, optional `effects`, `roots`, and optional exact `system_verbs`) decides.
-An app verb is a tool iff its app is in `apps` and its effect class is in
-`effects` (default: all four). There is no allow-all: empty `apps` or `roots` is
-rejected. A call may only name files that resolve (symlinks followed) under a
-root. System queries are separately opt-in, exact-name entries in
-`system_verbs`; only read-only machine queries are accepted. For example:
+When the active policy allows `ui_services` (either from a static policy or from
+live `ui:read:ui.<slug>` capability handles), the gateway exposes three
+ephemeral read-only accessibility tools per service: `aurora.ui.<slug>.tree_v1`,
+`aurora.ui.<slug>.node_v1`, and `aurora.ui.<slug>.text_v1`. Calls use ephemeral
+bus messages, and audit records store query metadata only so drawn window text
+never enters the bus log.
+
+When `--recipe-dir DIR` is set and the active policy allows at least one app,
+the gateway exposes `aurora.recipe.list_v1` and `aurora.recipe.propose_v1`. When
+the policy also includes `roots`, it exposes `aurora.recipe.run_v1`. Recipes are
+linear `.recipe.toml` files in `DIR` whose rolled-up effect class and step paths
+are checked against the active policy and run step by step through the
+controller.
+
+**Which verbs an agent sees: the rule.** Pass `--policy FILE`, `--cap-holder HOLDER`,
+or both. Passing neither exits with status 2 because there is no default
+allow-all.
+
+- Static policy (`--policy FILE`): operator-written JSON with `apps`, optional
+  `effects` (default: all four), `roots`, optional exact `system_verbs`, and
+  optional exact `ui_services` (`ui.<slug>`). An app verb is a tool iff its app
+  is in `apps` and its effect class is in `effects`. Empty `apps` with no
+  `system_verbs` or `ui_services` is rejected, and `apps` without `roots` is
+  rejected. A call may only name files that resolve (symlinks followed) under a
+  root. System queries are opt-in exact names in `system_verbs` and must be
+  read-only. For example:
 
 ```json
-{"label":"desktop-agent","apps":["org.aurora.magick"],"effects":["read"],"roots":["/home/me/Pictures"],"system_verbs":["system.network@v1"]}
+{"label":"desktop-agent","apps":["org.aurora.magick"],"effects":["read"],"roots":["/home/me/Pictures"],"system_verbs":["system.network@v1"],"ui_services":["ui.atlas"]}
 ```
+
+- Live capability policy (`--cap-holder HOLDER`): on every `tools/list` and
+  `tools/call`, the gateway queries `bus.inspect@v1` and derives the effective
+  policy from handles held by `HOLDER` (`file:`, `service:`,
+  `service:registry/system.*`, and `ui:read:ui.<slug>`). Live capability mode
+  bypasses the 5-second tool cache so revocations take effect immediately, and
+  fails closed when zero valid handles match.
+- Combined (`--policy FILE --cap-holder HOLDER`): live capability handles derive
+  the policy and intersect with the static `--policy` file as an upper bound, so
+  live handles can narrow permissions but never widen past the static policy.
 
 System results can expose device, locale, or network details. The controller's
 `system.*` caller rule remains authoritative, and the gateway records these
-calls through the same `agent.tool.*` audit events. This is a per-session
-allow-list, not a derivation from the agent's real capabilities: the plan's
-"the verbs its capabilities allow" needs agent domains with their own handles,
-which do not exist yet.
+calls through the same `agent.tool.*` audit events.
 
 **Enforced or advisory.** Enforced by the gateway process, for a client that
 speaks only MCP to it: a tool outside the policy is not listed and is not
@@ -75,8 +104,11 @@ attacker, and a prompt-injected agent that can run shell commands is outside it.
      ignores read/write access, so it can only err toward refusing.
   2. after the call, a gated call that succeeded without an interactive approval
      on record carries a `warning` and is audited. The effect has already
-     happened by then. Weakness: the pre-check sees only the verb's own
-     `path:` references from `registry.describe`, not the app's whole
+     happened by then. For gated or destructive published surface actions,
+     passing `--strict-surface-approval` turns that unapproved completion into a
+     fail-closed error (`status: "error"`, `code: "unapproved_surface_action"`)
+     in addition to recording the warning. Weakness: the pre-check sees only the
+     verb's own `path:` references from `registry.describe`, not the app's whole
      `capabilities.paths`, so a path declared at app level but not referenced
      by the verb is not caught beforehand (only by the warning).
   An unknown effect class is treated as gated.
@@ -152,7 +184,8 @@ conformance to the spec beyond what that client exercises is unverified.
   does not authenticate the event sender, so a same-uid process that can publish
   a forged event and learn the call ID could still make the gateway report that
   call as awaiting early. The effect itself remains gated by the controller.
-- A call's tool list view can be up to 5 seconds stale.
+- In static `--policy` mode, a call's tool list view can be up to 5 seconds
+  stale. In `--cap-holder` live-capability mode, caching is bypassed.
 - Path confinement is lexical-plus-symlink at call time; a symlink swapped after
   the check is the controller's problem (it resolves again and grants the
   resolved path), not re-checked here.
