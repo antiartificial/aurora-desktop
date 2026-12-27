@@ -16,6 +16,7 @@
 
 #include "../ui.h"
 #include "../commands.h"
+#include "../schema_form.h"
 #include "../shelf.h"
 #include "../text_util.h"
 #include "atlas_tabs.h"
@@ -894,6 +895,644 @@ inline std::shared_ptr<CommandPaletteOverlayNode> CommandPaletteOverlay(
     std::function<void(const PaletteItem&)> on_refused = nullptr) {
     return std::make_shared<CommandPaletteOverlayNode>(
         std::move(base), open, std::move(search), std::move(on_close), std::move(on_refused));
+}
+
+// Bus-free display projection for Atlas's Snapshot Transaction Diff overlay (ADR 0031).
+struct TxDiffRowView {
+    std::string badge;             // "A", "M", or "D"
+    std::string path;              // relative path inside snapshot
+    std::string size_label;        // formatted size / delta
+    std::string digest_short;      // short sha256 prefix
+    std::string provenance_badge;  // e.g. "org.aurora.lumen / resize@v1"
+    std::string taint_badge;       // e.g. "taint: network, untrusted"
+};
+
+struct TxDiffSheetData {
+    std::string tx_id;
+    std::string base_dir;
+    std::string snapshot_dir;
+    std::string summary;       // e.g. "2 added, 1 modified, 1 deleted"
+    std::string status_label;  // e.g. "Open", "Committed", "Discarded", "Error: ..."
+    std::string error;
+    bool is_error = false;
+    bool can_commit = false;
+    bool can_discard = false;
+    int active_filter = 0;  // 0=All, 1=Added, 2=Modified, 3=Deleted
+    std::vector<TxDiffRowView> rows;
+};
+
+// Floating Snapshot Transaction Diff sheet (ADR 0031).
+// When closed (`open == false`), this node is a transparent pass-through (0 px / non-hittable when
+// standalone, or exact passthrough to `base` when wrapping the explorer) so existing layouts and
+// golden frames remain bit-identical.
+class TxDiffOverlayNode : public Node {
+public:
+    static constexpr float kHeaderHeight = 84.0f;
+    static constexpr float kRowHeight = 44.0f;
+    static constexpr float kFooterHeight = 44.0f;
+    static constexpr int kMaxVisibleRows = 8;
+
+    TxDiffOverlayNode(Desc base, State<bool>* open, State<int>* revision,
+                      std::function<TxDiffSheetData()> data_provider,
+                      std::function<void()> on_commit,
+                      std::function<void()> on_discard,
+                      std::function<void()> on_close,
+                      std::function<void(int)> on_filter = nullptr)
+        : base_(std::move(base)),
+          open_(open),
+          revision_(revision),
+          data_provider_(std::move(data_provider)),
+          on_commit_(std::move(on_commit)),
+          on_discard_(std::move(on_discard)),
+          on_close_(std::move(on_close)),
+          on_filter_(std::move(on_filter)) {
+        if (open_) open_->attach(this);
+        if (revision_) revision_->attach(this);
+    }
+
+    const char* Role() const override {
+        return is_open() ? "dialog" : (base_ ? base_->Role() : "control");
+    }
+
+    void Open() {
+        scroll_ = 0;
+        hover_button_ = 0;
+        hover_filter_ = -1;
+        Refresh();
+        if (open_) open_->set(true);
+    }
+
+    void Close() {
+        if (open_) open_->set(false);
+        if (on_close_) on_close_();
+    }
+
+    void Refresh() {
+        data_ = data_provider_ ? data_provider_() : TxDiffSheetData{};
+        const int vis = std::max(1, visible_row_count(panel_rect()));
+        const int max_scroll = std::max(0, static_cast<int>(data_.rows.size()) - vis);
+        scroll_ = std::clamp(scroll_, 0, max_scroll);
+    }
+
+    bool HandleKey(const au_key& k) {
+        if (!is_open() || !k.pressed) return false;
+        if (k.evdev == 1) {  // Escape
+            Close();
+            return true;
+        }
+        if (k.evdev == 103 || k.raw_char == 0x1e) {  // Up
+            scroll_ = std::max(0, scroll_ - 1);
+            return true;
+        }
+        if (k.evdev == 108 || k.raw_char == 0x1f) {  // Down
+            const int vis = std::max(1, visible_row_count(panel_rect()));
+            const int max_scroll = std::max(0, static_cast<int>(data_.rows.size()) - vis);
+            scroll_ = std::min(max_scroll, scroll_ + 1);
+            return true;
+        }
+        return true;
+    }
+
+    Size Measure(const Env& e, Constraints c) override {
+        if (!base_) {
+            if (!is_open()) return Size{0.0f, 0.0f};
+            return Size{c.max_w >= 0 ? c.max_w : 680.0f, c.max_h >= 0 ? c.max_h : 460.0f};
+        }
+        return base_->Measure(e, c);
+    }
+
+    void Place(Rect r) override {
+        frame = r;
+        if (base_) {
+            base_->parent = this;
+            base_->Place(r);
+        }
+        layout_controls();
+    }
+
+    void Draw(au_surface* s, const Env& e) override {
+        if (base_) base_->Draw(s, e);
+        if (!is_open() || frame.w <= 0 || frame.h <= 0) return;
+
+        if (data_provider_) {
+            data_ = data_provider_();
+            const int vis = std::max(1, visible_row_count(panel_rect()));
+            const int max_scroll = std::max(0, static_cast<int>(data_.rows.size()) - vis);
+            scroll_ = std::clamp(scroll_, 0, max_scroll);
+        }
+        layout_controls();
+
+        au_fill_rect(s, frame.box(), au_color{12, 14, 20, 140});
+
+        const Rect panel = panel_rect();
+        au_fill_round_rect(s, panel.box(), 8.0f, 8.0f, e.surface);
+        au_stroke_round_rect(s, panel.box(), 8.0f, 8.0f, e.hairline, 1.0f);
+
+        const float cap = e.size * 0.85f;
+        const float px = panel.x + 14.0f;
+        const float content_w = std::max(0.0f, panel.w - 28.0f);
+
+        // Header line 1: Title + tx_id + status pill.
+        const std::string title = "Snapshot Transaction Diff";
+        const float title_y = panel.y + 22.0f;
+        au_text_draw(s, e.bold, e.size * 1.08f, title.c_str(), -1, px, title_y, e.fg);
+
+        const std::string status_txt =
+            visible_text_controls(data_.status_label.empty() ? "Idle" : data_.status_label);
+        const float st_w =
+            std::min(180.0f, au_text_width(e.bold, cap, status_txt.c_str(), -1) + 14.0f);
+        const Rect st_box{panel.x + panel.w - 14.0f - st_w, panel.y + 8.0f, st_w, 20.0f};
+        const au_color st_bg = data_.is_error
+                                   ? e.destructive
+                                   : (data_.can_commit ? e.accent : e.surface_hi);
+        const au_color st_fg =
+            (data_.is_error || data_.can_commit) ? e.accent_ink : e.dim;
+        au_fill_round_rect(s, st_box.box(), 4.0f, 4.0f, st_bg);
+        const std::string st_elided = elide_end(e.bold, cap, status_txt, std::max(0.0f, st_w - 10.0f));
+        au_text_draw(s, e.bold, cap, st_elided.c_str(), -1, st_box.x + 6.0f,
+                     st_box.y + st_box.h * 0.72f, st_fg);
+
+        // Header line 2: Summary + tx_id + base_dir.
+        std::string meta = visible_text_controls(data_.summary.empty() ? "No changes" : data_.summary);
+        if (!data_.tx_id.empty()) {
+            meta += " \xc2\xb7 " + visible_text_controls(data_.tx_id);
+        }
+        if (!data_.base_dir.empty()) {
+            meta += " \xc2\xb7 " + visible_text_controls(data_.base_dir);
+        }
+        const std::string meta_elided = elide_middle(e.font, cap, meta, content_w);
+        au_text_draw(s, e.font, cap, meta_elided.c_str(), -1, px, panel.y + 42.0f, e.dim);
+
+        // Header line 3: Filter pills (All / Added / Modified / Deleted).
+        static constexpr const char* kFilterNames[4] = {"All", "Added", "Modified", "Deleted"};
+        for (int i = 0; i < 4; ++i) {
+            const Rect& fr = filter_rects_[i];
+            const bool active = data_.active_filter == i;
+            const bool hov = hover_filter_ == i;
+            au_fill_round_rect(s, fr.box(), 4.0f, 4.0f,
+                               active ? e.accent : (hov ? e.hover : e.surface_hi));
+            if (!active) {
+                au_stroke_round_rect(s, fr.box(), 4.0f, 4.0f, e.hairline, 1.0f);
+            }
+            const float fw = au_text_width(e.font, cap, kFilterNames[i], -1);
+            au_text_draw(s, active ? e.bold : e.font, cap, kFilterNames[i], -1,
+                         fr.x + std::max(4.0f, (fr.w - fw) * 0.5f), fr.y + fr.h * 0.72f,
+                         active ? e.accent_ink : e.fg);
+        }
+
+        const float header_sep_y = panel.y + kHeaderHeight;
+        au_stroke_line(s, panel.x + 1.0f, header_sep_y, panel.x + panel.w - 2.0f, header_sep_y,
+                       e.hairline, 1.0f);
+
+        // Body: diff rows.
+        const int vis = visible_row_count(panel);
+        if (data_.rows.empty()) {
+            const std::string empty_msg =
+                !data_.error.empty()
+                    ? visible_text_controls(data_.error)
+                    : "No file changes in this view.";
+            const std::string elided = elide_end(e.font, e.size, empty_msg, content_w);
+            au_text_draw(s, e.font, e.size, elided.c_str(), -1, px, header_sep_y + 28.0f,
+                         !data_.error.empty() ? e.destructive : e.dim);
+        } else {
+            for (int i = 0; i < vis; ++i) {
+                const int idx = scroll_ + i;
+                if (idx < 0 || idx >= static_cast<int>(data_.rows.size())) break;
+                const TxDiffRowView& row = data_.rows[static_cast<size_t>(idx)];
+                const Rect rb{panel.x + 8.0f,
+                              header_sep_y + 4.0f + static_cast<float>(i) * kRowHeight,
+                              std::max(0.0f, panel.w - 16.0f), kRowHeight - 4.0f};
+                au_fill_round_rect(s, rb.box(), 4.0f, 4.0f, e.content);
+                au_stroke_round_rect(s, rb.box(), 4.0f, 4.0f, e.hairline, 1.0f);
+
+                // Status badge pill ("A" / "M" / "D").
+                const Rect badge_box{rb.x + 8.0f, rb.y + 6.0f, 20.0f, 18.0f};
+                const au_color badge_bg =
+                    row.badge == "D" ? e.destructive
+                                     : (row.badge == "A" ? e.accent : e.surface_hi);
+                const au_color badge_fg =
+                    (row.badge == "D" || row.badge == "A") ? e.accent_ink : e.fg;
+                au_fill_round_rect(s, badge_box.box(), 3.0f, 3.0f, badge_bg);
+                const std::string badge_txt = row.badge.empty() ? "?" : row.badge;
+                const float bw = au_text_width(e.bold, cap, badge_txt.c_str(), -1);
+                au_text_draw(s, e.bold, cap, badge_txt.c_str(), -1,
+                             badge_box.x + (badge_box.w - bw) * 0.5f,
+                             badge_box.y + badge_box.h * 0.75f, badge_fg);
+
+                // Right-aligned size + digest on top line.
+                std::string right_meta = visible_text_controls(row.size_label);
+                if (!row.digest_short.empty()) {
+                    if (!right_meta.empty()) right_meta += " \xc2\xb7 ";
+                    right_meta += visible_text_controls(row.digest_short);
+                }
+                const float right_w =
+                    right_meta.empty()
+                        ? 0.0f
+                        : au_text_width(e.font, cap, right_meta.c_str(), -1);
+                const float path_x = badge_box.x + badge_box.w + 8.0f;
+                const float path_room =
+                    std::max(0.0f, (rb.x + rb.w - 8.0f - right_w - 10.0f) - path_x);
+                const std::string path_shown =
+                    elide_middle(e.font, e.size * 0.92f, visible_text_controls(row.path), path_room);
+                au_text_draw(s, e.font, e.size * 0.92f, path_shown.c_str(), -1, path_x,
+                             rb.y + 18.0f, e.fg);
+                if (!right_meta.empty() && right_w < rb.w * 0.5f) {
+                    au_text_draw(s, e.font, cap, right_meta.c_str(), -1,
+                                 rb.x + rb.w - 8.0f - right_w, rb.y + 18.0f, e.dim);
+                }
+
+                // Bottom line inside row: provenance badge & taint badge.
+                float bx = path_x;
+                const float by = rb.y + 34.0f;
+                const float max_bx = rb.x + rb.w - 8.0f;
+                if (!row.provenance_badge.empty() && bx + 32.0f < max_bx) {
+                    const std::string prov =
+                        elide_end(e.font, cap * 0.95f,
+                                  visible_text_controls(row.provenance_badge),
+                                  std::max(0.0f, (max_bx - bx) * 0.58f));
+                    const float pw = au_text_width(e.font, cap * 0.95f, prov.c_str(), -1);
+                    au_text_draw(s, e.font, cap * 0.95f, prov.c_str(), -1, bx, by, e.dim);
+                    bx += pw + 10.0f;
+                }
+                if (!row.taint_badge.empty() && bx + 32.0f < max_bx) {
+                    const std::string taint =
+                        elide_end(e.bold, cap * 0.92f,
+                                  visible_text_controls(row.taint_badge),
+                                  std::max(0.0f, max_bx - bx - 10.0f));
+                    const float tw = au_text_width(e.bold, cap * 0.92f, taint.c_str(), -1) + 10.0f;
+                    const Rect tb{bx, rb.y + 22.0f, std::min(tw, max_bx - bx), 15.0f};
+                    au_fill_round_rect(s, tb.box(), 3.0f, 3.0f, e.surface_hi);
+                    au_stroke_round_rect(s, tb.box(), 3.0f, 3.0f, e.destructive, 1.0f);
+                    au_text_draw(s, e.bold, cap * 0.92f, taint.c_str(), -1, tb.x + 5.0f,
+                                 tb.y + tb.h * 0.78f, e.destructive);
+                }
+            }
+        }
+
+        // Footer with Commit, Discard, and Close controls.
+        const float foot_y = panel.y + panel.h - kFooterHeight;
+        au_stroke_line(s, panel.x + 1.0f, foot_y, panel.x + panel.w - 2.0f, foot_y, e.hairline,
+                       1.0f);
+
+        auto draw_button = [&](const Rect& r, const char* label, bool enabled, bool primary,
+                               bool destructive, bool hovered) {
+            au_color bg = e.surface_hi;
+            au_color fg = enabled ? e.fg : e.dim3;
+            au_color border = e.hairline;
+            if (!enabled) {
+                bg = e.surface;
+            } else if (primary) {
+                bg = e.accent;
+                fg = e.accent_ink;
+                border = e.accent;
+            } else if (destructive) {
+                bg = hovered ? e.hover : e.surface_hi;
+                fg = e.destructive;
+                border = e.destructive;
+            } else if (hovered) {
+                bg = e.hover;
+            }
+            au_fill_round_rect(s, r.box(), 5.0f, 5.0f, bg);
+            au_stroke_round_rect(s, r.box(), 5.0f, 5.0f, border, 1.0f);
+            const float lw = au_text_width(primary ? e.bold : e.font, cap, label, -1);
+            au_text_draw(s, primary ? e.bold : e.font, cap, label, -1,
+                         r.x + std::max(4.0f, (r.w - lw) * 0.5f), r.y + r.h * 0.68f, fg);
+        };
+
+        draw_button(commit_rect_, "Commit", data_.can_commit, true, false, hover_button_ == 1);
+        draw_button(discard_rect_, "Discard", data_.can_discard, false, true, hover_button_ == 2);
+        draw_button(close_rect_, "Close", true, false, false, hover_button_ == 3);
+
+        const float footer_msg_room = std::max(0.0f, commit_rect_.x - px - 12.0f);
+        if (footer_msg_room > 40.0f) {
+            const std::string foot_msg =
+                !data_.error.empty()
+                    ? visible_text_controls(data_.error)
+                    : "Esc Close \xc2\xb7 Review changes before committing";
+            const std::string elided = elide_end(e.font, cap, foot_msg, footer_msg_room);
+            au_text_draw(s, e.font, cap, elided.c_str(), -1, px,
+                         foot_y + kFooterHeight * 0.62f,
+                         !data_.error.empty() ? e.destructive : e.dim);
+        }
+    }
+
+    Node* HitTest(float x, float y) override {
+        if (!is_open()) return base_ ? base_->HitTest(x, y) : nullptr;
+        return frame.has(x, y) ? this : nullptr;
+    }
+
+    bool OnHoverAt(float x, float y) override {
+        if (!is_open()) return false;
+        layout_controls();
+        int next_btn = 0;
+        if (commit_rect_.has(x, y)) next_btn = 1;
+        else if (discard_rect_.has(x, y)) next_btn = 2;
+        else if (close_rect_.has(x, y)) next_btn = 3;
+        int next_filter = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (filter_rects_[i].has(x, y)) {
+                next_filter = i;
+                break;
+            }
+        }
+        const bool changed = next_btn != hover_button_ || next_filter != hover_filter_;
+        hover_button_ = next_btn;
+        hover_filter_ = next_filter;
+        return changed;
+    }
+
+    void OnPressAt(float x, float y, int) override {
+        if (!is_open()) return;
+        layout_controls();
+        const Rect panel = panel_rect();
+        if (!panel.has(x, y)) {
+            Close();
+            return;
+        }
+        if (close_rect_.has(x, y)) {
+            Close();
+            return;
+        }
+        if (commit_rect_.has(x, y)) {
+            if (data_.can_commit && on_commit_) on_commit_();
+            return;
+        }
+        if (discard_rect_.has(x, y)) {
+            if (data_.can_discard && on_discard_) on_discard_();
+            return;
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (filter_rects_[i].has(x, y)) {
+                scroll_ = 0;
+                if (on_filter_) on_filter_(i);
+                return;
+            }
+        }
+    }
+
+    bool OnWheel(float dy) override {
+        if (!is_open() || data_.rows.empty()) return false;
+        const int vis = std::max(1, visible_row_count(panel_rect()));
+        const int max_scroll = std::max(0, static_cast<int>(data_.rows.size()) - vis);
+        scroll_ = std::clamp(scroll_ + (dy > 0 ? 1 : -1), 0, max_scroll);
+        return true;
+    }
+
+    void Children(std::vector<Node*>* out) override {
+        if (base_) out->push_back(base_.get());
+    }
+
+    Rect CommitRect() const { return commit_rect_; }
+    Rect DiscardRect() const { return discard_rect_; }
+    Rect CloseRect() const { return close_rect_; }
+    Rect FilterRect(int idx) const {
+        return (idx >= 0 && idx < 4) ? filter_rects_[idx] : Rect{};
+    }
+
+private:
+    bool is_open() const { return open_ && open_->get(); }
+
+    Rect panel_rect() const {
+        const float w = std::min(680.0f, std::max(320.0f, frame.w - 48.0f));
+        const int rows_wanted =
+            std::max(2, std::min(kMaxVisibleRows, static_cast<int>(data_.rows.size())));
+        const float ideal_h =
+            kHeaderHeight + 8.0f + static_cast<float>(rows_wanted) * kRowHeight + kFooterHeight;
+        const float h = std::min(std::max(200.0f, frame.h - 48.0f), ideal_h);
+        const float x = frame.x + (frame.w - w) * 0.5f;
+        const float y = frame.y + std::max(16.0f, (frame.h - h) * 0.2f);
+        return Rect{x, y, w, h};
+    }
+
+    int visible_row_count(const Rect& panel) const {
+        const float body_h = std::max(0.0f, panel.h - kHeaderHeight - kFooterHeight - 8.0f);
+        return std::max(1, static_cast<int>(body_h / kRowHeight));
+    }
+
+    void layout_controls() {
+        const Rect panel = panel_rect();
+        // Filter pills along bottom of header.
+        static constexpr float kFilterWidths[4] = {44.0f, 58.0f, 70.0f, 64.0f};
+        float fx = panel.x + 14.0f;
+        const float fy = panel.y + 54.0f;
+        for (int i = 0; i < 4; ++i) {
+            filter_rects_[i] = Rect{fx, fy, kFilterWidths[i], 22.0f};
+            fx += kFilterWidths[i] + 6.0f;
+        }
+        // Footer buttons right-aligned: Commit | Discard | Close.
+        const float by = panel.y + panel.h - kFooterHeight + 8.0f;
+        const float bh = 28.0f;
+        close_rect_ = Rect{panel.x + panel.w - 14.0f - 68.0f, by, 68.0f, bh};
+        discard_rect_ = Rect{close_rect_.x - 8.0f - 76.0f, by, 76.0f, bh};
+        commit_rect_ = Rect{discard_rect_.x - 8.0f - 76.0f, by, 76.0f, bh};
+    }
+
+    Desc base_;
+    State<bool>* open_ = nullptr;
+    State<int>* revision_ = nullptr;
+    std::function<TxDiffSheetData()> data_provider_;
+    std::function<void()> on_commit_;
+    std::function<void()> on_discard_;
+    std::function<void()> on_close_;
+    std::function<void(int)> on_filter_;
+    TxDiffSheetData data_;
+    int scroll_ = 0;
+    int hover_button_ = 0;
+    int hover_filter_ = -1;
+    Rect filter_rects_[4]{};
+    Rect commit_rect_{};
+    Rect discard_rect_{};
+    Rect close_rect_{};
+};
+
+inline std::shared_ptr<TxDiffOverlayNode> TxDiffOverlay(
+    Desc base, State<bool>* open, State<int>* revision,
+    std::function<TxDiffSheetData()> data_provider,
+    std::function<void()> on_commit,
+    std::function<void()> on_discard,
+    std::function<void()> on_close,
+    std::function<void(int)> on_filter = nullptr) {
+    return std::make_shared<TxDiffOverlayNode>(
+        std::move(base), open, revision, std::move(data_provider), std::move(on_commit),
+        std::move(on_discard), std::move(on_close), std::move(on_filter));
+}
+
+// Floating Schema-Generated Verb/Recipe Parameter Form overlay.
+// Transparent pass-through (0 px / non-hittable) when closed; renders BuildSchemaForm plus
+// Run / Cancel controls when open.
+class SchemaFormOverlayNode : public Node {
+public:
+    SchemaFormOverlayNode(Desc base, State<bool>* open, std::function<void()> on_close = nullptr)
+        : base_(std::move(base)), open_(open), on_close_(std::move(on_close)) {
+        if (open_) open_->attach(this);
+    }
+
+    const char* Role() const override {
+        return is_open() ? "dialog" : (base_ ? base_->Role() : "control");
+    }
+
+    void Attached(Window* w) override { window_ = w; }
+
+    void Open(SchemaFormModel model, std::string title, std::string subtitle,
+              std::string submit_label,
+              std::function<void(const std::string& args_json)> on_submit) {
+        // Detach old form widgets before overwriting `model_` so child nodes never observe a
+        // mutated SchemaFormModel reference.
+        sheet_.reset();
+        model_ = std::move(model);
+        subtitle_ = std::move(subtitle);
+        on_submit_ = std::move(on_submit);
+
+        SchemaFormOptions form_opts;
+        form_opts.title = std::move(title);
+        form_opts.submit_label = submit_label.empty() ? std::string("Run") : std::move(submit_label);
+        form_opts.on_submit = [this](const std::string& args_json) {
+            auto cb = on_submit_;
+            Close();
+            if (cb) cb(args_json);
+        };
+        form_opts.on_change = [this] {
+            if (window_) window_->Invalidate();
+        };
+
+        std::vector<Desc> rows;
+        if (!subtitle_.empty()) {
+            rows.push_back(Label(visible_text_controls(subtitle_))
+                               .style(TextStyle{Ratio(0.85f), false, false, false}));
+        }
+        rows.push_back(BuildSchemaForm(model_, std::move(form_opts)).name("schema-form-body"));
+        rows.push_back(
+            HStack({Spacer(), Button("Cancel", [this] { Close(); }).name("schema-form-cancel")},
+                   0.5f));
+        sheet_ = VStack(std::move(rows), 0.5f).padding(1.5f);
+
+        if (open_) open_->set(true);
+        if (window_) window_->Invalidate();
+    }
+
+    void Close() {
+        if (open_) open_->set(false);
+        if (on_close_) on_close_();
+    }
+
+    bool HandleKey(const au_key& k) {
+        if (!is_open() || !k.pressed) return false;
+        if (k.evdev == 1) {  // Escape
+            Close();
+            return true;
+        }
+        return false;
+    }
+
+    bool OwnsFocus(const Node* candidate) const {
+        if (!is_open() || !sheet_ || !candidate) return false;
+        return subtree_contains(sheet_.get(), candidate);
+    }
+
+    SchemaFormModel& Model() { return model_; }
+    const SchemaFormModel& Model() const { return model_; }
+    Node* SheetNode() const { return sheet_.get(); }
+
+    Size Measure(const Env& e, Constraints c) override {
+        const Size base_sz = base_ ? base_->Measure(e, c) : Size{0.0f, 0.0f};
+        if (!is_open() || !sheet_) return base_sz;
+
+        const float avail_w = c.max_w >= 0 ? c.max_w : 560.0f;
+        const float avail_h = c.max_h >= 0 ? c.max_h : 520.0f;
+        const float max_panel_w = std::min(520.0f, std::max(280.0f, avail_w - 48.0f));
+        const float max_panel_h = std::max(160.0f, avail_h - 48.0f);
+        const Size s = sheet_->Measure(e, Constraints{max_panel_w, max_panel_h});
+        sheet_w_ = std::min(max_panel_w, std::max(320.0f, s.w));
+        sheet_h_ = std::min(max_panel_h, std::max(140.0f, s.h));
+        return base_ ? base_sz : Size{sheet_w_, sheet_h_};
+    }
+
+    void Place(Rect r) override {
+        frame = r;
+        if (base_) {
+            base_->parent = this;
+            base_->Place(r);
+        }
+        if (is_open() && sheet_) {
+            const Rect panel = panel_rect();
+            sheet_->parent = this;
+            sheet_->Place(panel);
+        }
+    }
+
+    void Draw(au_surface* s, const Env& e) override {
+        if (base_) base_->Draw(s, e);
+        if (!is_open() || !sheet_ || frame.w <= 0 || frame.h <= 0) return;
+
+        au_fill_rect(s, frame.box(), au_color{12, 14, 20, 140});
+        const Rect panel = panel_rect();
+        au_fill_round_rect(s, panel.box(), 8.0f, 8.0f, e.surface);
+        au_stroke_round_rect(s, panel.box(), 8.0f, 8.0f, e.hairline, 1.0f);
+        sheet_->Draw(s, e);
+    }
+
+    Node* HitTest(float x, float y) override {
+        if (!is_open()) return base_ ? base_->HitTest(x, y) : nullptr;
+        if (!frame.has(x, y)) return nullptr;
+        if (sheet_) {
+            if (Node* hit = sheet_->HitTest(x, y)) return hit;
+        }
+        return this;
+    }
+
+    void OnPressAt(float x, float y, int) override {
+        if (!is_open()) return;
+        if (!panel_rect().has(x, y)) Close();
+    }
+
+    void Children(std::vector<Node*>* out) override {
+        if (is_open() && sheet_) {
+            out->push_back(sheet_.get());
+            return;
+        }
+        if (base_) out->push_back(base_.get());
+    }
+
+private:
+    bool is_open() const { return open_ && open_->get(); }
+
+    static bool subtree_contains(Node* root, const Node* target) {
+        if (!root) return false;
+        if (root == target) return true;
+        std::vector<Node*> kids;
+        root->Children(&kids);
+        for (Node* k : kids) {
+            if (subtree_contains(k, target)) return true;
+        }
+        return false;
+    }
+
+    Rect panel_rect() const {
+        const float max_w = std::min(520.0f, std::max(280.0f, frame.w - 48.0f));
+        const float max_h = std::max(140.0f, frame.h - 48.0f);
+        const float w = sheet_w_ > 0.0f ? std::min(max_w, sheet_w_) : max_w;
+        const float h = sheet_h_ > 0.0f ? std::min(max_h, sheet_h_) : std::min(max_h, 360.0f);
+        const float x = frame.x + (frame.w - w) * 0.5f;
+        const float y = frame.y + std::max(16.0f, (frame.h - h) * 0.25f);
+        return Rect{x, y, w, h};
+    }
+
+    Desc base_;
+    State<bool>* open_ = nullptr;
+    std::function<void()> on_close_;
+    Window* window_ = nullptr;
+    // `model_` is declared before `sheet_` so form child nodes detach before `model_` is destroyed.
+    SchemaFormModel model_;
+    std::string subtitle_;
+    std::function<void(const std::string& args_json)> on_submit_;
+    Desc sheet_;
+    float sheet_w_ = 0.0f;
+    float sheet_h_ = 0.0f;
+};
+
+inline std::shared_ptr<SchemaFormOverlayNode> SchemaFormOverlay(
+    Desc base, State<bool>* open, std::function<void()> on_close = nullptr) {
+    return std::make_shared<SchemaFormOverlayNode>(std::move(base), open, std::move(on_close));
 }
 
 }  // namespace atlas

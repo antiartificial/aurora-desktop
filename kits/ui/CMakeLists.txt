@@ -268,6 +268,14 @@ add_executable(test_atlas_tabs tests/test_atlas_tabs.cpp demo/atlas_tabs.cpp)
 target_include_directories(test_atlas_tabs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME atlas_tabs COMMAND test_atlas_tabs)
 
+# Snapshot transaction diff view model (registry.tx.{diff,commit,discard}@v1) and modal overlays.
+add_executable(test_atlas_tx_view
+               tests/test_atlas_tx_view.cpp demo/atlas_tx_view.cpp
+               ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
+target_include_directories(test_atlas_tx_view PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ../include/bus ../include)
+target_link_libraries(test_atlas_tx_view PRIVATE aurora_ui_tk pthread)
+add_test(NAME atlas_tx_view COMMAND test_atlas_tx_view)
+
 # Bidi shaping (ICU ubidi + HarfBuzz) and filename bidi-spoof control escaping.
 add_executable(test_text_bidi tests/test_text_bidi.cpp)
 target_include_directories(test_text_bidi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ../render)
@@ -284,7 +292,7 @@ add_test(NAME media_cache COMMAND test_media_cache)
 # be the wrong shape.
 add_executable(atlas
                demo/atlas.cpp demo/atlas_columns.cpp demo/atlas_column_dispatch.cpp
-               demo/atlas_query_view.cpp demo/atlas_tabs.cpp
+               demo/atlas_query_view.cpp demo/atlas_tabs.cpp demo/atlas_tx_view.cpp
                ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
 target_include_directories(atlas PRIVATE ../include/bus ../include)
 target_link_libraries(atlas PRIVATE aurora_ui_tk aurora_ui_preview_bus)
@@ -294,7 +302,7 @@ target_link_libraries(atlas PRIVATE aurora_ui_tk aurora_ui_preview_bus)
 # test-only environment behavior.
 add_executable(atlas-review
                demo/atlas.cpp demo/atlas_columns.cpp demo/atlas_column_dispatch.cpp
-               demo/atlas_query_view.cpp demo/atlas_tabs.cpp
+               demo/atlas_query_view.cpp demo/atlas_tabs.cpp demo/atlas_tx_view.cpp
                ../src/bus/BusClient.cpp ../src/bus/Json.cpp)
 target_compile_definitions(atlas-review PRIVATE AURORA_ATLAS_REVIEW=1)
 target_include_directories(atlas-review PRIVATE ../include/bus ../include)

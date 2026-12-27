@@ -20,6 +20,7 @@
 #include "../ui.h"
 #include "../selection.h"
 #include "../commands.h"
+#include "../schema_form.h"
 #include "../shelf.h"
 #include "../filebrowse.h"
 #include "../surface.h"
@@ -35,6 +36,7 @@
 #include "atlas_column_dispatch.h"
 #include "atlas_query_view.h"
 #include "atlas_tabs.h"
+#include "atlas_tx_view.h"
 
 #include <BusClient.h>
 
@@ -6035,6 +6037,232 @@ int main() {
     palette_open.bind(&w);
     std::shared_ptr<atlas::CommandPaletteOverlayNode> palette_overlay;
 
+    State<bool> schema_form_open(false);
+    schema_form_open.bind(&w);
+    std::shared_ptr<atlas::SchemaFormOverlayNode> schema_form_overlay;
+
+    atlas::TxDiffViewModel tx_diff_vm;
+    std::string active_tx_id;
+    if (const char* env_tx = getenv("ATLAS_TX_ID"); env_tx && *env_tx) active_tx_id = env_tx;
+    State<bool> tx_diff_open(false);
+    tx_diff_open.bind(&w);
+    State<int> tx_diff_rev(0);
+    tx_diff_rev.bind(&w);
+    std::shared_ptr<atlas::TxDiffOverlayNode> tx_diff_overlay;
+
+    auto build_tx_sheet_data = [](const atlas::TxDiffViewModel& vm) -> atlas::TxDiffSheetData {
+        atlas::TxDiffSheetData data;
+        data.tx_id = vm.TxId();
+        data.base_dir = vm.BaseDir();
+        data.snapshot_dir = vm.SnapshotDir();
+        data.summary = vm.Summary();
+        data.status_label = vm.StatusLabel();
+        data.error = vm.LastError();
+        data.is_error = vm.Status() == atlas::TxStatus::Error;
+        data.can_commit = vm.CanCommit();
+        data.can_discard = vm.CanDiscard();
+        data.active_filter = static_cast<int>(vm.Filter());
+        const std::vector<atlas::TxFileChange> visible = vm.VisibleChanges();
+        data.rows.reserve(visible.size());
+        for (const atlas::TxFileChange& ch : visible) {
+            atlas::TxDiffRowView row;
+            row.badge = ch.StatusBadge();
+            row.path = ch.path;
+            row.size_label = ch.SizeLabel();
+            row.digest_short = ch.ShortDigest();
+            row.provenance_badge = ch.ProvenanceBadge();
+            row.taint_badge = ch.TaintBadge();
+            data.rows.push_back(std::move(row));
+        }
+        return data;
+    };
+
+    auto open_tx_diff = [&](const std::string& tx_id) {
+        if (tx_id.empty()) return;
+        active_tx_id = tx_id;
+        last_action.set("loading transaction diff " + tx_id + "\xe2\x80\xa6");
+        if (tx_diff_overlay) tx_diff_overlay->Open();
+        w.Invalidate();
+        Task(
+            w,
+            [tx_id] {
+                atlas::BusTxTransport transport;
+                Json payload = Json::MakeObject();
+                payload.set("tx_id", Json::MakeString(tx_id));
+                return transport.Call("registry.tx.diff@v1", payload);
+            },
+            [&, tx_id](atlas::TxCallResult res) {
+                if (tx_diff_vm.ApplyDiffResult(tx_id, res)) {
+                    last_action.set("Transaction " + tx_diff_vm.TxId() + " \xc2\xb7 " +
+                                    tx_diff_vm.Summary());
+                } else {
+                    last_action.set("Failed: " + tx_diff_vm.LastError());
+                }
+                tx_diff_rev.set(tx_diff_rev.get() + 1);
+                if (tx_diff_overlay && tx_diff_open.get()) tx_diff_overlay->Refresh();
+                w.Invalidate();
+            });
+    };
+
+    auto commit_active_tx = [&] {
+        if (!tx_diff_vm.CanCommit()) {
+            last_action.set("Refused: transaction is " + tx_diff_vm.StatusLabel());
+            w.Invalidate();
+            return;
+        }
+        const std::string tx_id = tx_diff_vm.TxId();
+        last_action.set("committing transaction " + tx_id + "\xe2\x80\xa6");
+        Task(
+            w,
+            [tx_id] {
+                atlas::BusTxTransport transport;
+                Json payload = Json::MakeObject();
+                payload.set("tx_id", Json::MakeString(tx_id));
+                return transport.Call("registry.tx.commit@v1", payload);
+            },
+            [&](atlas::TxCallResult res) {
+                if (tx_diff_vm.ApplyCommitResult(res)) {
+                    last_action.set("Committed transaction " + tx_diff_vm.TxId() + " (" +
+                                    tx_diff_vm.Summary() + ")");
+                    refresh();
+                } else {
+                    last_action.set("Failed: " + tx_diff_vm.LastError());
+                }
+                tx_diff_rev.set(tx_diff_rev.get() + 1);
+                if (tx_diff_overlay) tx_diff_overlay->Refresh();
+                w.Invalidate();
+            });
+    };
+
+    auto discard_active_tx = [&] {
+        if (!tx_diff_vm.CanDiscard()) {
+            last_action.set("Refused: transaction is " + tx_diff_vm.StatusLabel());
+            w.Invalidate();
+            return;
+        }
+        const std::string tx_id = tx_diff_vm.TxId();
+        last_action.set("discarding transaction " + tx_id + "\xe2\x80\xa6");
+        Task(
+            w,
+            [tx_id] {
+                atlas::BusTxTransport transport;
+                Json payload = Json::MakeObject();
+                payload.set("tx_id", Json::MakeString(tx_id));
+                return transport.Call("registry.tx.discard@v1", payload);
+            },
+            [&](atlas::TxCallResult res) {
+                if (tx_diff_vm.ApplyDiscardResult(res)) {
+                    last_action.set("Discarded transaction " + tx_diff_vm.TxId());
+                } else {
+                    last_action.set("Failed: " + tx_diff_vm.LastError());
+                }
+                tx_diff_rev.set(tx_diff_rev.get() + 1);
+                if (tx_diff_overlay) tx_diff_overlay->Refresh();
+                w.Invalidate();
+            });
+    };
+
+    auto dispatch_shelf_batch = [&](const Selection& batch_sel, const std::string& args_json) {
+        const std::vector<std::string> batch_paths = batch_sel.Paths();
+        if (batch_paths.empty()) {
+            last_action.set("Refused: shelf is empty");
+            return;
+        }
+        last_action.set("running batch on " + std::to_string(batch_paths.size()) +
+                        (batch_paths.size() == 1 ? " staged item\xe2\x80\xa6" : " staged items\xe2\x80\xa6"));
+        struct BatchOutcome {
+            std::string message;
+            std::string tx_id;
+        };
+        Task(
+            w,
+            [batch_paths, args_json] {
+                BatchOutcome out;
+                Json parsed_args;
+                if (!Json::Parse(args_json, &parsed_args) || !parsed_args.isObject()) {
+                    out.message = "Failed: invalid batch form parameters";
+                    return out;
+                }
+                const std::string app = parsed_args.getString("app");
+                const std::string verb = parsed_args.getString("verb");
+                const std::string mode = parsed_args.getString("mode", "snapshot-tx");
+                const std::string output_dir = parsed_args.getString("output_dir");
+                const Json* dry_node = parsed_args.get("dry_run");
+                const bool dry_run = dry_node && dry_node->type() == Json::Bool && dry_node->asBool();
+
+                if (dry_run) {
+                    out.message = "Dry run: " + app + " / " + verb + " (" + mode + ") on " +
+                                  std::to_string(batch_paths.size()) +
+                                  (batch_paths.size() == 1 ? " item" : " items");
+                    return out;
+                }
+
+                BusClient client;
+                if (client.Connect() != B_OK) {
+                    out.message = "Failed: controller is unavailable";
+                    return out;
+                }
+
+                // When running in snapshot-tx mode with a target directory, open a copy-on-write
+                // snapshot transaction first so Atlas can inspect and commit/discard the result.
+                if (mode == "snapshot-tx" && !output_dir.empty()) {
+                    BusEnvelope tx_req;
+                    tx_req.kind = "request";
+                    tx_req.to = "registry";
+                    tx_req.verb = "registry.tx.begin@v1";
+                    Json tx_payload = Json::MakeObject();
+                    tx_payload.set("base_dir", Json::MakeString(output_dir));
+                    tx_payload.set("label", Json::MakeString(app + "/" + verb));
+                    tx_req.payload = std::move(tx_payload);
+                    BusEnvelope tx_rep;
+                    if (client.Call(tx_req, &tx_rep, 15000000) == B_OK) {
+                        out.tx_id = tx_rep.payload.getString("tx_id");
+                    }
+                }
+
+                Json inputs_arr = Json::MakeArray();
+                for (const std::string& p : batch_paths) {
+                    inputs_arr.push(Json::MakeString(p));
+                }
+                Json payload = Json::MakeObject();
+                payload.set("app", Json::MakeString(app));
+                payload.set("verb", Json::MakeString(verb));
+                payload.set("input", Json::MakeString(batch_paths.front()));
+                payload.set("inputs", std::move(inputs_arr));
+                payload.set("args", parsed_args);
+                if (!out.tx_id.empty()) {
+                    payload.set("tx_id", Json::MakeString(out.tx_id));
+                }
+
+                BusEnvelope req;
+                req.kind = "request";
+                req.to = "registry";
+                req.verb = "registry.invoke@v1";
+                req.payload = std::move(payload);
+                BusEnvelope rep;
+                const status_t rc = client.Call(req, &rep, 60000000);
+                if (rc != B_OK) {
+                    out.message =
+                        "Failed: " + bus_failure_message(rep.payload, "batch dispatch failed");
+                    return out;
+                }
+                if (out.tx_id.empty()) {
+                    out.tx_id = rep.payload.getString("tx_id");
+                }
+                out.message = "completed batch " + verb + " (" +
+                              std::to_string(batch_paths.size()) +
+                              (batch_paths.size() == 1 ? " item)" : " items)");
+                return out;
+            },
+            [&](BatchOutcome outcome) {
+                last_action.set(outcome.message);
+                if (!outcome.tx_id.empty()) {
+                    open_tx_diff(outcome.tx_id);
+                }
+                w.Invalidate();
+            });
+    };
+
     CommandRegistry commands;
     commands.Register(Command{
         "navigate.up", "Go Up", "Navigation", CommandEffect::Read,
@@ -6319,6 +6547,127 @@ int main() {
         },
     });
     commands.Register(Command{
+        "shelf.run_batch", "Run Batch Action on Shelf", "Shelf", CommandEffect::Write,
+        Shortcut{AU_MOD_CTRL | AU_MOD_SHIFT, 'b', "Ctrl+Shift+B"},
+        [&](const Selection&) {
+            return shelf.Empty() ? EnableState::Disabled("Shelf is empty")
+                                 : EnableState::Enabled();
+        },
+        [&](const Selection&) {
+            if (!schema_form_overlay || shelf.Empty()) return;
+            const Selection batch_sel = shelf.AsSelection();
+            const std::string batch_summary = shelf.Summary();
+            std::string default_app = "org.aurora.batch";
+            std::string default_verb = "process@v1";
+            const auto groups = shelf.GroupedByProvenance();
+            for (const ProvenanceGroup& g : groups) {
+                if (!g.app.empty()) {
+                    default_app = g.app;
+                    if (!g.verb.empty()) default_verb = g.verb;
+                    break;
+                }
+            }
+            static constexpr const char* kBatchSchema = R"json({
+                "type": "object",
+                "required": ["app", "verb", "mode"],
+                "properties": {
+                    "app": {
+                        "type": "string",
+                        "title": "Target App",
+                        "description": "App ID serving the batch verb"
+                    },
+                    "verb": {
+                        "type": "string",
+                        "title": "Verb",
+                        "description": "Versioned verb to run (e.g. resize@v1)"
+                    },
+                    "output_dir": {
+                        "type": "path",
+                        "title": "Output Directory",
+                        "description": "Optional target directory (used for snapshot-tx)"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "title": "Execution Mode",
+                        "enum": ["snapshot-tx", "copy", "in-place"],
+                        "default": "snapshot-tx"
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "title": "Dry Run (preview only)",
+                        "default": false
+                    }
+                }
+            })json";
+            std::string parse_err;
+            std::optional<SchemaFormModel> parsed = SchemaFormModel::FromJson(kBatchSchema, &parse_err);
+            if (!parsed) {
+                last_action.set("Failed: " + parse_err);
+                return;
+            }
+            parsed->SetValue("app", default_app);
+            parsed->SetValue("verb", default_verb);
+            parsed->SetValue("output_dir", path.get());
+            schema_form_overlay->Open(
+                std::move(*parsed), "Run Batch Action", batch_summary, "Run Batch",
+                [&, batch_sel](const std::string& args_json) {
+                    dispatch_shelf_batch(batch_sel, args_json);
+                });
+            w.Defer([&w] { w.FocusFirst(); });
+        },
+    });
+    commands.Register(Command{
+        "tx.review", "Review Snapshot Transaction", "Transaction", CommandEffect::Write,
+        Shortcut{AU_MOD_CTRL | AU_MOD_SHIFT, 'd', "Ctrl+Shift+D"},
+        nullptr,
+        [&](const Selection&) {
+            if (!tx_diff_vm.TxId().empty()) {
+                if (tx_diff_overlay) {
+                    tx_diff_overlay->Open();
+                    w.Invalidate();
+                }
+                if (tx_diff_vm.Status() == atlas::TxStatus::Open) {
+                    open_tx_diff(tx_diff_vm.TxId());
+                }
+                return;
+            }
+            if (!active_tx_id.empty()) {
+                open_tx_diff(active_tx_id);
+                return;
+            }
+            if (!schema_form_overlay) return;
+            static constexpr const char* kTxSchema = R"json({
+                "fields": [
+                    {
+                        "name": "tx_id",
+                        "label": "Transaction ID",
+                        "type": "string",
+                        "required": true,
+                        "description": "Snapshot transaction identifier (e.g. tx-...)"
+                    }
+                ]
+            })json";
+            std::string parse_err;
+            std::optional<SchemaFormModel> parsed = SchemaFormModel::FromJson(kTxSchema, &parse_err);
+            if (!parsed) {
+                last_action.set("Failed: " + parse_err);
+                return;
+            }
+            schema_form_overlay->Open(
+                std::move(*parsed), "Review Snapshot Transaction",
+                "Inspect file diff, provenance, and taint before committing",
+                "Inspect Diff",
+                [&](const std::string& args_json) {
+                    Json obj;
+                    if (Json::Parse(args_json, &obj) && obj.isObject()) {
+                        const std::string tx_id = obj.getString("tx_id");
+                        if (!tx_id.empty()) open_tx_diff(tx_id);
+                    }
+                });
+            w.Defer([&w] { w.FocusFirst(); });
+        },
+    });
+    commands.Register(Command{
         "palette.open", "Command Palette", "Palette", CommandEffect::Read,
         Shortcut{AU_MOD_CTRL, 'k', "Ctrl+K"},
         nullptr,
@@ -6405,8 +6754,33 @@ int main() {
         return out;
     };
 
+    schema_form_overlay = atlas::SchemaFormOverlay(
+        explorer_with_dialog, &schema_form_open,
+        [&] {
+            w.Invalidate();
+            focus_active_view();
+        });
+    Desc explorer_with_form = Desc(schema_form_overlay).name("schema-form-overlay");
+
+    tx_diff_overlay = atlas::TxDiffOverlay(
+        explorer_with_form, &tx_diff_open, &tx_diff_rev,
+        [&] { return build_tx_sheet_data(tx_diff_vm); },
+        commit_active_tx,
+        discard_active_tx,
+        [&] {
+            w.Invalidate();
+            focus_active_view();
+        },
+        [&](int filter_idx) {
+            tx_diff_vm.SetFilter(static_cast<atlas::TxFilter>(std::clamp(filter_idx, 0, 3)));
+            tx_diff_rev.set(tx_diff_rev.get() + 1);
+            if (tx_diff_overlay) tx_diff_overlay->Refresh();
+            w.Invalidate();
+        });
+    Desc explorer_with_tx = Desc(tx_diff_overlay).name("tx-diff-overlay");
+
     palette_overlay = atlas::CommandPaletteOverlay(
-        explorer_with_dialog, &palette_open,
+        explorer_with_tx, &palette_open,
         [&](const std::string& q) {
             return commands.SearchPalette(q, current_selection(), palette_extra_entries());
         },
@@ -6489,6 +6863,21 @@ int main() {
             const bool handled = palette_overlay && palette_overlay->HandleKey(k);
             w.Invalidate();
             return handled;
+        }
+        if (tx_diff_open.get()) {
+            const bool handled = tx_diff_overlay && tx_diff_overlay->HandleKey(k);
+            w.Invalidate();
+            return handled;
+        }
+        if (schema_form_open.get()) {
+            if (schema_form_overlay && schema_form_overlay->HandleKey(k)) {
+                w.Invalidate();
+                return true;
+            }
+            if (w.focus() && schema_form_overlay && schema_form_overlay->OwnsFocus(w.focus())) {
+                return false;
+            }
+            return true;
         }
         if (quicklook_open.get()) {
             if (k.evdev == 57 || k.evdev == 1) { // Space or Escape
