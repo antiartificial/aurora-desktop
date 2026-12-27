@@ -163,8 +163,8 @@ A research prototype that demonstrates mechanisms and measures their limits.
 It is not a security boundary against a same-user attacker, and it does not
 boot. Both are on purpose, for now.
 
-Current test surface: **451 compositor tests**, **77 kits CTest targets** carrying
-about 12,100 checks, **56 Go packages** across 17 modules, and **25 demos**.
+Current test surface: **451 compositor tests**, **78 kits CTest targets** carrying
+about 12,200 checks, **56 Go packages** across 17 modules, and **25 demos**.
 `make test` runs `make standalone`, the compositor suite, and the Go modules;
 `ctest --test-dir kits/build` runs the kits; `make demos` runs the demos.
 
