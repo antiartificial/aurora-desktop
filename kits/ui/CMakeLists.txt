@@ -17,7 +17,7 @@ target_link_libraries(aurora_ui_spike PRIVATE aurora_ui)
 # one-file change, which is what lets the twelve be written in parallel.
 add_subdirectory(components)
 
-add_library(aurora_ui_tk STATIC ui.cpp surface.cpp selection.cpp commands.cpp ${AURORA_UI_COMPONENT_SOURCES})
+add_library(aurora_ui_tk STATIC ui.cpp surface.cpp selection.cpp commands.cpp shelf.cpp schema_form.cpp ${AURORA_UI_COMPONENT_SOURCES})
 target_include_directories(aurora_ui_tk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(aurora_ui_tk PUBLIC aurora_ui)
 
@@ -45,6 +45,16 @@ add_test(NAME selection COMMAND test_selection)
 add_executable(test_commands tests/test_commands.cpp)
 target_link_libraries(test_commands PRIVATE aurora_ui_tk)
 add_test(NAME commands COMMAND test_commands)
+
+# Milestone 7: Atlas Shelf (cross-folder staging, dedup, provenance grouping, ShelfBar).
+add_executable(test_shelf tests/test_shelf.cpp)
+target_link_libraries(test_shelf PRIVATE aurora_ui_tk)
+add_test(NAME shelf COMMAND test_shelf)
+
+# Milestone 8: Schema-Generated Parameter Form (JSON parsing, validation, typed args, widgets).
+add_executable(test_schema_form tests/test_schema_form.cpp)
+target_link_libraries(test_schema_form PRIVATE aurora_ui_tk)
+add_test(NAME schema_form COMMAND test_schema_form)
 
 # P6 #5: Atlas names its commands as act: nodes and publishes the descriptor the shell reads.
 add_executable(test_atlas_surface tests/test_atlas_surface.cpp)

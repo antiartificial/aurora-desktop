@@ -20,6 +20,7 @@
 #include "../ui.h"
 #include "../selection.h"
 #include "../commands.h"
+#include "../shelf.h"
 #include "../filebrowse.h"
 #include "../surface.h"
 #include "../folder_state.h"
@@ -390,6 +391,22 @@ static ProvenanceInspection inspect_provenance(const std::string& path) {
                   " · " + std::to_string(grant_count) + " grants";
     if (!when.empty()) out.summary += " · " + when;
     return out;
+}
+
+static ShelfProvenance read_shelf_provenance(const std::string& path) {
+    ShelfProvenance prov;
+    const ProvenanceInspection info = inspect_provenance(path);
+    if (info.json.empty()) return prov;
+    Json record;
+    if (!Json::Parse(info.json, &record) || !record.isObject()) return prov;
+    const std::string app = record.getString("app");
+    const std::string verb = record.getString("verb");
+    if (app.empty() && verb.empty()) return prov;
+    prov.app = app;
+    prov.verb = verb;
+    prov.event_id = record.getString("event_id");
+    prov.known = true;
+    return prov;
 }
 
 class ThumbnailNode final : public Node {
@@ -5875,6 +5892,28 @@ int main() {
                                         44, atlas::BandFill::Chrome, atlas::BandEdge::Bottom,
                                         Insets(8, 8));
 
+    ShelfModel shelf;
+    State<int> shelf_rev(0);
+    shelf_rev.bind(&w);
+
+    Desc shelf_bar = atlas::ShelfBar(
+        &shelf, &shelf_rev,
+        [&](const std::string& remove_path) {
+            if (shelf.Remove(remove_path)) {
+                shelf_rev.set(shelf_rev.get() + 1);
+                last_action.set(shelf.Empty() ? "Cleared shelf" : "Shelf · " + shelf.Summary());
+                w.Invalidate();
+            }
+        },
+        [&] {
+            if (!shelf.Empty()) {
+                shelf.Clear();
+                shelf_rev.set(shelf_rev.get() + 1);
+                last_action.set("Cleared shelf");
+                w.Invalidate();
+            }
+        }).name("shelfbar");
+
     Desc tab_strip = atlas::TabStrip(&tabs, &tab_rev, home_path,
                                      activate_tab_at, close_tab_at, open_new_folder_tab)
                          .name("tabstrip");
@@ -5887,6 +5926,7 @@ int main() {
         (Either(sidebar_open,
                       HSplit(tree, body, sidebar, SplitOpts{20, 40, 0.5f, 3, 45}),
                       body)).weight(1),
+        shelf_bar,
         // The status bar, 26 tall with a hairline above: the count on the left and the last
         // action on the right, in one node, because two halves of one line are never drawn
         // without each knowing the other's width.
@@ -6245,6 +6285,38 @@ int main() {
             return EnableState::Enabled();
         },
         [&](const Selection&) { toggle_focused_selection(); },
+    });
+    commands.Register(Command{
+        "shelf.stage", "Stage Selection to Shelf", "Shelf", CommandEffect::Read,
+        Shortcut{AU_MOD_CTRL | AU_MOD_SHIFT, 's', "Ctrl+Shift+S"},
+        [](const Selection& sel) {
+            return sel.Empty() ? EnableState::Disabled("Select one or more items to stage")
+                               : EnableState::Enabled();
+        },
+        [&](const Selection& sel) {
+            size_t added = 0;
+            for (const SelectionItem& item : sel.items) {
+                if (shelf.StageItem(item, read_shelf_provenance(item.path))) ++added;
+            }
+            shelf_rev.set(shelf_rev.get() + 1);
+            last_action.set(added > 0 ? "Staged · " + shelf.Summary()
+                                      : "Already on shelf · " + shelf.Summary());
+            w.Invalidate();
+        },
+    });
+    commands.Register(Command{
+        "shelf.clear", "Clear Shelf", "Shelf", CommandEffect::Read,
+        Shortcut{0, 0, ""},
+        [&](const Selection&) {
+            return shelf.Empty() ? EnableState::Disabled("Shelf is empty")
+                                 : EnableState::Enabled();
+        },
+        [&](const Selection&) {
+            shelf.Clear();
+            shelf_rev.set(shelf_rev.get() + 1);
+            last_action.set("Cleared shelf");
+            w.Invalidate();
+        },
     });
     commands.Register(Command{
         "palette.open", "Command Palette", "Palette", CommandEffect::Read,

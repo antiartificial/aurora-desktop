@@ -16,6 +16,7 @@
 
 #include "../ui.h"
 #include "../commands.h"
+#include "../shelf.h"
 #include "../text_util.h"
 #include "atlas_tabs.h"
 
@@ -334,6 +335,213 @@ inline Desc TabStrip(const TabModel* model, State<int>* revision, std::string ho
     return std::make_shared<TabStripNode>(model, revision, std::move(home_path),
                                           std::move(on_activate), std::move(on_close),
                                           std::move(on_new));
+}
+
+// Compact horizontal staging shelf bar (docs/aurora-ui.md §8). Measures to 0 px tall when empty
+// so default layouts and golden frames remain bit-identical; when non-empty displays staged count,
+// provenance summary badge, item chips with remove buttons, and a Clear button.
+class ShelfBarNode : public Node {
+public:
+    static constexpr float kHeight = 32.0f;
+    static constexpr float kChipHeight = 22.0f;
+    static constexpr float kChipMaxWidth = 148.0f;
+    static constexpr float kChipCloseWidth = 16.0f;
+    static constexpr float kClearWidth = 52.0f;
+
+    ShelfBarNode(const ShelfModel* model, State<int>* revision,
+                 std::function<void(const std::string&)> on_remove,
+                 std::function<void()> on_clear)
+        : model_(model),
+          revision_(revision),
+          on_remove_(std::move(on_remove)),
+          on_clear_(std::move(on_clear)) {
+        if (revision_) revision_->attach(this);
+    }
+
+    const char* Role() const override { return "region"; }
+
+    Size Measure(const Env&, Constraints c) override {
+        const float w = c.max_w >= 0 ? c.max_w : 400.0f;
+        if (!model_ || model_->Empty()) return Size{w, 0.0f};
+        return Size{w, kHeight};
+    }
+
+    void Draw(au_surface* s, const Env& e) override {
+        chips_.clear();
+        clear_box_ = Rect{};
+        if (!model_ || model_->Empty() || frame.w <= 0 || frame.h <= 0) return;
+
+        au_fill_rect(s, frame.box(), e.surface);
+        au_stroke_line(s, frame.x, frame.y, frame.x + frame.w - 1.0f, frame.y, e.hairline, 1.0f);
+
+        const float cap = e.size * 0.85f;
+        const float cy = frame.y + (frame.h - kChipHeight) * 0.5f;
+        const float base = cy + kChipHeight * 0.72f;
+        float x = frame.x + 8.0f;
+
+        // Reserve space for the trailing Clear button.
+        clear_box_ = Rect{std::max(x, frame.x + frame.w - kClearWidth - 8.0f), cy,
+                          std::min(kClearWidth, std::max(0.0f, frame.w - 16.0f)), kChipHeight};
+        const float right_limit = clear_box_.x - 8.0f;
+
+        // Staged count badge.
+        const std::string count_label = "Shelf (" + std::to_string(model_->Count()) + ")";
+        const float count_w = au_text_width(e.bold, cap, count_label.c_str(), -1) + 14.0f;
+        if (x + count_w <= right_limit) {
+            au_fill_round_rect(s, Rect{x, cy, count_w, kChipHeight}.box(), 4.0f, 4.0f, e.accent);
+            au_text_draw(s, e.bold, cap, count_label.c_str(), -1, x + 7.0f, base, e.accent_ink);
+            x += count_w + 6.0f;
+        }
+
+        // Optional provenance summary badge when at least one item has known provenance.
+        const std::vector<ProvenanceGroup> groups = model_->GroupedByProvenance();
+        std::string prov_badge;
+        size_t attributed = 0;
+        const ProvenanceGroup* first_attr = nullptr;
+        for (const ProvenanceGroup& g : groups) {
+            if (!g.app.empty() || !g.verb.empty()) {
+                if (!first_attr) first_attr = &g;
+                ++attributed;
+            }
+        }
+        if (attributed == 1 && first_attr) {
+            prov_badge = visible_text_controls(first_attr->label);
+        } else if (attributed > 1) {
+            prov_badge = std::to_string(attributed) + " provenance sources";
+        }
+        if (!prov_badge.empty() && x + 48.0f < right_limit) {
+            const float max_pw = std::min(220.0f, (right_limit - x) * 0.45f);
+            const std::string shown = elide_end(e.font, cap, prov_badge, std::max(0.0f, max_pw - 12.0f));
+            const float pw = au_text_width(e.font, cap, shown.c_str(), -1) + 12.0f;
+            if (x + pw <= right_limit) {
+                au_fill_round_rect(s, Rect{x, cy, pw, kChipHeight}.box(), 4.0f, 4.0f, e.surface_hi);
+                au_stroke_round_rect(s, Rect{x, cy, pw, kChipHeight}.box(), 4.0f, 4.0f, e.hairline, 1.0f);
+                au_text_draw(s, e.font, cap, shown.c_str(), -1, x + 6.0f, base, e.dim);
+                x += pw + 6.0f;
+            }
+        }
+
+        // Item chips with per-item remove ("×") affordance.
+        const auto& items = model_->Items();
+        size_t drawn = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const float remaining = right_limit - x;
+            const bool more_after = (i + 1) < items.size();
+            const float reserve_more = more_after ? 54.0f : 0.0f;
+            if (remaining < 46.0f + reserve_more) break;
+
+            const std::string raw_name =
+                items[i].item.name.empty() ? items[i].item.path : items[i].item.name;
+            const std::string clean = visible_text_controls(raw_name);
+            const float text_max = std::min(kChipMaxWidth, remaining - reserve_more) -
+                                   kChipCloseWidth - 10.0f;
+            const std::string label = elide_middle(e.font, cap, clean, std::max(0.0f, text_max));
+            const float label_w = au_text_width(e.font, cap, label.c_str(), -1);
+            const float chip_w = std::min(kChipMaxWidth, label_w + kChipCloseWidth + 12.0f);
+            if (x + chip_w > right_limit - reserve_more) break;
+
+            const Rect box{x, cy, chip_w, kChipHeight};
+            const Rect close_rect{x + chip_w - kChipCloseWidth, cy, kChipCloseWidth, kChipHeight};
+            const bool hov = static_cast<int>(i) == hover_chip_;
+
+            au_fill_round_rect(s, box.box(), 4.0f, 4.0f, hov ? e.hover : e.content);
+            au_stroke_round_rect(s, box.box(), 4.0f, 4.0f, e.hairline, 1.0f);
+            au_text_draw(s, e.font, cap, label.c_str(), -1, x + 6.0f, base, e.fg);
+            au_text_draw(s, e.font, cap, "\xc3\x97", -1, close_rect.x + 3.0f, base,
+                         (hov && hover_close_) ? e.destructive : e.dim);
+
+            chips_.push_back(ChipHit{items[i].item.path, box, close_rect});
+            x += chip_w + 5.0f;
+            ++drawn;
+        }
+
+        if (drawn < items.size() && x + 24.0f <= right_limit) {
+            const std::string more = "+" + std::to_string(items.size() - drawn) + " more";
+            au_text_draw(s, e.font, cap, more.c_str(), -1, x + 2.0f, base, e.dim);
+        }
+
+        // Trailing Clear button.
+        if (clear_box_.w >= 24.0f) {
+            au_fill_round_rect(s, clear_box_.box(), 4.0f, 4.0f,
+                               hover_clear_ ? e.hover : e.surface_hi);
+            au_stroke_round_rect(s, clear_box_.box(), 4.0f, 4.0f, e.hairline, 1.0f);
+            const float cw = au_text_width(e.font, cap, "Clear", -1);
+            au_text_draw(s, e.font, cap, "Clear", -1,
+                         clear_box_.x + std::max(2.0f, (clear_box_.w - cw) * 0.5f), base,
+                         hover_clear_ ? e.destructive : e.fg);
+        }
+    }
+
+    Node* HitTest(float x, float y) override {
+        if (!model_ || model_->Empty() || frame.h <= 0 || !frame.has(x, y)) return nullptr;
+        return this;
+    }
+
+    bool OnHoverAt(float x, float y) override {
+        if (!model_ || model_->Empty() || !frame.has(x, y)) {
+            const bool changed = hover_chip_ != -1 || hover_close_ || hover_clear_;
+            hover_chip_ = -1;
+            hover_close_ = false;
+            hover_clear_ = false;
+            return changed;
+        }
+        int next_chip = -1;
+        bool next_close = false;
+        const bool next_clear = clear_box_.has(x, y);
+        if (!next_clear) {
+            for (size_t i = 0; i < chips_.size(); ++i) {
+                if (chips_[i].box.has(x, y)) {
+                    next_chip = static_cast<int>(i);
+                    next_close = chips_[i].close_box.has(x, y);
+                    break;
+                }
+            }
+        }
+        const bool changed = next_chip != hover_chip_ || next_close != hover_close_ ||
+                             next_clear != hover_clear_;
+        hover_chip_ = next_chip;
+        hover_close_ = next_close;
+        hover_clear_ = next_clear;
+        return changed;
+    }
+
+    void OnPressAt(float x, float y, int) override {
+        if (!model_ || model_->Empty() || !frame.has(x, y)) return;
+        if (clear_box_.has(x, y)) {
+            if (on_clear_) on_clear_();
+            return;
+        }
+        for (const ChipHit& chip : chips_) {
+            if (chip.close_box.has(x, y)) {
+                if (on_remove_) on_remove_(chip.path);
+                return;
+            }
+        }
+    }
+
+private:
+    struct ChipHit {
+        std::string path;
+        Rect box;
+        Rect close_box;
+    };
+
+    const ShelfModel* model_ = nullptr;
+    State<int>* revision_ = nullptr;
+    std::function<void(const std::string&)> on_remove_;
+    std::function<void()> on_clear_;
+    std::vector<ChipHit> chips_;
+    Rect clear_box_;
+    int hover_chip_ = -1;
+    bool hover_close_ = false;
+    bool hover_clear_ = false;
+};
+
+inline Desc ShelfBar(const ShelfModel* model, State<int>* revision,
+                     std::function<void(const std::string&)> on_remove,
+                     std::function<void()> on_clear) {
+    return std::make_shared<ShelfBarNode>(model, revision, std::move(on_remove),
+                                          std::move(on_clear));
 }
 
 // Floating keyboard Command Palette overlay (docs/aurora-ui.md §7).
