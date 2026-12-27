@@ -97,6 +97,11 @@ func (iv *Invoker) Teardown(name string) error {
 func (iv *Invoker) Close() {
 	// Windows first: their teardown revokes handles and unregisters domains.
 	iv.stopLaunches()
+	// Stop attested agent domains and discard lingering open snapshot transactions.
+	iv.stopAgentDomains()
+	if iv.txMgr != nil {
+		iv.txMgr.discardOpen()
+	}
 	iv.regMu.Lock()
 	names := make([]string, 0, len(iv.registered))
 	for n := range iv.registered {

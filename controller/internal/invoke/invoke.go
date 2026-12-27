@@ -101,10 +101,20 @@ type Invoker struct {
 	// DropDeny lists paths a drop may never give away (the powerbox and approval keys), beyond /proc, /sys, /dev.
 	DropDeny []string
 
+	// Snapshotter backs snapshot transactions (ADR 0031). nil defaults to
+	// domain.BtrfsSnapshotter{}, which refuses non-btrfs paths loudly.
+	Snapshotter domain.Snapshotter
+
 	launchOnce sync.Once
 	dropOnce   sync.Once
+	txOnce     sync.Once
+	agentOnce  sync.Once
+	taintOnce  sync.Once
 	dstate     *dropState
 	lstate     *launchState
+	txMgr      *TxManager
+	agentSt    *agentDomainState
+	taintSt    *taintState
 	// catalogMu serializes catalog replacement with operations that retain an app pointer. A
 	// refresh can then decide whether a window is live without racing a just-starting launch.
 	catalogMu sync.RWMutex
@@ -123,6 +133,26 @@ func (iv *Invoker) logf(f string, a ...any) {
 	if iv.Logf != nil {
 		iv.Logf(f, a...)
 	}
+}
+
+func (iv *Invoker) nowTS() string {
+	iv.mu.Lock()
+	if iv.clock == nil {
+		iv.clock = hlc.New()
+	}
+	clk := iv.clock
+	iv.mu.Unlock()
+	return clk.Now().String()
+}
+
+func (iv *Invoker) publishEvent(topic string, payload []byte) error {
+	if iv.Publish != nil {
+		return iv.Publish(topic, payload)
+	}
+	if iv.Caps != nil {
+		return iv.Caps.Publish(topic, payload, nil)
+	}
+	return nil
 }
 
 // domainLock serialises invokes per domain (not per app id): invokes that
@@ -200,6 +230,11 @@ func (iv *Invoker) invokeWithID(ctx context.Context, requestID string, req contr
 	writes := verb.Effect != manifest.EffectRead
 	succeeded := false
 	inputs, output, outputIsDir, e := checkPaths(req, verb, writes)
+	if e != nil {
+		return nil, e
+	}
+	// Sound union taint collection and fail-closed barrier before external verbs (ADR 0031).
+	propagatedTaint, e := iv.enforceAndCollectTaint(req.Verb, verb.Effect, inputs)
 	if e != nil {
 		return nil, e
 	}
@@ -368,7 +403,7 @@ func (iv *Invoker) invokeWithID(ctx context.Context, requestID string, req contr
 		recInputs = []string{""}
 	}
 	rec := prov.Record{File: output, App: app.ID(), Verb: req.Verb, Inputs: recInputs,
-		Domain: ident.ID, DomainAttested: ident.Attested, Args: argsJSON, Isolated: isolated, Committed: committed, Grants: grants, Approval: approval, CapEpoch: cs.epoch, CapNote: cs.note, Reported: reported, TS: iv.clock.Now().String()}
+		Domain: ident.ID, DomainAttested: ident.Attested, Args: argsJSON, Isolated: isolated, Committed: committed, Grants: grants, Approval: approval, CapEpoch: cs.epoch, CapNote: cs.note, Reported: reported, Taint: propagatedTaint, TS: iv.nowTS()}
 	set := iv.SetProvenance
 	if set == nil {
 		set = prov.Write
@@ -376,6 +411,7 @@ func (iv *Invoker) invokeWithID(ctx context.Context, requestID string, req contr
 	if err := set(output, rec); err != nil {
 		iv.logf("WARNING: could not write provenance xattr on %s: %v (event still published)", output, err)
 	}
+	iv.recordOutputTaint(output, propagatedTaint)
 	b, _ := json.Marshal(rec)
 	if err := iv.publishRecord(cs, b); err != nil {
 		iv.logf("WARNING: could not publish %s: %v", prov.Topic, err)

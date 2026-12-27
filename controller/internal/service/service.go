@@ -302,6 +302,22 @@ func (s *Service) dispatch(req proto.Envelope) (out any, e *invoke.Error) {
 		}
 	case "registry.export@v1":
 		return s.export(req)
+	case "registry.tx.begin@v1":
+		return s.txBegin(req)
+	case "registry.tx.diff@v1":
+		return s.txDiff(req)
+	case "registry.tx.commit@v1":
+		return s.txCommit(req)
+	case "registry.tx.discard@v1":
+		return s.txDiscard(req)
+	case "registry.agent.spawn@v1":
+		return s.agentSpawn(req)
+	case "registry.agent.stop@v1":
+		return s.agentStop(req)
+	case "registry.agent.list@v1":
+		return s.agentList(req)
+	case "registry.declassify@v1":
+		return s.declassify(req)
 	case "registry.media.preview@v1":
 		return s.mediaPreview(req)
 	case "registry.media.release@v1":

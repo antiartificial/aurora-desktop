@@ -152,11 +152,17 @@ func (iv *Invoker) Export(ctx context.Context, req ExportRequest) (*ExportResult
 		return nil, fail("no_such_window", "domain %q is ending and cannot export files", "", req.Domain)
 	}
 
-	inFile, srcCap, e := iv.openExportSource(req.Domain, guestPath, dataCap)
+	inFile, srcCap, hostPath, e := iv.openExportSource(req.Domain, guestPath, dataCap)
 	if e != nil {
 		return nil, e
 	}
 	defer inFile.Close()
+
+	// Taint barrier (ADR 0031): registry.export@v1 has effect=external and must
+	// fail closed before deriving handles or staging any bytes if tainted.
+	if e := iv.enforceExportTaint(guestPath, hostPath); e != nil {
+		return nil, e
+	}
 
 	// Enforce grant + read rights via Rights.Reduce before staging any bytes (decisions 0018, 0029).
 	derivedRights, rerr := srcCap.rights.Reduce(object.Read)
@@ -421,23 +427,23 @@ func validateGuestExportPath(p string) *Error {
 	return nil
 }
 
-func (iv *Invoker) openExportSource(domainName, guestPath string, dataCap sourceCap) (*os.File, sourceCap, *Error) {
+func (iv *Invoker) openExportSource(domainName, guestPath string, dataCap sourceCap) (*os.File, sourceCap, string, *Error) {
 	const domainDataGuest = "/domain/data"
 	if guestPath == domainDataGuest {
-		return nil, sourceCap{}, fail("directory_refused", "export refuses directories; only a single regular file is allowed (decision 0029)", guestPath)
+		return nil, sourceCap{}, "", fail("directory_refused", "export refuses directories; only a single regular file is allowed (decision 0029)", guestPath)
 	}
 	if rel, err := filepath.Rel(domainDataGuest, guestPath); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		dataRootPath := filepath.Join(domain.Root(), domainName, "data")
 		dataDir, err := domain.OpenDirNoFollow(dataRootPath)
 		if err != nil {
-			return nil, sourceCap{}, classifyOpenErr(err, guestPath)
+			return nil, sourceCap{}, "", classifyOpenErr(err, guestPath)
 		}
 		defer dataDir.Close()
 		f, err := domain.OpenRegularAtNoFollow(dataDir, rel)
 		if err != nil {
-			return nil, sourceCap{}, classifyOpenErr(err, guestPath)
+			return nil, sourceCap{}, "", classifyOpenErr(err, guestPath)
 		}
-		return f, dataCap, nil
+		return f, dataCap, filepath.Join(dataRootPath, rel), nil
 	}
 
 	// Otherwise, check active drops for this running domain.
@@ -459,7 +465,7 @@ func (iv *Invoker) openExportSource(domainName, guestPath string, dataCap source
 	}
 	st.mu.Unlock()
 	if best == nil {
-		return nil, sourceCap{}, fail("not_permitted", "path %q is outside domain %s data and active drops", "", guestPath, domainName)
+		return nil, sourceCap{}, "", fail("not_permitted", "path %q is outside domain %s data and active drops", "", guestPath, domainName)
 	}
 
 	best.previewMu.Lock()
@@ -469,28 +475,28 @@ func (iv *Invoker) openExportSource(domainName, guestPath string, dataCap source
 	srcCap := best.source
 	st.mu.Unlock()
 	if !live {
-		return nil, sourceCap{}, fail("not_permitted", "the drop backing %q is no longer active", "", guestPath)
+		return nil, sourceCap{}, "", fail("not_permitted", "the drop backing %q is no longer active", "", guestPath)
 	}
 	if bestRel == "." {
 		if best.Dir {
-			return nil, sourceCap{}, fail("directory_refused", "export refuses directories; only a single regular file is allowed (decision 0029)", guestPath)
+			return nil, sourceCap{}, "", fail("directory_refused", "export refuses directories; only a single regular file is allowed (decision 0029)", guestPath)
 		}
 		f, err := domain.OpenRegularNoFollow(best.Host)
 		if err != nil {
-			return nil, sourceCap{}, classifyOpenErr(err, guestPath)
+			return nil, sourceCap{}, "", classifyOpenErr(err, guestPath)
 		}
-		return f, srcCap, nil
+		return f, srcCap, best.Host, nil
 	}
 	dropDir, err := domain.OpenDirNoFollow(best.Host)
 	if err != nil {
-		return nil, sourceCap{}, classifyOpenErr(err, guestPath)
+		return nil, sourceCap{}, "", classifyOpenErr(err, guestPath)
 	}
 	defer dropDir.Close()
 	f, err := domain.OpenRegularAtNoFollow(dropDir, bestRel)
 	if err != nil {
-		return nil, sourceCap{}, classifyOpenErr(err, guestPath)
+		return nil, sourceCap{}, "", classifyOpenErr(err, guestPath)
 	}
-	return f, srcCap, nil
+	return f, srcCap, filepath.Join(best.Host, bestRel), nil
 }
 
 func classifyOpenErr(err error, guestPath string) *Error {

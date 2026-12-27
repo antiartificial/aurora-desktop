@@ -315,7 +315,9 @@ type Record struct {
 	// xattr. Capped at MaxReported bytes: an xattr is small and a record
 	// that cannot be written is no record at all.
 	Reported json.RawMessage `json:"reported,omitempty"`
-	TS       string          `json:"ts"`
+	// Taint holds the sound union of taint labels propagated from inputs (ADR 0031).
+	Taint []string `json:"taint,omitempty"`
+	TS    string   `json:"ts"`
 }
 
 // MaxReported bounds Record.Reported.
