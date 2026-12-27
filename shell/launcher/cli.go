@@ -37,11 +37,30 @@ type Env struct {
 const usage = `aurora - the Aurora launcher
 
 Usage:
-  aurora open <file>            pick a verb for a file and run it
+  aurora open <file>...         pick a verb for one or more files and run it
   aurora open --pick            choose the input in the powerbox instead (the
                                 controller can then tell your pick from a typed path)
   aurora chain <file> --verb A --verb B
                                 run A, then feed its output to B
+  aurora cancel <request-id> [--json]
+                                stop a running verb and report clean vs partial/not-undone status
+  aurora tx begin <dir> [--domain DOMAIN] [--label LABEL] [--json]
+                                start a copy-on-write snapshot transaction on a directory
+  aurora tx diff <tx-id> [--json]
+                                inspect added, modified and deleted files with provenance and taint
+  aurora tx commit <tx-id> [--json]
+                                atomically apply an open snapshot transaction
+  aurora tx discard <tx-id> [--json]
+                                discard an open snapshot transaction without touching the base dir
+  aurora agent spawn <name> [--root mode:path]... [--verb app/verb]... [--ui ui.slug]... [--ttl SECONDS] [--json]
+                                spawn an isolated per-session agent domain with explicit capabilities
+  aurora agent list [--json]    list active agent domains
+  aurora agent stop <domain> [--identity IDENTITY] [--json]
+                                stop an agent domain and revoke its capability handles
+  aurora declassify <path> --label L [--label L2]... --reason R [--json]
+                                record an explicit user declassification of taint labels on a file
+  aurora export <domain> <guest-path> [--app APP] [--json]
+                                stage a single regular file read-only out of a running domain
   aurora recipe list [--dir DIR] [--json]
                                 list saved .recipe.toml recipes
   aurora recipe show <id> [--dir DIR] [--json]
@@ -61,11 +80,13 @@ Usage:
                                 answers approval requests on /dev/tty
   aurora approvals [--yes]      only answer approval requests on /dev/tty
                                 (a destructive or external verb blocks until you do)
-  aurora activity [--log DIR] [--since D]
+  aurora chronicle [--log DIR|FILE] [--since D]
+  aurora activity [--log DIR|FILE] [--since D]
                                 timeline of everything the bus log recorded: each invoke
                                 with its grants, approval (route, decider, domain trust),
                                 handle ids and output provenance; unmatched entries and
                                 hidden state (timeouts, claims, unlogged revokes) are listed
+                                ("chronicle" is the stable alias for "activity")
   aurora query                  list saved queries (NAME.query files kept by indexd)
   aurora query run NAME [--watch] [--count N] [--json]
                                 the files a saved query matches; --watch then streams new
@@ -140,6 +161,16 @@ func Run(env *Env, args []string) int {
 		return cmdOpen(env, rest)
 	case "chain":
 		return cmdChain(env, rest)
+	case "cancel":
+		return cmdCancel(env, rest)
+	case "tx":
+		return cmdTx(env, rest)
+	case "agent":
+		return cmdAgent(env, rest)
+	case "declassify":
+		return cmdDeclassify(env, rest)
+	case "export":
+		return cmdExport(env, rest)
 	case "recipe":
 		return cmdRecipe(env, rest)
 	case "plumb":
@@ -152,8 +183,8 @@ func Run(env *Env, args []string) int {
 		return cmdApprovals(env, rest)
 	case "watch":
 		return cmdWatch(env, rest)
-	case "activity":
-		return cmdActivity(env, rest)
+	case "activity", "chronicle":
+		return cmdActivityNamed(env, cmd, rest)
 	case "query":
 		return cmdQuery(env, rest)
 	case "ui":

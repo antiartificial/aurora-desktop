@@ -126,8 +126,9 @@ func deriveOutput(input, verb string, args map[string]any) string {
 type runOpts struct {
 	pick        func([]invoke.ArgSpec) (map[string]string, error) // which --arg values apply to this verb
 	interactive bool
-	output      string // explicit output path, else derived
-	inTicket    string // powerbox ticket for the input, if it was picked
+	inputs      []string // optional batch inputs (>1 files); Input stays inputs[0]
+	output      string   // explicit output path, else derived
+	inTicket    string   // powerbox ticket for the input, if it was picked
 	// pickOutput, when set, has the user choose the output in the powerbox;
 	// the argument is the proposed path.
 	pickOutput func(proposed string) (PickResult, error)
@@ -157,8 +158,12 @@ func runVerb(ctx context.Context, env *Env, be invoke.Backend, input string, v i
 		return "", err
 	}
 	req := invoke.Request{App: v.App, Verb: v.Name, Input: input, Args: rawArgs, Output: o.output}
+	if len(o.inputs) > 1 {
+		req.Input = o.inputs[0]
+		req.Inputs = append([]string(nil), o.inputs...)
+	}
 	if req.Output == "" && v.Effect != invoke.EffectRead {
-		req.Output = deriveOutput(input, v.Name, args)
+		req.Output = deriveOutput(req.Input, v.Name, args)
 	}
 	req.Ticket = o.inTicket
 	if o.pickOutput != nil && v.Effect != invoke.EffectRead {
@@ -168,7 +173,11 @@ func runVerb(ctx context.Context, env *Env, be invoke.Backend, input string, v i
 		}
 		req.Output, req.OutputTicket = pr.Path, pr.Ticket
 	}
-	fmt.Fprintf(env.Out, "Running %s (%s) on %s ...\n", v.Name, v.App, input)
+	if len(req.Inputs) > 1 {
+		fmt.Fprintf(env.Out, "Running %s (%s) on %d inputs (%s) ...\n", v.Name, v.App, len(req.Inputs), strings.Join(req.Inputs, ", "))
+	} else {
+		fmt.Fprintf(env.Out, "Running %s (%s) on %s ...\n", v.Name, v.App, req.Input)
+	}
 	if v.NeedsApproval() {
 		// The invoke blocks in the controller until someone answers; answer
 		// here, in the same terminal flow, on /dev/tty.
@@ -212,7 +221,7 @@ func runVerb(ctx context.Context, env *Env, be invoke.Backend, input string, v i
 
 func cmdOpen(env *Env, args []string) int {
 	var c common
-	fs := newFlags(env, "open", "open <file>|--pick [--verb NAME] [--app ID] [--arg k=v]... [--output PATH]", &c)
+	fs := newFlags(env, "open", "open <file>...|--pick [--verb NAME] [--app ID] [--arg k=v]... [--output PATH]", &c)
 	verb := fs.String("verb", "", "run this verb without the picker")
 	app := fs.String("app", "", "disambiguate --verb when several apps offer it")
 	output := fs.String("output", "", "output path (default: next to the input)")
@@ -239,8 +248,8 @@ func cmdOpen(env *Env, args []string) int {
 		defer be.Close()
 		return pickOpen(context.Background(), env, be, *verb, *app, *output, supplied)
 	}
-	if len(pos) != 1 {
-		fmt.Fprintln(env.Err, "aurora open: need exactly one file")
+	if len(pos) == 0 {
+		fmt.Fprintln(env.Err, "aurora open: need at least one file")
 		return 2
 	}
 	supplied, err := parseKV(kv)
@@ -248,44 +257,81 @@ func cmdOpen(env *Env, args []string) int {
 		fmt.Fprintf(env.Err, "aurora open: %v\n", err)
 		return 2
 	}
-	file, err := filepath.Abs(pos[0])
-	if err != nil {
-		return fail(env, err)
-	}
-	mime, err := DetectMIME(file)
-	if err != nil {
-		return fail(env, err)
+	files := make([]string, len(pos))
+	mimes := make([]string, len(pos))
+	seenMIME := make(map[string]bool, len(pos))
+	uniqueMIMEs := make([]string, 0, len(pos))
+	for i, raw := range pos {
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			return fail(env, err)
+		}
+		m, err := DetectMIME(abs)
+		if err != nil {
+			return fail(env, err)
+		}
+		files[i] = abs
+		mimes[i] = m
+		if !seenMIME[m] {
+			seenMIME[m] = true
+			uniqueMIMEs = append(uniqueMIMEs, m)
+		}
 	}
 	be := env.Backend(c.socket, c.timeout)
 	defer be.Close()
 	ctx := context.Background()
-	all, err := be.Verbs(ctx, mime)
+	queryMIME := ""
+	if len(uniqueMIMEs) == 1 {
+		queryMIME = uniqueMIMEs[0]
+	}
+	all, err := be.Verbs(ctx, queryMIME)
 	if err != nil {
 		return fail(env, err)
 	}
 	// Filter again client-side: cheap, and it keeps a registry that ignores
-	// "accepts" from offering verbs that cannot take this file.
-	verbs := FilterByMIME(all, mime)
-	fmt.Fprintf(env.Out, "%s  (%s)\n", file, mime)
+	// "accepts" from offering verbs that cannot take every input file.
+	verbs := all
+	for _, m := range uniqueMIMEs {
+		verbs = FilterByMIME(verbs, m)
+	}
+	for i, f := range files {
+		fmt.Fprintf(env.Out, "%s  (%s)\n", f, mimes[i])
+	}
 	if len(verbs) == 0 {
-		fmt.Fprintf(env.Err, "aurora: no verbs accept %s\n", mime)
+		fmt.Fprintf(env.Err, "aurora: no verbs accept %s\n", strings.Join(uniqueMIMEs, ", "))
 		return 1
 	}
 	var chosen invoke.Verb
 	if *verb != "" {
 		chosen, err = ResolveVerb(verbs, *verb, *app)
 	} else {
-		PrintVerbs(env.Out, verbs, true)
-		chosen, err = pickVerb(verbs, env.In, env.Out)
+		pickList := verbs
+		if len(files) > 1 {
+			var batch []invoke.Verb
+			for _, v := range verbs {
+				if v.Cardinality == "many" {
+					batch = append(batch, v)
+				}
+			}
+			if len(batch) > 0 {
+				pickList = batch
+			}
+		}
+		PrintVerbs(env.Out, pickList, true)
+		chosen, err = pickVerb(pickList, env.In, env.Out)
 	}
 	if err != nil {
 		return fail(env, err)
 	}
-	_, err = runVerb(ctx, env, be, file, chosen, runOpts{
+	opts := runOpts{
 		pick:        func([]invoke.ArgSpec) (map[string]string, error) { return supplied, nil },
 		interactive: len(supplied) == 0,
 		output:      *output,
-	})
+	}
+	if len(files) > 1 {
+		opts.inputs = files
+	}
+	_, err = runVerb(ctx, env, be, files[0], chosen, opts)
 	if err != nil {
 		return fail(env, err)
 	}

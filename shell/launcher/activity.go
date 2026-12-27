@@ -78,8 +78,12 @@ func (b *busBackend) ReadLog(ctx context.Context) ([]proto.Envelope, error) {
 }
 
 func cmdActivity(env *Env, args []string) int {
+	return cmdActivityNamed(env, "activity", args)
+}
+
+func cmdActivityNamed(env *Env, name string, args []string) int {
 	var c common
-	fs := newFlags(env, "activity", "activity [--log DIR|FILE] [--since DURATION]", &c)
+	fs := newFlags(env, name, name+" [--log DIR|FILE] [--since DURATION]", &c)
 	dir := fs.String("log", "", "read this log directory (or seg-*.jsonl file) directly instead of asking busd")
 	since := fs.Duration("since", 0, "only entries newer than this (an invoke that began earlier shows its later events as unattributed)")
 	if _, err := parseInterleaved(fs, args); err != nil {
