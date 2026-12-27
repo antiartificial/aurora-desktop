@@ -30,6 +30,8 @@ type Env struct {
 	// Yes auto-allows approval requests raised by this command's own invokes
 	// (--yes). A test affordance that defeats approval.
 	Yes bool
+	// RecipeDir overrides the default recipe store directory when set.
+	RecipeDir string
 }
 
 const usage = `aurora - the Aurora launcher
@@ -40,6 +42,14 @@ Usage:
                                 controller can then tell your pick from a typed path)
   aurora chain <file> --verb A --verb B
                                 run A, then feed its output to B
+  aurora recipe list [--dir DIR] [--json]
+                                list saved .recipe.toml recipes
+  aurora recipe show <id> [--dir DIR] [--json]
+                                inspect a saved recipe's parameters and steps
+  aurora recipe save <id> [--from-log DIR|FILE] [--output FILE] [--last N]
+                                synthesize a reusable recipe from the Chronicle
+  aurora recipe run <id> --input FILE [--arg k=v]... [--output PATH]
+                                run a saved recipe step by step through the controller
   aurora plumb SELECTION [--path|--mime|--text] [--limit N] [--json]
                                 what could be done with a selection: a path, a MIME type
                                 (--mime), or text that looks like a path, path:line:col,
@@ -130,6 +140,8 @@ func Run(env *Env, args []string) int {
 		return cmdOpen(env, rest)
 	case "chain":
 		return cmdChain(env, rest)
+	case "recipe":
+		return cmdRecipe(env, rest)
 	case "plumb":
 		return cmdPlumb(env, rest)
 	case "verbs":

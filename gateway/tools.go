@@ -35,6 +35,7 @@ type Tool struct {
 	publisher         string
 	ui                bool
 	uiService         string
+	recipe            bool
 }
 
 var badToolChar = regexp.MustCompile(`[^A-Za-z0-9_.-]`)
@@ -394,6 +395,13 @@ func (g *Gateway) toolsForPolicy(ctx context.Context, pol *Policy) ([]Tool, erro
 			seen[t.Name] = true
 			out = append(out, t)
 		}
+	}
+	for _, t := range g.recipeTools(pol) {
+		for seen[t.Name] {
+			t.Name += "_"
+		}
+		seen[t.Name] = true
+		out = append(out, t)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	out = append(out, resultTool())

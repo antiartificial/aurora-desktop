@@ -1,6 +1,6 @@
 # 0029. Exporting a file out of a domain, and the authority that makes it possible
 
-- **Status:** proposed
+- **Status:** accepted (ratified 2026-12-26)
 - **Date:** 2026-12-18
 
 ## Context
@@ -142,3 +142,11 @@ having rather than an obstacle to route around.
 - `demos/drag-drop/run.sh` grows a confined-source case, which is currently the thing it
   cannot cover; as with the rest of `0020`, a real host is checked by hand with
   `--manual`.
+
+## Ratification and verification (2026-12-26)
+
+Accepted with `registry.export@v1` (`effect=external`), `O_NOFOLLOW` staging under `$XDG_RUNTIME_DIR/aurora/exports`, `access=staged` handles, `grant` + `Rights.Reduce(Read)` enforcement, non-blocking compositor drag-out wiring, and `provenance.exported` events verified by:
+
+- Controller export staging, rights enforcement, TTL/unread cleanup, and drop wire protocol: `controller/internal/invoke/export_test.go` (`TestExportSingleFileStagesDerivesStagedCapAndLogsProvenance`, `TestExportFromActiveDropCopiesNeverMapsHostPath`, `TestExportRefusesInvalidInputsLoudly`, `TestExportEnforcesGrantRightLocallyAndOnBus`, `TestExportBoundedLifetimeUnreadCleanupAndTTLReaper`, `TestDropServerExportWireProtocolAndFixture`, `TestMintSendsRealRightsOnInvoke`).
+- Registry verb boundary: `controller/internal/service/export_test.go` (`TestExportRegistryVerbStagesRecordsProvenanceAndRefusesDomains`).
+- End-to-end stack regression: `demos/file-export/run.sh`.

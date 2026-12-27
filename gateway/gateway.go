@@ -82,6 +82,9 @@ type Gateway struct {
 	ApprovalWait time.Duration
 	// Home expands "~/" in declared capability paths (default: user's home).
 	Home string
+	// RecipeDir enables the aurora.recipe.* MCP tools backed by <id>.recipe.toml
+	// files in this directory when non-empty.
+	RecipeDir string
 
 	session string
 	mu      sync.Mutex
@@ -431,6 +434,9 @@ func (g *Gateway) Call(ctx context.Context, agent, name string, raw json.RawMess
 	}
 	if tool.ui {
 		return g.callUI(ctx, agent, pol, tool, id, args)
+	}
+	if tool.recipe {
+		return g.callRecipe(ctx, agent, pol, tool, id, args)
 	}
 	if tool.system {
 		return g.callSystem(ctx, agent, pol, tool, id, args)

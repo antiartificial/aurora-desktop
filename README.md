@@ -104,7 +104,7 @@ demos/full-stack/run.sh
 |---|---|
 | **The bus** | Typed envelopes. Identity is stamped from kernel facts, never from what a client claims. Capability handles, sealed-memfd segments. |
 | **Domains** | One bubblewrap sandbox and one subordinate uid per action. Grants revoked on exit. cgroups. |
-| **The chronicle** | An append-only, hash-chained log of everything the system did, with invariant-checked replay, feeding both `aurora activity` and the live-query index. *(Unnamed in the code today — see [open question](#open-questions).)* |
+| **Chronicle** | An append-only, hash-chained log of everything the system did, with invariant-checked replay, feeding both `aurora activity` and the live-query index. *(Named in decision 0032; `buslog` and `aurora activity` remain permanent stable aliases.)* |
 | **The powerbox** | Grants created by a human gesture, carried as single-use HMAC tickets, redeemed once. |
 | **The trusted path** | Prompts drawn by the compositor, excluded from client captures, with an arming delay so a stray keystroke cannot answer one. |
 | **The compositor** | Real dual-Kawase glass, Flip 3D, fractional-scale HiDPI, decorations with edge resize, XWayland, IME, clipboard and drag-and-drop bridged both ways with the host. |
@@ -168,9 +168,7 @@ about 12,000 checks, **55 Go packages** across 16 modules, and **23 demos**.
 
 ### Open questions
 
-- **A name for the chronicle.** The append-only provenance log is the system's
-  most distinctive piece and has no name in the code. It is referred to above
-  as "the chronicle"; nothing is named that yet.
+- **Chronicle naming (resolved by decision 0032).** The append-only hash-chained provenance log is officially named **Chronicle**, with `bus/buslog`, `bus.log@v1`, and `aurora activity` kept as permanent stable aliases.
 
 ---
 
@@ -188,7 +186,7 @@ gateway/      MCP tools from manifests, effect-class policy
 supervisor/   restart policy, bus-level health checks
 apps/         lumen, the Haiku apps, the ImageMagick and ffmpeg wrappers
 branding/     the icon, and `make icon` to install it
-contracts/    29 decision records and the theme contract
+contracts/    32 decision records and the theme contract
 docs/         the design specs, and the site
 ```
 
@@ -199,7 +197,7 @@ docs/         the design specs, and the site
 - [`docs/atlas-design.md`](docs/atlas-design.md) — the file manager, specified before it is built
 - [`docs/performance-architecture.md`](docs/performance-architecture.md) — the frame budget, measured
 - [`docs/visual-system.md`](docs/visual-system.md) — the glass design system
-- [`contracts/decisions/`](contracts/decisions/) — 29 records, each saying what it left undecided
+- [`contracts/decisions/`](contracts/decisions/) — 32 records, each saying what it left undecided
 
 ## Building
 

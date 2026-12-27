@@ -10,6 +10,7 @@ use (
 	./contracts/manifest
 	./contracts/object
 	./contracts/plumb
+	./contracts/recipe
 	./contracts/surface
 	./controller
 	./gateway

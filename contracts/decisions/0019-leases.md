@@ -1,6 +1,6 @@
 # 0019. Leases, and where a lease cannot exist
 
-Status: proposed. Follows `0018`, which made rights a thing a handle can drop.
+Status: accepted (ratified 2026-12-26). Follows `0018`, which made rights a thing a handle can drop.
 
 ## What a lease is
 
@@ -140,3 +140,11 @@ a file. The two are not substitutes.
 4. Tier 2 stays unbuilt until something needs it badly enough to pay the
    latency and the liveness coupling. Revisit if a file grant to an untrusted app
    ever becomes the common case rather than the exception.
+
+## Ratification and verification (2026-12-26)
+
+Accepted with Tier 1 mediated leases, honest `access` labelling (`mounted` | `mediated` | `staged`), and fail-closed refusal for non-mediated targets verified by:
+
+- Bus lease lifecycle and refusal of non-mediated/staged handles: `bus/server/lease_test.go` (`TestLeaseIsADerivedHandleUnderDeriveRules`, `TestLeaseEndsAtReplyAndIsRefusedAfter`, `TestNoLeaseOverWhatIsNotMediated`, `TestAccessAndLeaseAreInTheCapEvents`), `bus/server/derive_test.go` (`TestDeriveStagedAccessTierAndLeaseRefusal`).
+- Chronicle replay verification: `bus/replay/lease_test.go` (`TestLifecycleCheckKnowsALeaseEndsAtReply`).
+- Provenance tier honesty: `controller/internal/invoke/access_test.go` (`TestMountedGrantIsNeverLabelledALease`), `controller/internal/prov/access_test.go` (`TestStagedAccessNoteAndGrantRights`).

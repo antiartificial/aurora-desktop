@@ -1,6 +1,6 @@
 # 0018. One object namespace, and rights on the handle
 
-Status: proposed. Supersedes the resource naming in `0001` and the ad-hoc names
+Status: accepted (ratified 2026-12-26). Supersedes the resource naming in `0001` and the ad-hoc names
 in `0014` (devices) and `0015` (hosts); those records keep their numbers and
 their reasoning, only the spelling of a resource changes.
 
@@ -169,3 +169,11 @@ this record there was no "rights" for a lease to drop.
    derived. That is the existing `cap_not_minter` rule applied unchanged, and it
    is the right default; noted because it is the kind of thing a reader assumes
    the other way.
+
+## Ratification and verification (2026-12-26)
+
+Accepted after implementation and lockstep rights enforcement (closing item 5):
+
+- Object grammar and `Rights.Reduce` monotonicity: `contracts/object/object_test.go` (`TestSameObjectUnderDifferentRights`, `TestRightsRoundTripAndStableSpelling`).
+- Bus charset and derivation/revocation tree: `bus/server/caplog_test.go` (`TestResourceCharsetAdmitsTheObjectNamespace`), `bus/server/derive_test.go` (`TestMintRecordsRightsAndOmissionIsNone`, `TestDeriveStagedAccessTierAndLeaseRefusal`).
+- Controller rights minting and enforcement at export: `controller/internal/invoke/export_test.go` (`TestMintSendsRealRightsOnInvoke`, `TestExportEnforcesGrantRightLocallyAndOnBus`).

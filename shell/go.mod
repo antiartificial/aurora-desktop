@@ -6,10 +6,13 @@ replace github.com/antiartificial/aurora/bus => ../bus
 
 replace github.com/antiartificial/aurora/contracts/plumb => ../contracts/plumb
 
+replace github.com/antiartificial/aurora/contracts/recipe => ../contracts/recipe
+
 require (
 	github.com/antiartificial/aurora/bus v0.0.0
 	github.com/antiartificial/aurora/contracts/invoke v0.0.0
 	github.com/antiartificial/aurora/contracts/plumb v0.0.0
+	github.com/antiartificial/aurora/contracts/recipe v0.0.0
 	github.com/antiartificial/aurora/controller v0.0.0
 	github.com/antiartificial/aurora/registry v0.0.0
 )
