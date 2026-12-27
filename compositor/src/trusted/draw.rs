@@ -38,6 +38,8 @@ pub const CLAIM: [u8; 4] = [235, 160, 255, 255];
 const BANNER_H: usize = 22;
 /// Height of one row of body text, logical pixels.
 const ROW_H: usize = 18;
+/// Fixed compositor-owned honesty line for `external` effects: never suppressible by client data.
+pub const EXTERNAL_UNDO_WARNING: &str = "Aurora cannot undo this.";
 
 /// Which end of an over-long string survives the cut.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,19 +111,14 @@ fn wrap(t: &mut TextSystem, s: &str, spec: &FontSpec, scale: f64, max_w: f32, ma
     lines
 }
 
-/// Rasterise the panel for `p` at `scale`. `secs_left` and `queued` are the
-/// only non-request inputs. Layout is in LOGICAL units (what it always was, in
-/// pixels, at scale 1); the canvas is `logical * scale` device pixels and the
-/// text is shaped and rasterised at that size by the compositor's one text
-/// stack (`text.rs`), so the prompt is as sharp as the rest of the chrome.
-/// `out_w` is the output width in logical units. Text is still reduced to
-/// printable ASCII before it gets here.
-pub fn panel(p: &Pending, queued: usize, secs_left: u64, out_w: usize, t: &mut TextSystem, scale: f64) -> Canvas {
-    let w = out_w.saturating_sub(48).clamp(320, 800);
-    let d = |v: usize| (v as f64 * scale).round() as usize;
-    let (text_w, value_x, value_w) = ((w - 40) as f32, 20.0 + 64.0, (w - 104) as f32);
-    let (body, status, head, button) = (FontSpec::new(14.0), FontSpec::new(14.0).bold(), FontSpec::new(26.0).bold(), FontSpec::new(24.0).bold());
-    let r = &p.req;
+/// Build the key/value rows rendered inside the trusted approval panel.
+fn panel_rows(
+    r: &super::Request,
+    t: &mut TextSystem,
+    scale: f64,
+    value_w: f32,
+) -> Vec<(String, String, [u8; 4], Elide, bool)> {
+    let body = FontSpec::new(14.0);
     // label, value, colour, elide, bold
     let mut rows: Vec<(String, String, [u8; 4], Elide, bool)> = Vec::new();
     let catalog_update = r.kind == "manifest_update";
@@ -143,12 +140,10 @@ pub fn panel(p: &Pending, queued: usize, secs_left: u64, out_w: usize, t: &mut T
                     "Review part {} of {} before {action}",
                     r.change_page, r.change_pages
                 )
+            } else if app_install {
+                "Review the app and its declared permissions before installation".into()
             } else {
-                if app_install {
-                    "Review the app and its declared permissions before installation".into()
-                } else {
-                    "Apply these declared app permission changes".into()
-                }
+                "Apply these declared app permission changes".into()
             },
             WARN,
             Elide::Head,
@@ -310,6 +305,32 @@ pub fn panel(p: &Pending, queued: usize, secs_left: u64, out_w: usize, t: &mut T
             Elide::Head,
             false,
         ));
+        if r.effect == super::socket::effect::EXTERNAL {
+            rows.push((
+                String::new(),
+                EXTERNAL_UNDO_WARNING.into(),
+                WARN,
+                Elide::Head,
+                true,
+            ));
+        }
+        if let Some(preview) = r.effect_preview.as_deref() {
+            let preview = clean(preview);
+            if !preview.trim().is_empty() {
+                for (i, line) in wrap(t, &preview, &body, scale, value_w, 3)
+                    .into_iter()
+                    .enumerate()
+                {
+                    rows.push((
+                        if i == 0 { "Preview" } else { "" }.into(),
+                        line,
+                        TEXT,
+                        Elide::Head,
+                        false,
+                    ));
+                }
+            }
+        }
         if r.grants.is_empty() {
             rows.push(("Grants".into(), "(none)".into(), DIM, Elide::Head, false));
         }
@@ -344,6 +365,28 @@ pub fn panel(p: &Pending, queued: usize, secs_left: u64, out_w: usize, t: &mut T
             ));
         }
     }
+    rows
+}
+
+/// Rasterise the panel for `p` at `scale`. `secs_left` and `queued` are the
+/// only non-request inputs. Layout is in LOGICAL units (what it always was, in
+/// pixels, at scale 1); the canvas is `logical * scale` device pixels and the
+/// text is shaped and rasterised at that size by the compositor's one text
+/// stack (`text.rs`), so the prompt is as sharp as the rest of the chrome.
+/// `out_w` is the output width in logical units. Text is still reduced to
+/// printable ASCII before it gets here.
+pub fn panel(p: &Pending, queued: usize, secs_left: u64, out_w: usize, t: &mut TextSystem, scale: f64) -> Canvas {
+    let w = out_w.saturating_sub(48).clamp(320, 800);
+    let d = |v: usize| (v as f64 * scale).round() as usize;
+    let (text_w, value_x, value_w) = ((w - 40) as f32, 20.0 + 64.0, (w - 104) as f32);
+    let (body, status, head, button) = (FontSpec::new(14.0), FontSpec::new(14.0).bold(), FontSpec::new(26.0).bold(), FontSpec::new(24.0).bold());
+    let r = &p.req;
+    let catalog_update = r.kind == "manifest_update";
+    let app_install = r.kind == "app_install";
+    let catalog_review = catalog_update || app_install;
+    let v = &r.verification;
+    let verified = v.verdict == Verdict::Verified;
+    let rows = panel_rows(r, t, scale, value_w);
     let banner = if catalog_review || (verified && v.mismatch.is_none()) {
         0
     } else {
@@ -490,9 +533,8 @@ mod elide_tests {
         format!("{mode} {path} (powerbox)")
     }
 
-    fn powerbox_panel(grants: Vec<String>) -> Canvas {
-        let mut text = TextSystem::new("", "");
-        let request = Request {
+    fn approval_req(effect: &str, grants: Vec<String>, effect_preview: Option<String>) -> Request {
+        Request {
             kind: "approval".into(),
             request_id: "test".into(),
             app: "Atlas".into(),
@@ -500,7 +542,8 @@ mod elide_tests {
             domain_identity: "domain:win-atlas-test:test".into(),
             verification: crate::trusted::verify::Verification::unchecked(),
             verb: "drop".into(),
-            effect: crate::trusted::socket::effect::EXTERNAL.into(),
+            effect: effect.into(),
+            effect_preview,
             grants,
             changes: vec![],
             change_labels: vec![],
@@ -509,7 +552,11 @@ mod elide_tests {
             manifest_digest: String::new(),
             args: "{}".into(),
             request_sha256: String::new(),
-        };
+        }
+    }
+
+    fn render_req(request: Request) -> Canvas {
+        let mut text = TextSystem::new("", "");
         let pending = Pending {
             id: 1,
             req: request,
@@ -518,6 +565,76 @@ mod elide_tests {
             out: UnixStream::pair().unwrap().0,
         };
         panel(&pending, 1, 30, 1280, &mut text, 1.0)
+    }
+
+    fn powerbox_panel(grants: Vec<String>) -> Canvas {
+        render_req(approval_req(crate::trusted::socket::effect::EXTERNAL, grants, None))
+    }
+
+    #[test]
+    fn external_prompts_always_render_the_compositor_undo_warning() {
+        let mut text = TextSystem::new("", "");
+        let ext = approval_req(crate::trusted::socket::effect::EXTERNAL, vec![], None);
+        let rows = panel_rows(&ext, &mut text, 1.0, VALUE_W);
+        let warn_row = rows.iter().find(|r| r.1 == EXTERNAL_UNDO_WARNING);
+        assert!(warn_row.is_some(), "external prompt must include {EXTERNAL_UNDO_WARNING:?}: {rows:?}");
+        let warn_row = warn_row.unwrap();
+        assert_eq!(warn_row.2, WARN);
+        assert!(warn_row.4, "warning line should be bold");
+
+        // Compare rendered canvases: external adds the warning row over an otherwise identical destructive prompt.
+        let ext_canvas = render_req(ext);
+        let dest_canvas = render_req(approval_req(crate::trusted::socket::effect::DESTRUCTIVE, vec![], None));
+        assert_eq!(ext_canvas.h, dest_canvas.h + ROW_H);
+    }
+
+    #[test]
+    fn non_external_prompts_do_not_show_the_external_undo_warning() {
+        use crate::trusted::socket::effect;
+        let mut text = TextSystem::new("", "");
+        for eff in [effect::READ, effect::WRITE, effect::DESTRUCTIVE] {
+            let req = approval_req(eff, vec![], None);
+            let rows = panel_rows(&req, &mut text, 1.0, VALUE_W);
+            assert!(
+                rows.iter().all(|r| r.1 != EXTERNAL_UNDO_WARNING),
+                "non-external effect {eff:?} must not show {EXTERNAL_UNDO_WARNING:?}: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn effect_preview_is_sanitized_rendered_when_present_and_omitted_when_absent() {
+        let mut text = TextSystem::new("", "");
+        let with_preview = approval_req(
+            crate::trusted::socket::effect::EXTERNAL,
+            vec![],
+            Some("POST https://api.example\n\u{001b}[31m\u{202E}body".into()),
+        );
+        let rows = panel_rows(&with_preview, &mut text, 1.0, VALUE_W);
+        let preview_rows: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.0 == "Preview")
+            .map(|r| r.1.as_str())
+            .collect();
+        assert_eq!(preview_rows.len(), 1, "expected a Preview row: {rows:?}");
+        assert_eq!(
+            preview_rows[0],
+            "POST https://api.example<U+000A><U+001B>[31m<U+202E>body"
+        );
+        assert!(!preview_rows[0].contains('\n') && !preview_rows[0].contains('\u{1b}'));
+
+        let without_preview = approval_req(crate::trusted::socket::effect::EXTERNAL, vec![], None);
+        let blank_preview = approval_req(
+            crate::trusted::socket::effect::EXTERNAL,
+            vec![],
+            Some("   ".into()),
+        );
+        let c_with = render_req(with_preview);
+        let c_without = render_req(without_preview);
+        let c_blank = render_req(blank_preview);
+        assert!(c_with.h >= c_without.h + ROW_H);
+        assert_eq!(c_blank.h, c_without.h);
+        assert_eq!(c_blank.rgba, c_without.rgba);
     }
 
     #[test]

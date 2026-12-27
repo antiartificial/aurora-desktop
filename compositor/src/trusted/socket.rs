@@ -151,6 +151,8 @@ struct Wire {
     #[serde(default)]
     effect: String,
     #[serde(default)]
+    effect_preview: Option<String>,
+    #[serde(default)]
     grants: Vec<WireGrant>,
     #[serde(default)]
     changes: Vec<String>,
@@ -263,6 +265,13 @@ fn parse(line: &[u8]) -> Result<(Request, Duration), String> {
         serde_json::Value::String(s) => s.clone(),
         v => v.to_string(),
     };
+    let effect_preview = match w.effect_preview.as_deref() {
+        Some(s) => {
+            let cleaned = field(s)?;
+            (!cleaned.trim().is_empty()).then_some(cleaned)
+        }
+        None => None,
+    };
     let req = Request {
         kind: kind.into(),
         request_id: field(&w.request_id)?,
@@ -272,6 +281,7 @@ fn parse(line: &[u8]) -> Result<(Request, Duration), String> {
         verification: super::verify::Verification::unchecked(),
         verb: field(&w.verb)?,
         effect: field(&w.effect)?,
+        effect_preview,
         grants,
         changes,
         change_labels,
@@ -451,5 +461,30 @@ mod tests {
             "a raw newline reached the drawn string"
         );
         assert_eq!(r.args, r#"{"x":1}"#);
+        assert_eq!(r.effect_preview, None);
+    }
+
+    #[test]
+    fn effect_preview_is_parsed_sanitized_and_omitted_when_empty() {
+        let (r, _) = parse(
+            br#"{"op":"approve","app":"mail","verb":"send@v1","effect":"external","effect_preview":"Send to alice@example.com\n\u001b[31mvia SMTP"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r.effect_preview.as_deref(),
+            Some("Send to alice@example.com<U+000A><U+001B>[31mvia SMTP")
+        );
+
+        let (blank, _) = parse(
+            br#"{"op":"approve","app":"mail","verb":"send@v1","effect":"external","effect_preview":"   "}"#,
+        )
+        .unwrap();
+        assert_eq!(blank.effect_preview, None);
+
+        let (absent, _) = parse(
+            br#"{"op":"approve","app":"mail","verb":"send@v1","effect":"external"}"#,
+        )
+        .unwrap();
+        assert_eq!(absent.effect_preview, None);
     }
 }

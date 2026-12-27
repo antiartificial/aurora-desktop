@@ -1252,7 +1252,7 @@ impl Shell {
             }
             let keep = published(h) && target_for(&h.desc, &targets).is_some();
             if !keep {
-                dropped.push(format!("{} ({})", h.desc.app, h.desc.publisher));
+                dropped.push(format!("app={} ({})", h.desc.app, h.desc.publisher));
             }
             keep
         });

@@ -170,6 +170,7 @@ mod tests {
             verification: Verification::unchecked(),
             verb: "v".into(),
             effect: crate::trusted::socket::effect::DESTRUCTIVE.into(),
+            effect_preview: None,
             grants: vec!["rw /p (gesture)".into()],
             changes: vec![],
             change_labels: vec![],

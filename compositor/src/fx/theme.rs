@@ -158,6 +158,8 @@ pub struct Dock {
     pub text_oklab: [f32; 3],
     /// "auto" (first terminal found), "" (run the launcher directly), or a command.
     pub terminal: String,
+    /// Include non-windowed verb-only apps in the dock (default: false; only launchable windowed apps).
+    pub show_verb_apps: bool,
 }
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -367,7 +369,7 @@ impl Default for Background {
 impl Default for Desktop { fn default() -> Self { Desktop { clock: true, hostname: true, clock_oklab: [0.97, 0.0, 0.0] } } }
 impl Default for Dock {
     fn default() -> Self {
-        Dock { enabled: true, edge: DockEdge::Bottom, item_height: 36.0, gap: 10.0, padding: 8.0, spacing: 6.0, hover_oklab: [0.95, 0.0, 0.0], hover_strength: 0.22, text_oklab: [0.97, 0.0, 0.0], terminal: "auto".into() }
+        Dock { enabled: true, edge: DockEdge::Bottom, item_height: 36.0, gap: 10.0, padding: 8.0, spacing: 6.0, hover_oklab: [0.95, 0.0, 0.0], hover_strength: 0.22, text_oklab: [0.97, 0.0, 0.0], terminal: "auto".into(), show_verb_apps: false }
     }
 }
 impl Default for FontCfg { fn default() -> Self { FontCfg { file: String::new(), family: String::new(), size: 14.0 } } }

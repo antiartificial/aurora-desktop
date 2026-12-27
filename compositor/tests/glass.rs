@@ -147,12 +147,31 @@ fn flip_layout_draws_perspective_cards() {
     c.inject("key Tab");
     settle();
     let img = c.capture("flip.png");
-    // A card turned about the vertical axis has slanted top and bottom edges: where the
-    // green card's top edge sits depends on x. (An unrotated card would give equal values.)
-    let top = |x: usize| (0..img.h).find(|&y| { let p = img.at(x, y); p[1] > 200 && p[0] < 40 && p[2] < 40 });
-    let (a, b) = (top(200), top(500));
-    println!("FLIP: first green row at x=200: {a:?}, at x=500: {b:?}");
-    assert!(matches!((a, b), (Some(a), Some(b)) if (a as i32 - b as i32).abs() > 10), "card edge is not slanted: {a:?} {b:?}");
+    // In Flip 3D, the selected front card (green, rank 0) hinges face-on while the
+    // stacked cards behind it (red rank 1, blue rank 2) keep the oblique Aero perspective
+    // angle: their visible top edge slopes with x.
+    let green_top = |x: usize| (0..img.h).find(|&y| { let p = img.at(x, y); p[1] > 180 && p[0] < 60 && p[2] < 60 });
+    let green_cols: Vec<(usize, usize)> = (0..img.w).filter_map(|x| green_top(x).map(|y| (x, y))).collect();
+    assert!(green_cols.len() > 200, "front green card missing ({} cols)", green_cols.len());
+    let (g_left, g_right) = (green_cols[10], green_cols[green_cols.len() - 10]);
+    assert!((g_left.1 as i32 - g_right.1 as i32).abs() <= 2, "front card should hinge flat: {g_left:?} vs {g_right:?}");
+
+    // Check the stacked oblique cards (red rank 1 / blue rank 2) for a slanted top edge.
+    let red_top = |x: usize| (0..img.h).find(|&y| { let p = img.at(x, y); p[0] > 120 && p[1] < 40 && p[2] < 40 });
+    let blue_top = |x: usize| (0..img.h).find(|&y| { let p = img.at(x, y); p[2] > 100 && p[0] < 40 && p[1] < 40 });
+    let slant = |cols: Vec<(usize, usize)>| -> Option<((usize, usize), (usize, usize), i32)> {
+        if cols.len() < 30 { return None; }
+        let a = cols[5];
+        let b = cols[cols.len() - 6];
+        Some((a, b, (a.1 as i32 - b.1 as i32).abs()))
+    };
+    let red_slant = slant((0..img.w).filter_map(|x| red_top(x).map(|y| (x, y))).collect());
+    let blue_slant = slant((0..img.w).filter_map(|x| blue_top(x).map(|y| (x, y))).collect());
+    println!("FLIP: front green {g_left:?}..{g_right:?}; red slant {red_slant:?}; blue slant {blue_slant:?}");
+    assert!(
+        red_slant.is_some_and(|(_, _, dy)| dy > 8) || blue_slant.is_some_and(|(_, _, dy)| dy > 8),
+        "stacked flip card edge is not slanted: red={red_slant:?} blue={blue_slant:?}"
+    );
 }
 
 #[test]

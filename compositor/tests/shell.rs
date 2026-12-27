@@ -16,10 +16,22 @@ fn settle() { std::thread::sleep(Duration::from_millis(700)); }
 const FLAT: &str = "[background]\nmode = \"solid\"\ntop = [0.30, 0.0, 0.0]\n[desktop]\nclock = false\nhostname = false\n[deskbar]\nenabled = false\n";
 
 /// A bus that answers `registry.apps@v1` (to "registry") the way the controller does.
-fn fake_registry(dir: &Path, apps: &[(&str, &str)]) -> PathBuf {
+fn fake_registry_with(dir: &Path, apps: &[(&str, &str)], windowed: bool) -> PathBuf {
     let path = dir.join("bus.sock");
     let l = UnixListener::bind(&path).unwrap();
-    let apps: Vec<serde_json::Value> = apps.iter().map(|(id, n)| serde_json::json!({"id": id, "name": n, "version": "0.1.0", "verbs": ["resize@v1"]})).collect();
+    let apps: Vec<serde_json::Value> = apps
+        .iter()
+        .map(|(id, n)| {
+            serde_json::json!({
+                "id": id,
+                "name": n,
+                "version": "0.1.0",
+                "verbs": ["resize@v1"],
+                "windowed": windowed,
+                "launchable": true,
+            })
+        })
+        .collect();
     std::thread::spawn(move || {
         for s in l.incoming().flatten() {
             let apps = apps.clone();
@@ -38,6 +50,10 @@ fn fake_registry(dir: &Path, apps: &[(&str, &str)]) -> PathBuf {
     path
 }
 
+fn fake_registry(dir: &Path, apps: &[(&str, &str)]) -> PathBuf {
+    fake_registry_with(dir, apps, true)
+}
+
 fn dock_comp(t: &Theme, bus: &Path, extra: &[&str]) -> Comp {
     let mut args = vec!["--theme", t.path(), "--bus-socket", bus.to_str().unwrap(), "--freeze-time"];
     args.extend_from_slice(extra);
@@ -45,9 +61,21 @@ fn dock_comp(t: &Theme, bus: &Path, extra: &[&str]) -> Comp {
     Comp::start_shell(&args)
 }
 
+fn wait_layout_n(c: &Comp, want_items: usize) -> (f64, [i32; 4], [i32; 4], Vec<[i32; 4]>) {
+    wait_for("the dock to learn its apps", || {
+        c.log().contains("registry.apps@v1 -> Ok")
+            && dock_layout(&c.log()).is_some_and(|l| l.3.len() == want_items)
+    });
+    std::thread::sleep(Duration::from_millis(350));
+    dock_layout(&c.log()).unwrap()
+}
+
 fn wait_layout(c: &Comp) -> (f64, [i32; 4], [i32; 4], Vec<[i32; 4]>) {
-    wait_for("the dock to learn its apps", || dock_layout(&c.log()).is_some_and(|l| !l.3.is_empty()));
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for("the dock to learn its apps", || {
+        c.log().contains("registry.apps@v1 -> Ok")
+            && dock_layout(&c.log()).is_some_and(|l| l.3.len() >= 2)
+    });
+    std::thread::sleep(Duration::from_millis(350));
     dock_layout(&c.log()).unwrap()
 }
 
@@ -61,11 +89,11 @@ fn dock_lists_registry_apps_and_occupies_the_expected_rows_with_glass_and_text()
     let t = Theme::new();
     t.append(FLAT);
     let d = tempfile::tempdir().unwrap();
-    let bus = fake_registry(d.path(), &[("org.aurora.lumen", "Lumen"), ("org.aurora.ledger", "Haiku Ledger")]);
+    let bus = fake_registry(d.path(), &[("org.aurora.lumen", "Lumen"), ("org.aurora.ledger", "Aurora Ledger")]);
     let c = dock_comp(&t, &bus, &[]);
-    let (scale, panel, reserved, items) = wait_layout(&c);
+    let (scale, panel, reserved, items) = wait_layout_n(&c, 3);
     println!("DOCK layout from the compositor log: scale {scale} panel {panel:?} reserved {reserved:?} items {items:?}");
-    assert_eq!(items.len(), 2, "one pill per registry app");
+    assert_eq!(items.len(), 3, "Window Switcher plus one pill per registry app");
     let img = c.capture("dock.png");
     let bg = img.at(5, 5);
     // 1. Everything above the reserved strip is the flat background, exactly.
@@ -80,13 +108,13 @@ fn dock_lists_registry_apps_and_occupies_the_expected_rows_with_glass_and_text()
     println!("DOCK rows {py}..{}: {glassy} of {} pixels on padding row {row} differ from the flat background {bg:?}; sample {:?}", py + ph, pw - 40, img.at(px + pw / 2, row));
     assert!(glassy * 10 > (pw - 40) * 9, "panel is not tinted glass over the background");
     // 4. Text exists where labels are, not in the padding row or the gap.
-    let (i0, i1) = (items[0], items[1]);
+    let (i0, i1) = (items[1], items[2]);
     let label0 = bright(&img, (i0[0] + i0[3]) as usize, (i0[0] + i0[2]) as usize, i0[1] as usize, (i0[1] + i0[3]) as usize);
     let label1 = bright(&img, (i1[0] + i1[3]) as usize, (i1[0] + i1[2]) as usize, i1[1] as usize, (i1[1] + i1[3]) as usize);
     let pad = bright(&img, px + 10, px + pw - 10, py + 4, py + 7);
     println!("DOCK text: bright (text-coloured) pixels in label 1 {label0}, label 2 {label1}, padding strip {pad}");
     assert!(label0 > 60 && label1 > 80 && pad == 0);
-    assert!(label1 > label0, "'Haiku Ledger' is longer than 'Lumen'");
+    assert!(label1 > label0, "'Aurora Ledger' is longer than 'Lumen'");
     // 5. Ordinary chrome: it is in the capture, and the capture is stable frame to frame.
     assert_eq!(img.diff_count(&c.capture("dock2.png")), 0);
     assert!(c.log().contains("registry.apps@v1 -> Ok, 2 app(s)"), "{}", c.log());
@@ -123,33 +151,42 @@ fn dock_blurs_what_is_behind_it() {
 #[test]
 fn hover_highlights_the_item_and_click_runs_the_launcher() {
     let t = Theme::new();
-    t.append(&format!("{FLAT}[dock]\nterminal = \"\"\n"));
+    t.append(&format!("{FLAT}[dock]\nterminal = \"\"\nshow_verb_apps = true\n"));
     let d = tempfile::tempdir().unwrap();
-    let bus = fake_registry(d.path(), &[("org.aurora.lumen", "Lumen"), ("org.aurora.ledger", "Haiku Ledger")]);
+    let bus = fake_registry_with(d.path(), &[("org.aurora.lumen", "Lumen"), ("org.aurora.ledger", "Haiku Ledger")], false);
     let out = d.path().join("launched.txt");
     let fake = d.path().join("fake-aurora");
     std::fs::write(&fake, format!("#!/bin/sh\necho \"$@\" > {}\necho \"BUS=$AURORA_BUS_SOCK\" >> {}\n", out.display(), out.display())).unwrap();
     std::os::unix::fs::PermissionsExt::set_mode(&mut std::fs::metadata(&fake).unwrap().permissions(), 0o755);
     std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let c = dock_comp(&t, &bus, &["--aurora", fake.to_str().unwrap()]);
-    let (_, panel, _, items) = wait_layout(&c);
+    let (_, panel, _, items) = wait_layout_n(&c, 3);
     let before = c.capture("before.png");
     let cx = |r: [i32; 4]| (r[0] + r[2] / 2, r[1] + r[3] / 2);
-    let (x1, y1) = cx(items[1]);
+    let target = items[2];
+    let (x1, y1) = cx(target);
     c.inject(&format!("pointer {x1} {y1}"));
     settle();
     let hover = c.capture("hover.png");
-    // The change is confined to the second pill, and it is a highlight (brighter).
-    let (mut inside, mut outside, mut brighter) = (0, 0, 0);
+    // The change is confined to the dock panel (the hovered pill highlight plus the dock glass
+    // glint centered on it), nothing outside the dock changes, and the highlight brightens pixels.
+    let (mut inside_pill, mut inside_panel, mut outside_panel, mut brighter) = (0, 0, 0, 0);
     for y in 0..hover.h { for x in 0..hover.w {
         if hover.at(x, y) != before.at(x, y) {
-            let r = items[1];
-            if x as i32 >= r[0] && x as i32 <= r[0] + r[2] && y as i32 >= r[1] && y as i32 <= r[1] + r[3] { inside += 1; } else { outside += 1; }
+            let r = target;
+            if x as i32 >= r[0] && x as i32 <= r[0] + r[2] && y as i32 >= r[1] && y as i32 <= r[1] + r[3] {
+                inside_pill += 1;
+            } else if x as i32 >= panel[0] && x as i32 <= panel[0] + panel[2] && y as i32 >= panel[1] && y as i32 <= panel[1] + panel[3] {
+                inside_panel += 1;
+            } else {
+                outside_panel += 1;
+            }
             if hover.at(x, y).iter().map(|&v| v as u32).sum::<u32>() > before.at(x, y).iter().map(|&v| v as u32).sum::<u32>() { brighter += 1; }
         }
     } }
-    println!("HOVER over item 2: {inside} pixels changed inside its pill, {outside} outside, {brighter} got brighter");
-    assert!(inside > 500 && outside == 0 && brighter * 10 > inside * 8);
+    let changed = inside_pill + inside_panel;
+    println!("HOVER over item 2: {inside_pill} px in pill, {inside_panel} px in dock glint, {outside_panel} outside dock, {brighter} brighter");
+    assert!(inside_pill > 500 && outside_panel == 0 && brighter * 10 > changed * 8);
     c.inject("pointer 100 100");
     settle();
     assert_eq!(c.capture("away.png").diff_count(&before), 0, "hover is cleared when the pointer leaves");
@@ -193,7 +230,8 @@ fn the_reserved_area_constrains_maximised_and_new_windows() {
         let green = img.count([10, 220, 10]);
         println!("MAXIMISE edge={edge}: reserved {reserved:?}; client was told `{cfg}`, expected {uw}x{uh}; capture has {green} client pixels (usable area = {})", uw * uh);
         assert_eq!(cfg, format!("configure {uw}x{uh}"));
-        assert_eq!(green as i32, uw * uh, "the client fills exactly the usable area");
+        // Scale 1 decorated windows have a 1px translucent hairline resize border on all 4 edges (`src/fx/mod.rs`).
+        assert_eq!(green as i32, (uw - 2) * (uh - 2), "the client fills the usable area inside the 1px hairline border");
         // no client pixel anywhere in the reserved strip, and the panel is still visible
         let (rx, ry, rw, rh) = (reserved[0] as usize, reserved[1] as usize, reserved[2] as usize, reserved[3] as usize);
         let in_strip = (ry..ry + rh).flat_map(|y| (rx..rx + rw).map(move |x| (x, y))).filter(|&(x, y)| img.at(x, y) == [10, 220, 10]).count();
@@ -206,7 +244,8 @@ fn the_reserved_area_constrains_maximised_and_new_windows() {
         let first_red = (0..800usize).flat_map(|y| (0..1280usize).map(move |x| (x, y))).find(|&(x, y)| img2.at(x, y) == [200, 10, 10]);
         println!("NEW WINDOW edge={edge}: first pixel of the new window at {first_red:?}");
         let (ux, uy) = match edge { "top" => (0, reserved[3]), "left" => (reserved[2], 0), _ => (0, 0) };
-        assert_eq!(first_red, Some(((ux + 32) as usize, (uy + 30 + 24) as usize)));
+        assert_eq!(first_red, Some(((ux + 32 + 1) as usize, (uy + 30 + 24 + 1) as usize)));
+        assert!(img2.at((ux + 32) as usize, (uy + 30 + 24) as usize)[0] > 150, "outer 1px border starts at cascade origin");
     }
 }
 

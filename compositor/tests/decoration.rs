@@ -88,6 +88,10 @@ fn diff(a: &Img, b: &Img, rs: &[[i32; 4]]) -> (usize, usize) {
 
 fn px(v: f64, s: f64) -> i32 { (v * s).round() as i32 }
 
+/// Width in device pixels of the translucent hairline resize border drawn along
+/// the inside edge of every decorated window (`src/fx/mod.rs`).
+fn edge_px(s: f64) -> i32 { (1.25 * s as f32).round().max(1.0) as i32 }
+
 fn save(img: &Img, name: &str) {
     if let Some(d) = std::env::var_os("AURORA_DECO_SAVE") {
         img.save(&std::path::Path::new(&d).join(name));
@@ -135,12 +139,19 @@ fn a_title_bar_appears_above_the_window_with_its_title_and_the_client_is_untouch
         assert!((d.bar[3] - px(BAR_H as f64, k)).abs() <= 1, "scale {s}: bar height {} for logical {BAR_H}", d.bar[3]);
         assert_eq!(d.close[3], d.bar[3]);
         assert!((d.close[2] - d.bar[3]).abs() <= 1, "the close button is a square target");
-        // The capture: the client's pixels are exactly its window (the bar covers none of them) ...
+        // The capture: the client's untouched interior fills the window inside its hairline resize border,
+        // and the border itself sits on the outer edge of the window rectangle (the bar covers none of it).
         let img = c.capture("bar.png");
         save(&img, &format!("bar-{s}.png"));
+        let edge = edge_px(k);
         let (x0, y0, x1, y1, n) = client_box(&img).expect("the client is on screen");
-        assert_eq!((x0 as i32, y0 as i32, (x1 + 1 - x0) as i32, (y1 + 1 - y0) as i32), (want[0], want[1], want[2], want[3]), "scale {s}: client pixels");
-        assert_eq!(n as i32, want[2] * want[3], "scale {s}: all of the client is visible");
+        assert_eq!(
+            (x0 as i32, y0 as i32, (x1 + 1 - x0) as i32, (y1 + 1 - y0) as i32),
+            (want[0] + edge, want[1] + edge, want[2] - 2 * edge, want[3] - 2 * edge),
+            "scale {s}: client pixels"
+        );
+        assert_eq!(n as i32, (want[2] - 2 * edge) * (want[3] - 2 * edge), "scale {s}: all of the client interior is visible");
+        assert_ne!(img.at(want[0] as usize, want[1] as usize), before.at(want[0] as usize, want[1] as usize), "scale {s}: window outer border sits at want origin");
         // ... and the only other change in the frame is the bar (and the dock-free desktop is untouched elsewhere).
         let (inn, out) = diff(&before, &img, &[d.bar, d.window]);
         println!("SCALE {s}: {inn} pixels changed inside bar+window, {out} outside");
@@ -269,7 +280,8 @@ fn dragging_the_bar_moves_the_window_by_the_pointer_delta() {
         let e = wait_deco_at(&c, "Mover", px(y2 as f64 - BAR_H as f64, k));
         let img = c.capture("moved.png");
         let (x0, y0, ..) = client_box(&img).unwrap();
-        assert_eq!((x0 as i32, y0 as i32), (e.window[0], e.window[1]), "scale {s}");
+        let edge = edge_px(k);
+        assert_eq!((x0 as i32, y0 as i32), (e.window[0] + edge, e.window[1] + edge), "scale {s}");
         assert_eq!((e.window[0] - d.window[0], e.window[1] - d.window[1]), (px(x2 as f64, k) - px(x as f64, k), px(y2 as f64, k) - px(y as f64, k)));
         assert!(ink(&img, title_area(&e)).is_some(), "the bar moved with it");
         assert_eq!(ink(&img, title_area(&d)), None, "and left its old place");
@@ -291,7 +303,7 @@ fn wait_deco_at(c: &Comp, text: &str, bar_y: i32) -> Deco {
 fn a_corner_drag_resizes_the_window_and_the_grip_is_a_usable_target_at_both_scales() {
     for s in SCALES {
         let (_t, mut c) = themed(s, "", &[]);
-        c.client_args(&["--size", "400x300", "--title", "Sizer", "--follow", "--min-size", "300x200"]);
+        c.client_args(&["--size", "400x300", "--title", "Sizer", "--follow", "--min-size", "340x240"]);
         wait_deco(&c, "Sizer");
         let (x, y, w, h) = win_of(&c, "Sizer");
         let (right, bottom) = ((x + w) as f64, (y + h) as f64);
@@ -304,7 +316,8 @@ fn a_corner_drag_resizes_the_window_and_the_grip_is_a_usable_target_at_both_scal
         let img = c.capture("grown.png");
         let (x0, y0, x1, y1, _) = client_box(&img).unwrap();
         let kk: f64 = s.parse().unwrap();
-        assert_eq!(((x1 + 1 - x0) as i32, (y1 + 1 - y0) as i32), (px(w2 as f64, kk), px(h2 as f64, kk)), "scale {s}: and so do the pixels");
+        let edge = edge_px(kk);
+        assert_eq!(((x1 + 1 - x0) as i32, (y1 + 1 - y0) as i32), (px(w2 as f64, kk) - 2 * edge, px(h2 as f64, kk) - 2 * edge), "scale {s}: and so do the pixels");
         // Beyond the grip: 20 px outside is the desktop, not an edge.
         drag(&c, (x2 as f64 + w2 as f64 + 20.0, y2 as f64 + h2 as f64 + 20.0), (x2 as f64 + w2 as f64 + 60.0, y2 as f64 + h2 as f64 + 60.0));
         assert_eq!(win_of(&c, "Sizer"), (x2, y2, w2, h2), "scale {s}: outside the grip nothing resizes");
@@ -316,13 +329,13 @@ fn a_corner_drag_resizes_the_window_and_the_grip_is_a_usable_target_at_both_scal
         let (x3, y3, w3, h3) = win_of(&c, "Sizer");
         assert_eq!((w3, h3), (w2 - 40, h2 - 30), "scale {s}: shrunk by the travel");
         assert_eq!((x3, y3), (x2 + 40, y2 + 30), "scale {s}: the far corner stayed put, so the origin moved");
-        // The client's minimum (300x200) is respected: try to shrink far past it.
+        // The client's minimum (340x240, above the compositor's 320x220 safety floor) is respected: try to shrink far past it.
         let (r3, b3) = ((x3 + w3) as f64, (y3 + h3) as f64);
         drag(&c, (r3 + 4.0, b3 + 4.0), (r3 - 400.0, b3 - 400.0));
-        wait_for("clamped at the minimum", || win_of(&c, "Sizer").2 == 300);
+        wait_for("clamped at the minimum", || win_of(&c, "Sizer").2 == 340);
         std::thread::sleep(Duration::from_millis(300));
         let (_, _, w4, h4) = win_of(&c, "Sizer");
-        assert_eq!((w4, h4), (300, 200), "scale {s}: min size hint honoured");
+        assert_eq!((w4, h4), (340, 240), "scale {s}: min size hint honoured");
     }
 }
 
@@ -366,7 +379,12 @@ fn double_click_maximises_into_the_usable_area_and_again_restores() {
         let img = c.capture("max.png");
         let (x0, y0, x1, y1, _) = client_box(&img).unwrap();
         let e = last_for(&c, "Maxi").unwrap();
-        assert_eq!((x0 as i32, y0 as i32, x1 as i32 + 1 - x0 as i32, y1 as i32 + 1 - y0 as i32), (e.window[0], e.window[1], e.window[2], e.window[3]), "scale {s}: the client's pixels are the window the compositor laid out");
+        let edge = edge_px(k);
+        assert_eq!(
+            (x0 as i32, y0 as i32, x1 as i32 + 1 - x0 as i32, y1 as i32 + 1 - y0 as i32),
+            (e.window[0] + edge, e.window[1] + edge, e.window[2] - 2 * edge, e.window[3] - 2 * edge),
+            "scale {s}: the client's pixels are the window the compositor laid out"
+        );
         assert!((e.window[0], e.window[1]) == (px(mx as f64, k), px(my as f64, k)) && (e.window[0] + e.window[2] - px(uw as f64, k)).abs() <= 1, "scale {s}: pixels at the usable origin and to its edge");
         assert!(y1 as i32 + 1 <= (dock_layout(&c.log()).unwrap().2)[1], "scale {s}: not under the dock");
         assert_eq!(e.bar[1] + e.bar[3], e.window[1]);
@@ -383,7 +401,7 @@ fn double_click_maximises_into_the_usable_area_and_again_restores() {
         wait_for("restored", || win_of(&c, "Maxi").2 == w);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(win_of(&c, "Maxi"), (x, y, w, h), "scale {s}: restored to where it was");
-        assert!(client_box(&c.capture("rest.png")).is_some_and(|b| b.0 as i32 == px(x as f64, k)));
+        assert!(client_box(&c.capture("rest.png")).is_some_and(|b| b.0 as i32 == px(x as f64, k) + edge));
     }
 }
 

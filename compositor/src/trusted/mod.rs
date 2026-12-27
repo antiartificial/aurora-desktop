@@ -44,6 +44,9 @@ pub struct Request {
     pub verification: verify::Verification,
     pub verb: String,
     pub effect: String,
+    /// Optional human-readable preview of what the action will affect (e.g. destination
+    /// or grant summary). Untrusted display text, sanitised before drawing.
+    pub effect_preview: Option<String>,
     pub grants: Vec<String>,
     /// Exact permission changes; shown only for catalog reviews.
     pub changes: Vec<String>,

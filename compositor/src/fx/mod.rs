@@ -281,6 +281,7 @@ impl Fx {
         self.theme.glint.enabled
             && self.theme.motion.mode == theme::MotionMode::Full
             && shell.hover.is_some()
+            && !shell.freeze_time
     }
 
     /// Return the optional Atlas effect budget. This setting alone never activates the render
@@ -952,9 +953,14 @@ impl Fx {
                         .and_then(|i| layout.items.get(i))
                         .filter(|_| self.theme.glint.enabled && self.theme.motion.mode != theme::MotionMode::Off)
                         .map(|item| {
+                            let glint_t = if shell.freeze_time {
+                                0.0
+                            } else {
+                                self.glint_start.elapsed().as_secs_f32()
+                            };
                             let strength = theme::glint_strength(
                                 &self.theme.glint, self.theme.motion.mode, true,
-                                self.glint_start.elapsed().as_secs_f32(),
+                                glint_t,
                             );
                             (
                                 (item.x + item.w / 2 - geo.loc.x) as f32,

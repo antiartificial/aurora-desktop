@@ -148,12 +148,12 @@ fn three_apps(c: &mut Comp) {
 fn it_appears_as_glass_over_windows_and_groups_them_by_application() {
     for scale in SCALES {
         let (t, mut c) = themed(scale, "", &[]);
-        // With nothing running the box is still there and says so: it is what you look at to see
-        // what is running, and it carries the machine's load, which needs no window. It used to
-        // hide, and then the desktop menu's Show entry could not bring it back -- a toggle with no
-        // visible effect, which is how a user reported it as broken.
+        // With nothing running the box is still there with its fixed Applications header: it is
+        // what you look at to see what is running, opens the Applications menu, and carries the
+        // machine's load, which needs no window.
         let empty = settled(&c);
-        assert!(empty.rows.iter().any(|r| r.text.contains("No windows open")), "scale {scale}: the empty box says so: {empty:#?}");
+        assert_eq!(empty.rows[0].kind, "header");
+        assert_eq!(empty.rows[0].text, "Applications \u{25be}", "scale {scale}: header shows Applications button: {empty:#?}");
         assert!(empty.apps().is_empty(), "scale {scale}: no app rows with nothing running");
         three_apps(&mut c);
         let b = settled(&c);
@@ -167,9 +167,9 @@ fn it_appears_as_glass_over_windows_and_groups_them_by_application() {
         // right edge, a logical margin in; top margin in (the clock is off here)
         let m = (10.0 * b.scale).round() as i32;
         assert_eq!((b.rect[0] + b.rect[2], b.rect[1]), (W as i32 - m, m), "scale {scale}: not at the top-right");
-        // grouped: two applications, three windows, in the order they appeared
+        // grouped: fixed Applications header, then two applications in the order they appeared
         assert_eq!(b.rows[0].kind, "header");
-        assert_eq!(b.rows[0].text, format!("2 apps {DOT} 3 windows"));
+        assert_eq!(b.rows[0].text, "Applications \u{25be}");
         assert_eq!(b.apps().iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["org.test.alpha", "org.test.beta"]);
         assert!(b.wins().is_empty(), "collapsed: no window rows");
 

@@ -390,16 +390,14 @@ impl Shell {
 
     fn rebuild_items(&mut self) {
         use apps::Status;
-        // An app the registry says cannot be launched is shown, not hidden: it is
-        // installed, and a dock that silently omits it is harder to understand
-        // than one that shows it greyed with the reason. Kitchen Sink (binary
-        // never built) and Haiku Ledger (verbs served on the bus, no run script)
-        // are both this case today.
+        // By default the dock lists only launchable windowed apps alongside the
+        // built-in Window Switcher. Setting `[dock] show_verb_apps = true` keeps
+        // non-windowed verb apps in the dock so their verb menus stay reachable.
         let mut fresh: Vec<Item> = self
             .registry
             .apps
             .iter()
-            .filter(|a| a.windowed && a.launchable)
+            .filter(|a| self.dock.show_verb_apps || (a.windowed && a.launchable))
             .map(|a| Item {
                 id: a.id.clone(),
                 // The Haiku prefix is repeated across the whole family and

@@ -75,7 +75,7 @@ fn rig(scale: &str, terminal: bool, verbs_ok: bool) -> Rig {
     script(&term, &format!("echo \"$@\" > {}", term_out.display()));
     script(&aurora, &format!("echo \"$@\" > {}", aurora_out.display()));
     let t = Theme::new();
-    t.append(&format!("{FLAT}[dock]\nterminal = \"{}\"\n", if terminal { term.to_str().unwrap() } else { "" }));
+    t.append(&format!("{FLAT}[dock]\nterminal = \"{}\"\nshow_verb_apps = true\n", if terminal { term.to_str().unwrap() } else { "" }));
     let bus = fake_registry(d.path(), verbs_ok);
     let c = Comp::start_shell(&["--theme", t.path(), "--bus-socket", bus.to_str().unwrap(), "--freeze-time", "--scale", scale, "--aurora", aurora.to_str().unwrap()]);
     Rig { c, _t: t, d, term_out, aurora_out }
@@ -131,11 +131,12 @@ fn row_of(m: &Menu, name: &str) -> usize {
 }
 
 fn dock_ready(c: &Comp) -> (f64, [i32; 4], Vec<[i32; 4]>) {
-    wait_for("the dock to list both apps", || dock_layout(&c.log()).is_some_and(|l| l.3.len() == 2));
+    // Index 0 is the built-in Window Switcher; the two registered verb apps follow at 1..=2.
+    wait_for("the dock to list both apps", || dock_layout(&c.log()).is_some_and(|l| l.3.len() == 3));
     wait_for("the registry details", || c.log().contains("registry.apps@v1 -> Ok, 2 app(s)"));
     std::thread::sleep(Duration::from_millis(300));
     let l = dock_layout(&c.log()).unwrap();
-    (l.0, l.1, l.3)
+    (l.0, l.1, l.3[1..].to_vec())
 }
 
 fn click_dock_item(c: &Comp, scale: f64, item: [i32; 4]) -> Menu {

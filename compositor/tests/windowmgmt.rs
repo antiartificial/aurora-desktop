@@ -295,14 +295,15 @@ fn fake_registry(dir: &Path) -> PathBuf {
 fn dock_rig(scale: &str) -> (Theme, tempfile::TempDir, Comp, f64, Vec<[i32; 4]>) {
     let d = tempfile::tempdir().unwrap();
     let t = Theme::new();
-    t.append(&format!("{BASE}[deskbar]\nenabled = false\n"));
+    t.append(&format!("{BASE}[deskbar]\nenabled = false\n[dock]\nshow_verb_apps = true\n"));
     let bus = fake_registry(d.path());
     let c = Comp::start_shell(&["--theme", t.path(), "--bus-socket", bus.to_str().unwrap(), "--freeze-time", "--scale", scale]);
-    wait_for("the dock to list both apps", || dock_layout(&c.log()).is_some_and(|l| l.3.len() == 2));
+    // Index 0 is the built-in Window Switcher; the two registered apps follow at 1..=2.
+    wait_for("the dock to list both apps", || dock_layout(&c.log()).is_some_and(|l| l.3.len() == 3));
     wait_for("the registry details", || c.log().contains("registry.apps@v1 -> Ok, 2 app(s)"));
     std::thread::sleep(Duration::from_millis(300));
     let l = dock_layout(&c.log()).unwrap();
-    (t, d, c, l.0, l.3)
+    (t, d, c, l.0, l.3[1..].to_vec())
 }
 
 #[test]

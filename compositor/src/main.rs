@@ -50,6 +50,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.drm.is_some() && args.headless.is_some() {
         fail("--drm and --headless are mutually exclusive: --drm drives a real display and input devices, --headless has none");
     }
+    if args.test_input.is_some() && args.headless.is_none() {
+        return Err("--test-input is a test affordance that exists only with --headless (no input device); refusing".into());
+    }
     // Everything the DRM backend needs from the system is checked here, before
     // sockets are opened or anything else starts.
     let drm_prepared = match &args.drm {
@@ -61,10 +64,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let display: Display<Aurora> = Display::new()?;
 
     let mut state = Aurora::new(&mut event_loop, display);
-
-    if args.test_input.is_some() && args.headless.is_none() {
-        return Err("--test-input is a test affordance that exists only with --headless (no input device); refusing".into());
-    }
     state.fx = fx::Fx::new(args.theme.clone().or_else(default_theme_dir));
     state.fx.preload_theme();
     state.shell.legacy_scene = args.legacy_scene;

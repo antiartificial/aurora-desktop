@@ -617,8 +617,10 @@ impl Menu {
                     let ny = r.y + (r.h - (sm.ascent + sm.descent)) / 2.0;
                     let mut right = r.x + r.w - 8.0;
                     if let Some((tg, tone)) = tag {
+                        // Reserve enough room for full security effect tags ("!! destructive",
+                        // "effect unknown") while still bounding adversarial long strings.
                         let shown =
-                            ellipsize(text, tg, &tag_spec, s, (right - lx).min(72.0).max(0.0));
+                            ellipsize(text, tg, &tag_spec, s, (right - lx).min(140.0).max(0.0));
                         let tw = text.string_width(&shown, &tag_spec, s);
                         let col = tone.rgb(t);
                         text.draw(
@@ -776,5 +778,23 @@ mod tests {
         m.key(k::KEY_Down);
         assert!(matches!(m.key(k::KEY_Return), KeyOut::Act(Action::OpenSettings)));
         assert!(matches!(m.key(k::KEY_Escape), KeyOut::Close));
+    }
+
+    #[test]
+    fn security_effect_tags_are_not_truncated_when_drawn() {
+        let mut m = Menu::new(vec![
+            Entry::Header("Lumen".into()),
+            Entry::item("purge@v1", Action::OpenSettings).tag("!! destructive", Tone::Danger).note("Erase the original"),
+            Entry::item("send@v1", Action::OpenSettings).tag("!! external", Tone::Danger).note("Send over network"),
+            Entry::item("mystery@v1", Action::OpenSettings).tag("effect unknown", Tone::Caution),
+        ]);
+        let mut t = TextSystem::new("", "");
+        m.layout(&mut t, 14.0, 1.0, (10.0, 10.0), (1280.0, 800.0));
+        let st = Style { scale: 1.0, font: 14.0, text: [240, 240, 240], hover: [240, 240, 240], hover_strength: 0.2, glass_on: true, radius: 10.0 };
+        let (_, placed) = m.draw(&mut t, &st);
+        let texts: Vec<&str> = placed.iter().map(|p| p.0.as_str()).collect();
+        for want in ["!! destructive", "!! external", "effect unknown"] {
+            assert!(texts.contains(&want), "tag {want:?} was truncated: {texts:?}");
+        }
     }
 }
